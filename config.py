@@ -1,13 +1,52 @@
-# ==========================
+# =========================
 # API KEYS
-# ==========================
+# =========================
 
-TWELVEDATA_API_KEY = "732fd8c8c17d4d7c890cc306a49cd33b"
+TG_BOT_TOKEN = os.getenv("TG_BOT_TOKEN", "").strip()
+TG_CHAT_ID = os.getenv("TG_CHAT_ID", "").strip()
 
-OPENAI_API_KEY = ""
+TWELVE_KEY = os.getenv("TWELVE_KEY", "").strip()
+FMP_API_KEY = os.getenv("FMP_API_KEY", "").strip()
 
-NEWS_API_KEY = ""
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "").strip()
 
-TELEGRAM_TOKEN = ""
+# =========================
+# SYMBOLS
+# =========================
 
-TELEGRAM_CHAT_ID = ""
+SYMBOLS = [
+    s.strip()
+    for s in os.getenv(
+        "SYMBOLS",
+        (
+            "XAU/USD,XAG/USD,"
+            "BTC/USD,ETH/USD,"
+            "EUR/USD,GBP/USD,USD/JPY,USD/CHF,USD/CAD,"
+            "AUD/USD,NZD/USD,"
+            "EUR/JPY,GBP/JPY,EUR/GBP,"
+            "AUD/JPY,NZD/JPY,"
+            "EUR/AUD,EUR/CAD,EUR/CHF,"
+            "GBP/AUD,GBP/CAD,GBP/CHF,"
+            "AUD/CAD,AUD/CHF,CAD/JPY,CHF/JPY,"
+            "US30,NAS100,SPX,GER40,UK100,"
+            "USOIL,UKOIL,NATGAS"
+        )
+    ).split(",")
+    if s.strip()
+]
+
+# =========================
+# BOT SETTINGS
+# =========================
+
+SCORE_THRESHOLD = int(os.getenv("SCORE_THRESHOLD", "66"))
+COOLDOWN_MIN = int(os.getenv("COOLDOWN_MIN", "180"))
+SCAN_INTERVAL_SEC = int(os.getenv("SCAN_INTERVAL_SEC", "300"))
+MAX_SIGNALS_PER_DAY = int(os.getenv("MAX_SIGNALS_PER_DAY", "5"))
+
+# =========================
+# NEWS FILTER
+# =========================
+
+NEWS_BLOCK_BEFORE_MIN = int(os.getenv("NEWS_BLOCK_BEFORE_MIN", "45"))
+NEWS_BLOCK_AFTER_MIN = int(os.getenv("NEWS_BLOCK_AFTER_MIN", "30"))
