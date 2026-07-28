@@ -1,3 +1,4 @@
+from config import *
 import os
 import time
 import math
@@ -30,25 +31,6 @@ def log_trade_result(symbol, result):
 # =========================
 # ENV
 # =========================
-TG_BOT_TOKEN = os.getenv("TG_BOT_TOKEN", "").strip()
-TG_CHAT_ID = os.getenv("TG_CHAT_ID", "").strip()
-TWELVE_KEY = os.getenv("TWELVE_KEY", "").strip()
-FMP_API_KEY = os.getenv("FMP_API_KEY", "").strip()
-
-SYMBOLS = [
-    s.strip() for s in os.getenv(
-        "SYMBOLS",
-        "XAU/USD,XAG/USD,USOIL,UKOIL,EUR/USD,GBP/USD,USD/JPY,USD/CAD,AUD/USD,NZD/USD,EUR/JPY,GBP/JPY,EUR/GBP,AUD/JPY,NZD/JPY,BTC/USD,ETH/USD,NAS100,US30,SPX"
-    ).split(",") if s.strip()
-]
-
-SCORE_THRESHOLD = int(os.getenv("SCORE_THRESHOLD", "66"))
-COOLDOWN_MIN = int(os.getenv("COOLDOWN_MIN", "180"))
-SCAN_INTERVAL_SEC = int(os.getenv("SCAN_INTERVAL_SEC", "300"))
-MAX_SIGNALS_PER_DAY = int(os.getenv("MAX_SIGNALS_PER_DAY", "5"))
-
-NEWS_BLOCK_BEFORE_MIN = int(os.getenv("NEWS_BLOCK_BEFORE_MIN", "45"))
-NEWS_BLOCK_AFTER_MIN = int(os.getenv("NEWS_BLOCK_AFTER_MIN", "30"))
 
 TR_TZ = ZoneInfo("Europe/Istanbul")
 UTC_TZ = ZoneInfo("UTC")
