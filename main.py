@@ -399,22 +399,6 @@ def news_block_for_symbol(symbol: str, events: list):
 
     return False, None
 
-def analyze_symbol_old(symbol: str):
-
-    candles = fetch_ohlc(symbol)
-
-    if not candles or len(candles) < 50:
-        return None, f"{symbol} veri yetersiz"
-
-    closes = [c["close"] for c in candles]
-
-    last = candles[-2]
-    prev = candles[-3]
-
-    price = last["close"]
-    sweep = liquidity_sweep(candles)
-    displacement = displacement_candle(last)
-
     # ===== SPREAD FILTER =====
     current_spread = last["high"] - last["low"]
     regime = market_regime(candles)
