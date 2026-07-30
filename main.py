@@ -621,36 +621,6 @@ def news_block_for_symbol(symbol: str, events: list):
         "reasons": reasons,
     }
 
-    return signal, f"{symbol} sinyal bulundu | {direction} | skor={score}"
-def build_message(signal):
-
-    reasons = ", ".join(signal["reasons"][:5])
-    news_bias = signal.get("news_bias", 0)
-    news_notes = ", ".join(signal.get("news_notes", [])[:3])
-
-    extra_news = ""
-    if news_notes:
-        extra_news = f"\nHaber Rejimi: {news_notes}\nNews Bias: {news_bias}"
-    else:
-        extra_news = f"\nNews Bias: {news_bias}"
-
-    score_display = min(signal["score"], 100)
-
-    return (
-        f"✅ Güçlü setup\n\n"
-        f"Parite: {signal['symbol']}\n"
-        f"Yön: {signal['direction']}\n"
-        f"Entry: {format_price(signal['price'])}\n"
-        f"SL: {format_price(signal['sl'])}\n"
-        f"TP: {format_price(signal['tp'])}\n"
-        f"RSI: {signal['rsi']:.2f}\n"
-        f"ATR%: {(signal['atr_ratio'] * 100):.2f}\n"
-        f"Market: {signal.get('regime','?')}\n"
-        f"Skor: {score_display}\n"
-        f"Neden: {reasons}"
-        f"{extra_news}"
-    )
-    
 # =========================
 # MAIN SCAN
 # =========================
