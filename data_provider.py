@@ -51,7 +51,7 @@ def fetch_ohlc(symbol: str, interval="15min", outputsize=120):
         return candles
 
     except Exception as e:
-        log(f"{symbol} veri alınamadı: {e}")
+        print(f"{symbol} veri alınamadı: {e}")
         return []
         
 def fetch_ohlc_tf(symbol: str, interval="1h", outputsize=120):
