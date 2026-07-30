@@ -1,3 +1,4 @@
+from utils import format_price
 from indicators import (
     ema,
     bollinger_bands,
