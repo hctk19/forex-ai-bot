@@ -19,7 +19,7 @@ def send_telegram(text: str):
             print(f"Telegram hata {r.status_code}: {r.text}")
 
     except Exception as e:
-        log(f"Telegram gönderim hatası: {e}")
+        print(f"Telegram gönderim hatası: {e}")
 
 
 def build_message(signal):
