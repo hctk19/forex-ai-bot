@@ -95,20 +95,6 @@ def validate_env():
         raise RuntimeError(f"Eksik environment değişkenleri: {', '.join(missing)}")
 
 
-def send_telegram(text: str):
-    url = f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendMessage"
-    payload = {
-        "chat_id": TG_CHAT_ID,
-        "text": text
-    }
-    try:
-        r = requests.post(url, data=payload, timeout=15)
-        if r.status_code != 200:
-            log(f"Telegram hata {r.status_code}: {r.text}")
-    except Exception as e:
-        log(f"Telegram gönderim hatası: {e}")
-
-
 def reset_daily_counter_if_needed():
     global signals_sent_today, signals_day
     today = datetime.now(TR_TZ).date()
