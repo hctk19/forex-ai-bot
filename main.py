@@ -18,7 +18,16 @@ from news_engine import (
 from risk_engine import calculate_risk
 
 import csv
-
+from indicators import (
+    sma,
+    ema,
+    stddev,
+    bollinger_bands,
+    rsi,
+    macd,
+    atr,
+    trend_direction,
+)
 def log_trade_result(symbol, result):
     with open("trade_results.csv", "a", newline="") as f:
         writer = csv.writer(f)
