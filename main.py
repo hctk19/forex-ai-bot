@@ -1,8 +1,3 @@
-from price_action import (
-    liquidity_sweep_long,
-    liquidity_sweep_short,
-    displacement_bullish,
-    displacement_bearish,
 from config import *
 import os
 import time
@@ -21,6 +16,7 @@ from news_engine import (
     apply_news_bias_to_signal
 )
 from risk_engine import calculate_risk
+
 from price_action import (
     liquidity_sweep_long,
     liquidity_sweep_short,
@@ -28,7 +24,6 @@ from price_action import (
     displacement_bearish,
 )
 
-import csv
 from indicators import (
     sma,
     ema,
