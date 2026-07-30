@@ -1,3 +1,7 @@
+import requests
+import yfinance as yf
+
+from config import TWELVE_KEY
 def fetch_ohlc(symbol: str, interval="15min", outputsize=120):
     try:
 
