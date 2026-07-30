@@ -16,7 +16,7 @@ def send_telegram(text: str):
         r = requests.post(url, data=payload, timeout=15)
 
         if r.status_code != 200:
-            log(f"Telegram hata {r.status_code}: {r.text}")
+            print(f"Telegram hata {r.status_code}: {r.text}")
 
     except Exception as e:
         log(f"Telegram gönderim hatası: {e}")
