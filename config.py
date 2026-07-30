@@ -55,3 +55,11 @@ MAX_SIGNALS_PER_DAY = int(os.getenv("MAX_SIGNALS_PER_DAY", "5"))
 
 NEWS_BLOCK_BEFORE_MIN = int(os.getenv("NEWS_BLOCK_BEFORE_MIN", "45"))
 NEWS_BLOCK_AFTER_MIN = int(os.getenv("NEWS_BLOCK_AFTER_MIN", "30"))
+# =========================
+# AI SETTINGS
+# =========================
+
+OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-5.5")
+AI_TEMPERATURE = float(os.getenv("AI_TEMPERATURE", "0.2"))
+AI_MAX_TOKENS = int(os.getenv("AI_MAX_TOKENS", "400"))
+AI_MIN_CONFIDENCE = int(os.getenv("AI_MIN_CONFIDENCE", "85"))
