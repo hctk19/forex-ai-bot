@@ -91,6 +91,7 @@ def premium_discount_zone(candles, lookback=50):
     else:
         return "PREMIUM"
 def analyze_symbol(symbol: str):
+    print(">>> SIGNAL ENGINE ÇALIŞIYOR <<<")
 
     candles = fetch_ohlc(symbol)
 
