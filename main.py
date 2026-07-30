@@ -39,16 +39,8 @@ from indicators import (
     atr,
     trend_direction,
 )
-from indicators import (
-    sma,
-    ema,
-    stddev,
-    bollinger_bands,
-    rsi,
-    macd,
-    atr,
-    trend_direction,
-)
+
+from data_provider import fetch_ohlc, fetch_ohlc_tf
 def log_trade_result(symbol, result):
     with open("trade_results.csv", "a", newline="") as f:
         writer = csv.writer(f)
