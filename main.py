@@ -399,7 +399,7 @@ def news_block_for_symbol(symbol: str, events: list):
 
     return False, None
 
-def analyze_symbol(symbol: str):
+def analyze_symbol_old(symbol: str):
 
     candles = fetch_ohlc(symbol)
 
