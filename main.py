@@ -289,38 +289,6 @@ def premium_discount_zone(candles, lookback=50):
 # =========================
 # PRICE ACTION FILTERS
 # =========================
-def liquidity_sweep_long(candles, lookback=10):
-    if len(candles) < lookback + 3:
-        return False
-    lows = [c["low"] for c in candles[-lookback-2:-2]]
-    recent_low = candles[-2]["low"]
-    current_close = candles[-1]["close"]
-    return recent_low < min(lows) and current_close > recent_low
-
-
-def liquidity_sweep_short(candles, lookback=10):
-    if len(candles) < lookback + 3:
-        return False
-    highs = [c["high"] for c in candles[-lookback-2:-2]]
-    recent_high = candles[-2]["high"]
-    current_close = candles[-1]["close"]
-    return recent_high > max(highs) and current_close < recent_high
-
-
-def displacement_bullish(candles):
-    if len(candles) < 1:
-        return False
-    body = abs(candles[-1]["close"] - candles[-1]["open"])
-    rng = candles[-1]["high"] - candles[-1]["low"]
-    return rng > 0 and (body / rng) >= 0.65 and candles[-1]["close"] > candles[-1]["open"]
-
-def displacement_bearish(candles):
-    if len(candles) < 1:
-        return False
-    body = abs(candles[-1]["close"] - candles[-1]["open"])
-    rng = candles[-1]["high"] - candles[-1]["low"]
-    return rng > 0 and (body / rng) >= 0.65 and candles[-1]["close"] < candles[-1]["open"]
-
 
 # =========================
 # SMART MONEY FILTERS
