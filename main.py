@@ -43,7 +43,7 @@ from indicators import (
 )
 
 from data_provider import fetch_ohlc, fetch_ohlc_tf
-
+from signal_engine import analyze_symbol
 def log_trade_result(symbol, result):
     with open("trade_results.csv", "a", newline="") as f:
         writer = csv.writer(f)
