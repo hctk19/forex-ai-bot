@@ -23,6 +23,7 @@ from smart_money import (
 )
 
 from config import *
+from data_provider import fetch_ohlc, fetch_ohlc_tf
 
 def market_regime(candles):
 
