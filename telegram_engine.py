@@ -1,7 +1,7 @@
 import requests
 
 from config import TG_BOT_TOKEN, TG_CHAT_ID
-from utils import format_price, log
+from utils import format_price
 
 
 def send_telegram(text: str):
