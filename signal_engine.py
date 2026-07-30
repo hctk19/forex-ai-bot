@@ -88,3 +88,321 @@ def premium_discount_zone(candles, lookback=50):
         return "DISCOUNT"
     else:
         return "PREMIUM"
+def analyze_symbol(symbol: str):
+
+    candles = fetch_ohlc(symbol)
+
+    if not candles or len(candles) < 50:
+        return None, f"{symbol} veri yetersiz"
+
+    closes = [c["close"] for c in candles]
+
+    last = candles[-2]
+    prev = candles[-3]
+
+    price = last["close"]
+    sweep = liquidity_sweep(candles)
+    displacement = displacement_candle(last)
+
+    # ===== SPREAD FILTER =====
+    current_spread = last["high"] - last["low"]
+    regime = market_regime(candles)
+
+    if regime == "UNKNOWN":
+        return None, f"{symbol} regime belirlenemedi"
+        
+    spread_ratio = current_spread / price
+
+    if spread_ratio > 0.0015:
+        return None, f"{symbol} spread pahalı"
+
+    candles_1h = fetch_ohlc_tf(symbol)
+
+    if candles_1h and len(candles_1h) > 50:
+        closes_1h = [c["close"] for c in candles_1h]
+        trend_1h = trend_direction(closes_1h)
+    else:
+        trend_1h = "NEUTRAL"
+
+    # ===== İNDİCATORLAR =====
+    rsi_val = rsi(closes, 14)
+    lower, mid, upper = bollinger_bands(closes, 20, 2)
+    ema20 = ema(closes, 20)
+    ema50 = ema(closes, 50)
+
+    # ===== MACD ve ATR =====
+    macd_line, signal_line, histogram = macd(closes)
+    atr_val = atr(candles, 14)
+    
+    # ===== SPREAD vs ATR FILTER =====
+    current_spread = last["high"] - last["low"]
+
+    if atr_val and atr_val > 0:
+        spread_atr_ratio = current_spread / atr_val
+
+        if spread_atr_ratio > 0.48:
+            return None, f"{symbol} spread ATR'e göre pahalı"
+            
+    # ATR güvenlik kontrolü
+    if atr_val is None:
+        return None, f"{symbol} ATR hesaplanamadı"
+# spread filtresi
+    spread = last["high"] - last["low"]
+
+    if atr_val and spread > atr_val * 2:
+        return None, f"{symbol} spread çok yüksek"
+
+    # displacement kontrolü
+    current_range = candles[-1]["high"] - candles[-1]["low"]
+    strong_move = current_range > atr_val * 0.8
+
+    if current_range > atr_val * 2.5:
+        return None, f"{symbol} news spike volatility"
+    # candle range kontrolü
+    last_range = candles[-1]["high"] - candles[-1]["low"]
+    prev_range = candles[-2]["high"] - candles[-2]["low"]
+
+    # Liquidity Sweep
+    prev_high = candles[-2]["high"]
+    prev_low = candles[-2]["low"]
+
+    last_high = candles[-1]["high"]
+    last_low = candles[-1]["low"]
+    last_close = candles[-1]["close"]
+
+    # düşük volatilite filtresi
+    if last_range < atr_val * 0.20 and prev_range < atr_val * 0.20:
+        return None, f"{symbol} volatilite düşük"
+
+    if upper is None or lower is None:
+        return None, f"{symbol} bollinger hesaplanamadı"
+
+    score_long = 0
+    score_short = 0
+
+    reasons_long = []
+    reasons_short = []
+
+    # TREND REGIME FILTER
+    bb_range = (upper - lower)
+    bb_pos = (price - lower) / bb_range if bb_range != 0 else 0.5
+    atr_ratio = atr_val / price if price != 0 else 0
+
+    momentum_up = closes[-1] > closes[-2] and closes[-2] > closes[-3]
+    momentum_down = closes[-1] < closes[-2] and closes[-2] < closes[-3]
+
+    pd_zone = premium_discount_zone(candles)
+    squeeze = atr_squeeze(candles, atr_val)
+    
+    # ================= LONG =================
+
+    if rsi_val <= 32:
+        score_long += 18
+    elif rsi_val <= 36:
+        score_long += 12
+
+    if price <= lower * 1.003:
+        score_long += 12
+    elif bb_pos <= 0.20:
+        score_long += 8
+        reasons_long.append("Band altına yakın")
+
+    if ema20 > ema50:
+        score_long += 8
+        reasons_long.append("EMA trend yukarı")
+
+    if histogram is not None and histogram > 0:
+        score_long += 6
+        reasons_long.append("MACD pozitif")
+
+    if atr_ratio >= 0.0025:
+        score_long += 10
+        reasons_long.append("Volatilite yeterli")
+
+    if atr_ratio >= 0.0040:
+        score_long += 5
+        reasons_long.append("Volatilite güçlü")
+
+    if closes[-1] > closes[-2]:
+        score_long += 4
+        reasons_long.append("Son mum toparlanıyor")
+
+    if momentum_up:
+        score_long += 8
+        reasons_long.append("Momentum yukarı")
+
+    if liquidity_sweep_long(candles):
+        score_long += 18
+        reasons_long.append("Likidite sweep long")
+
+    if false_breakout_bearish(candles):
+        score_long += 10
+        reasons_long.append("Fake breakout aşağı")
+
+    if volatility_expansion(candles, atr_val):
+        score_long += 8
+        reasons_long.append("Volatilite patlaması")
+
+    if squeeze:
+        score_long += 6
+        reasons_long.append("ATR squeeze breakout")
+
+    if displacement_bullish(candles):
+        score_long += 16
+        reasons_long.append("Bullish displacement")
+
+    if pd_zone == "DISCOUNT":
+        score_long += 12
+        reasons_long.append("Discount zone")
+
+    if trend_1h == "UP":
+        score_long += 10
+        reasons_long.append("1H trend yukarı")
+
+    # ================= SHORT =================
+
+    if rsi_val >= 68:
+        score_short += 18
+        reasons_short.append("RSI güçlü tepe")
+    elif rsi_val >= 64:
+        score_short += 12
+        reasons_short.append("RSI tepe bölgesi")
+
+    if price >= upper * 0.997:
+        score_short += 12
+        reasons_short.append("Üst Bollinger teması")
+    elif bb_pos >= 0.80:
+        score_short += 8
+        reasons_short.append("Band üstüne yakın")
+
+    if ema20 < ema50:
+        score_short += 8
+        reasons_short.append("EMA trend aşağı")
+
+    if histogram is not None and histogram < 0:
+        score_short += 6
+        reasons_short.append("MACD negatif")
+
+    if atr_ratio >= 0.0025:
+        score_short += 10
+        reasons_short.append("Volatilite yeterli")
+
+    if atr_ratio >= 0.0040:
+        score_short += 5
+        reasons_short.append("Volatilite güçlü")
+
+    if closes[-1] < closes[-2]:
+        score_short += 4
+        reasons_short.append("Son mum zayıf")
+
+    if momentum_down:
+        score_short += 8
+        reasons_short.append("Momentum aşağı")
+
+    if liquidity_sweep_short(candles):
+        score_short += 18
+        reasons_short.append("Likidite sweep short")
+
+    if false_breakout_bullish(candles):
+        score_short += 10
+        reasons_short.append("Fake breakout yukarı")
+
+    if volatility_expansion(candles, atr_val):
+        score_short += 8
+        reasons_short.append("Volatilite patlaması")
+
+    if squeeze:
+        score_short += 6
+        reasons_short.append("ATR squeeze breakout")
+
+    if displacement_bearish(candles):
+        score_short += 16
+        reasons_short.append("Bearish displacement")
+
+    if pd_zone == "PREMIUM":
+        score_short += 12
+        reasons_short.append("Premium zone")
+
+    if trend_1h == "DOWN":
+        score_short += 10
+        reasons_short.append("1H trend aşağı")
+
+    direction = None
+    score = 0
+    reasons = []
+    if regime == "RANGE" and abs(score_long - score_short) < 10:
+        return None, f"{symbol} range market kararsız"
+
+    if score_long >= SCORE_THRESHOLD and score_long > score_short:
+        direction = "BUY"
+        score = score_long
+        reasons = reasons_long
+
+    elif score_short >= SCORE_THRESHOLD and score_short > score_long:
+        direction = "SELL"
+        score = score_short
+        reasons = reasons_short
+
+    else:
+        debug = (
+            f"{symbol} setup yok | "
+            f"LONG={score_long} SHORT={score_short} "
+            f"RSI={rsi_val:.2f} ATR%={(atr_ratio * 100):.2f} "
+            f"Price={format_price(price)}"
+        )
+        return None, debug
+
+    # =========================
+    # CANDLE MANIPULATION FILTER
+    # =========================
+
+    open_p = last["open"]
+    close_p = last["close"]
+    high_p = last["high"]
+    low_p = last["low"]
+
+    body = abs(close_p - open_p)
+    range_candle = high_p - low_p
+
+    if range_candle == 0:
+        return None, f"{symbol} candle range sıfır"
+
+    wick = range_candle - body
+
+    if wick > body * 1.5:
+        return None, f"{symbol} wick manipulation"
+
+    candle_strength = body / range_candle
+
+    if candle_strength < 0.35:
+        return None, f"{symbol} weak candle"
+
+    if direction == "BUY":
+        sl = price - atr_val * 1.5
+        tp = price + atr_val * 3.0
+    else:
+        sl = price + atr_val * 1.5
+        tp = price - atr_val * 3.0
+        
+    # ===== TP DISTANCE FILTER =====
+    tp_distance = abs(tp - price)
+
+    current_spread = last["high"] - last["low"]
+
+    if tp_distance < current_spread * 3:
+        return None, f"{symbol} TP mesafesi spread'e göre çok dar"
+        
+    signal = {
+        "symbol": symbol,
+        "direction": direction,
+        "regime": regime,
+        "score": score,
+        "price": price,
+        "sl": sl,
+        "tp": tp,
+        "rsi": rsi_val,
+        "atr_ratio": atr_ratio,
+        "reasons": reasons,
+    }
+
+    return signal, f"{symbol} sinyal bulundu | {direction} | skor={score}"
