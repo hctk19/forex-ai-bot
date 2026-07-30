@@ -17,6 +17,8 @@ from news_engine import (
 )
 from risk_engine import calculate_risk
 
+from utils import format_price
+
 from price_action import (
     liquidity_sweep_long,
     liquidity_sweep_short,
