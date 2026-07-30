@@ -1,0 +1,81 @@
+def fetch_ohlc(symbol: str, interval="15min", outputsize=120):
+    try:
+
+        symbol_map = {
+            "XAU/USD": "GC=F",
+            "XAG/USD": "SI=F",
+            "BTC/USD": "BTC-USD",
+            "ETH/USD": "ETH-USD",
+            "SPX": "^GSPC",
+            "NAS100": "^NDX",
+            "US30": "^DJI",
+            "GER40": "^GDAXI",
+            "UK100": "^FTSE",
+            "USOIL": "CL=F",
+            "UKOIL": "BZ=F",
+            "NATGAS": "NG=F"
+        }
+
+        yf_symbol = symbol_map.get(symbol, symbol.replace("/", "") + "=X")
+
+        data = yf.download(
+            yf_symbol,
+            interval="15m",
+            period="5d",
+            progress=False
+        )
+
+        # veri güvenlik kontrolü
+        if data is None or data.empty:
+            return []
+
+        # MULTIINDEX FIX
+        if hasattr(data.columns, "levels"):
+            data.columns = data.columns.get_level_values(0)
+
+        candles = []
+
+        for index, row in data.iterrows():
+            candles.append({
+                "datetime": str(index),
+                "open": float(row["Open"]),
+                "high": float(row["High"]),
+                "low": float(row["Low"]),
+                "close": float(row["Close"])
+            })
+
+        return candles
+
+    except Exception as e:
+        log(f"{symbol} veri alınamadı: {e}")
+        return []
+        
+def fetch_ohlc_tf(symbol: str, interval="1h", outputsize=120):
+    url = "https://api.twelvedata.com/time_series"
+    params = {
+        "symbol": symbol,
+        "interval": interval,
+        "outputsize": outputsize,
+        "apikey": TWELVE_KEY,
+        "format": "JSON"
+    }
+
+    r = requests.get(url, params=params, timeout=20)
+    data = r.json()
+
+    if "values" not in data:
+        return None
+
+    values = list(reversed(data["values"]))
+
+    candles = []
+    for v in values:
+        candles.append({
+            "datetime": v["datetime"],
+            "open": float(v["open"]),
+            "high": float(v["high"]),
+            "low": float(v["low"]),
+            "close": float(v["close"]),
+        })
+
+    return candles
