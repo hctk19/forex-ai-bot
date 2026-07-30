@@ -22,6 +22,7 @@ from smart_money import (
 )
 
 from config import *
+
 def market_regime(candles):
 
     if len(candles) < 60:
