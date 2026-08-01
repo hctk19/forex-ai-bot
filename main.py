@@ -14,7 +14,7 @@ from news_engine import (
     apply_news_bias_to_signal
 )
 from risk_engine import calculate_risk
-
+from trade_planner import build_trade_plan
 from utils import format_price, log
 from telegram_engine import send_telegram, build_message
 from calendar_engine import (
@@ -160,8 +160,16 @@ def run_scan():
 
             if signal:
 
+                # Haber etkisini uygula
                 signal = apply_news_bias_to_signal(signal, theme_state)
 
+                # Trade planı oluştur (Money Manager)
+                signal = build_trade_plan(signal)
+
+                if signal is None:
+                    continue
+
+                # Skor kontrolü
                 if signal["score"] >= SCORE_THRESHOLD:
                     candidates.append(signal)
 
@@ -207,9 +215,11 @@ def run_scan():
 
         last_signal_times[signal["symbol"]] = datetime.now(UTC_TZ)
         signals_sent_today += 1
-        log(f"{signal['symbol']} Telegram'a gönderildi. Günlük adet: {signals_sent_today}")
 
-
+        log(
+            f"{signal['symbol']} Telegram'a gönderildi. "
+            f"Günlük adet: {signals_sent_today}"
+        )
 # =========================
 # ENTRY
 # =========================
