@@ -1,12 +1,10 @@
 from config import *
 import os
 import time
-import math
 import traceback
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 import requests
-import yfinance as yf
 
 from trade_logger import log_trade, update_trade_result
 from news_engine import (
@@ -19,34 +17,11 @@ from risk_engine import calculate_risk
 
 from utils import format_price
 from telegram_engine import send_telegram, build_message
-from price_action import (
-    liquidity_sweep_long,
-    liquidity_sweep_short,
-    displacement_bullish,
-    displacement_bearish,
-)
-from smart_money import (
-    false_breakout_bullish,
-    false_breakout_bearish,
-    volatility_expansion,
-    atr_squeeze,
-)
-from indicators import (
-    sma,
-    ema,
-    stddev,
-    bollinger_bands,
-    rsi,
-    macd,
-    atr,
-    trend_direction,
-)
 from calendar_engine import (
     fetch_economic_calendar,
     news_block_for_symbol,
 )
 from trade_monitor import check_trade_results
-from data_provider import fetch_ohlc, fetch_ohlc_tf
 from signal_engine import analyze_symbol
 def log_trade_result(symbol, result):
     with open("trade_results.csv", "a", newline="") as f:
