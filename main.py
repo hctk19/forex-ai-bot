@@ -45,6 +45,7 @@ from calendar_engine import (
     fetch_economic_calendar,
     news_block_for_symbol,
 )
+from trade_monitor import check_trade_results
 from data_provider import fetch_ohlc, fetch_ohlc_tf
 from signal_engine import analyze_symbol
 def log_trade_result(symbol, result):
