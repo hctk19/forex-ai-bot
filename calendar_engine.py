@@ -5,6 +5,29 @@ from datetime import datetime, timedelta
 from config import *
 
 from utils import log
+USD_SENSITIVE = {
+    "XAU/USD",
+    "XAG/USD",
+    "BTC/USD",
+    "ETH/USD"
+}
+
+COUNTRY_TO_CCY = {
+    "united states": "USD",
+    "usa": "USD",
+    "us": "USD",
+    "euro area": "EUR",
+    "european union": "EUR",
+    "germany": "EUR",
+    "france": "EUR",
+    "united kingdom": "GBP",
+    "uk": "GBP",
+    "japan": "JPY",
+    "canada": "CAD",
+    "switzerland": "CHF",
+    "australia": "AUD",
+    "new zealand": "NZD",
+}
 def fetch_economic_calendar():
     if not FMP_API_KEY:
         log("FMP API key yok. Haber filtresi devre dışı.")
