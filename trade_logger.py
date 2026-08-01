@@ -10,11 +10,14 @@ def log_trade(signal):
 
     file_exists = os.path.isfile("trade_log.csv")
 
+    money = signal.get("money", {})
+
     with open("trade_log.csv", "a", newline="") as file:
 
         writer = csv.writer(file)
 
         if not file_exists:
+
             writer.writerow([
                 "time",
                 "symbol",
@@ -22,6 +25,11 @@ def log_trade(signal):
                 "entry",
                 "tp",
                 "sl",
+                "lot",
+                "balance",
+                "risk_amount",
+                "reward_amount",
+                "rr",
                 "score",
                 "rsi",
                 "atr_percent",
@@ -30,14 +38,30 @@ def log_trade(signal):
 
         writer.writerow([
             datetime.now(TR_TZ).strftime("%Y-%m-%d %H:%M"),
+
             signal["symbol"],
             signal["direction"],
+
             signal["price"],
             signal["tp"],
             signal["sl"],
+
+            money.get("lot", 0),
+
+            money.get("balance", 0),
+
+            money.get("risk_amount", 0),
+
+            money.get("reward_amount", 0),
+
+            money.get("rr", 0),
+
             signal["score"],
+
             round(signal["rsi"], 2),
+
             round(signal["atr_ratio"] * 100, 2),
+
             "OPEN"
         ])
 
@@ -47,6 +71,7 @@ def update_trade_result(symbol, result):
     rows = []
 
     with open("trade_log.csv", "r") as file:
+
         reader = csv.reader(file)
         rows = list(reader)
 
@@ -58,5 +83,6 @@ def update_trade_result(symbol, result):
             break
 
     with open("trade_log.csv", "w", newline="") as file:
+
         writer = csv.writer(file)
         writer.writerows(rows)
