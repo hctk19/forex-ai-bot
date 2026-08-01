@@ -1,7 +1,11 @@
 import os
 from dotenv import load_dotenv
+from zoneinfo import ZoneInfo
 
 load_dotenv()
+
+UTC_TZ = ZoneInfo("UTC")
+TR_TZ = ZoneInfo("Europe/Istanbul")
 
 # =========================
 # API KEYS
