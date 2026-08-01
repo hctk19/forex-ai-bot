@@ -24,34 +24,55 @@ def send_telegram(text: str):
 
 def build_message(signal):
 
-    reasons = ", ".join(signal["reasons"][:5])
+    reasons = "\n".join(
+        f"✔ {r}" for r in signal["reasons"][:5]
+    )
 
     news_bias = signal.get("news_bias", 0)
     news_notes = ", ".join(signal.get("news_notes", [])[:3])
 
-    if news_notes:
-        extra_news = (
-            f"\nHaber Rejimi: {news_notes}"
-            f"\nNews Bias: {news_bias}"
-        )
-    else:
-        extra_news = (
-            f"\nNews Bias: {news_bias}"
-        )
+    money = signal.get("money", {})
 
     score_display = min(signal["score"], 100)
 
     return (
-        f"✅ Güçlü setup\n\n"
-        f"Parite: {signal['symbol']}\n"
-        f"Yön: {signal['direction']}\n"
-        f"Entry: {format_price(signal['price'])}\n"
-        f"SL: {format_price(signal['sl'])}\n"
-        f"TP: {format_price(signal['tp'])}\n"
-        f"RSI: {signal['rsi']:.2f}\n"
-        f"ATR%: {(signal['atr_ratio'] * 100):.2f}\n"
-        f"Market: {signal.get('regime','?')}\n"
-        f"Skor: {score_display}\n"
-        f"Neden: {reasons}"
-        f"{extra_news}"
+        f"🟢 {signal['direction']} | {signal['symbol']}\n"
+        f"━━━━━━━━━━━━━━━━━━\n\n"
+
+        f"📍 Entry\n"
+        f"{format_price(signal['price'])}\n\n"
+
+        f"🛑 Stop Loss\n"
+        f"{format_price(signal['sl'])}\n\n"
+
+        f"🎯 Take Profit\n"
+        f"{format_price(signal['tp'])}\n\n"
+
+        f"━━━━━━━━━━━━━━━━━━\n\n"
+
+        f"💰 Bakiye : {money.get('balance',0):.2f}$\n"
+        f"📦 Lot : {money.get('lot',0)}\n"
+        f"📉 Risk : {money.get('risk_amount',0):.2f}$\n"
+        f"📈 Hedef : {money.get('reward_amount',0):.2f}$\n"
+        f"⚖️ RR : {money.get('rr',0)}\n\n"
+
+        f"💵 TP Sonrası : {money.get('balance_after_tp',0):.2f}$\n"
+        f"💵 SL Sonrası : {money.get('balance_after_sl',0):.2f}$\n\n"
+
+        f"━━━━━━━━━━━━━━━━━━\n\n"
+
+        f"📊 Güven : {score_display}%\n"
+        f"📈 Market : {signal.get('regime','?')}\n"
+        f"📉 RSI : {signal['rsi']:.2f}\n"
+        f"📏 ATR : {(signal['atr_ratio']*100):.2f}%\n"
+        f"📰 News Bias : {news_bias}\n"
+
+        + (
+            f"🗞 Haber : {news_notes}\n\n"
+            if news_notes else "\n"
+        )
+
+        + "━━━━━━━━━━━━━━━━━━\n\n"
+
+        + reasons
     )
