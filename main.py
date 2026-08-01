@@ -15,7 +15,7 @@ from news_engine import (
 )
 from risk_engine import calculate_risk
 
-from utils import format_price
+from utils import format_price, log
 from telegram_engine import send_telegram, build_message
 from calendar_engine import (
     fetch_economic_calendar,
@@ -39,20 +39,6 @@ forex_was_closed = False
 # =========================
 # HELPERS
 # =========================
-def log(msg: str):
-    now = datetime.now(TR_TZ).strftime("%Y-%m-%d %H:%M:%S")
-    print(f"[{now} TRT] {msg}", flush=True)
-
-
-def format_price(p):
-    if p >= 1000:
-        return f"{p:.2f}"
-    if p >= 100:
-        return f"{p:.3f}"
-    if p >= 1:
-        return f"{p:.5f}"
-    return f"{p:.6f}"
-
 
 def validate_env():
     missing = []
@@ -118,57 +104,6 @@ def is_forex_closed():
 # MAIN SCAN
 # =========================
 
-def fetch_forex_news():
-    try:
-        url = "https://api.tradingeconomics.com/calendar?c=guest:guest&f=json"
-        r = requests.get(url, timeout=20)
-
-        if r.status_code != 200:
-            log(f"Haber API hata: {r.status_code}")
-            return []
-
-        data = r.json()
-        events = []
-
-        for event in data:
-
-            title = str(event.get("Event", "")).lower()
-            importance = str(event.get("Importance", "")).lower()
-            country = str(event.get("Country", "")).upper()
-            date = event.get("Date")
-
-            if not date:
-                continue
-
-            try:
-                ev_time = datetime.fromisoformat(date.replace("Z", "+00:00"))
-            except:
-                continue
-
-            if "high" in importance or any(word in title for word in [
-                "interest rate",
-                "cpi",
-                "inflation",
-                "non farm",
-                "fomc",
-                "fed",
-                "powell",
-                "gdp",
-                "ppi",
-                "employment"
-            ]):
-
-                events.append({
-                    "title": title,
-                    "country": country,
-                    "time": ev_time
-                })
-
-        return events
-
-    except Exception as e:
-        log(f"Haber alınamadı: {e}")
-        return []
 def market_status_check():
     global signals_sent_today
     global forex_was_closed
