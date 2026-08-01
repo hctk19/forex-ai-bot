@@ -6,7 +6,7 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 import requests
 
-from trade_logger import log_trade, update_trade_result
+from trade_logger import log_trade
 from news_engine import (
     analyze_news,
     fetch_general_market_news,
@@ -23,14 +23,6 @@ from calendar_engine import (
 )
 from trade_monitor import check_trade_results
 from signal_engine import analyze_symbol
-def log_trade_result(symbol, result):
-    with open("trade_results.csv", "a", newline="") as f:
-        writer = csv.writer(f)
-        writer.writerow([
-            datetime.now().strftime("%Y-%m-%d %H:%M"),
-            symbol,
-            result
-        ])
 
 # =========================
 # ENV
