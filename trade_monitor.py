@@ -5,6 +5,7 @@ from data_provider import fetch_ohlc
 from trade_logger import update_trade_result
 from telegram_engine import send_telegram
 from utils import format_price
+from money_manager import update_balance_after_trade
 
 
 def check_trade_results():
@@ -33,30 +34,78 @@ def check_trade_results():
 
         price = candles[-1]["close"]
 
+        # =========================
+        # BUY
+        # =========================
+
         if direction == "BUY":
 
             if price >= tp:
+
                 update_trade_result(symbol, "TP")
+
+                new_balance = update_balance_after_trade("TP")
+
                 send_telegram(
-                    f"🎯 TP HIT\n{symbol}\nTP: {format_price(tp)}"
+                    f"""🎯 TP HIT
+
+📈 {symbol}
+
+TP : {format_price(tp)}
+
+💰 Yeni Bakiye : {new_balance:.2f}$"""
                 )
 
             elif price <= sl:
+
                 update_trade_result(symbol, "SL")
+
+                new_balance = update_balance_after_trade("SL")
+
                 send_telegram(
-                    f"⛔ SL HIT\n{symbol}\nSL: {format_price(sl)}"
+                    f"""⛔ SL HIT
+
+📉 {symbol}
+
+SL : {format_price(sl)}
+
+💰 Yeni Bakiye : {new_balance:.2f}$"""
                 )
+
+        # =========================
+        # SELL
+        # =========================
 
         elif direction == "SELL":
 
             if price <= tp:
+
                 update_trade_result(symbol, "TP")
+
+                new_balance = update_balance_after_trade("TP")
+
                 send_telegram(
-                    f"🎯 TP HIT\n{symbol}\nTP: {format_price(tp)}"
+                    f"""🎯 TP HIT
+
+📈 {symbol}
+
+TP : {format_price(tp)}
+
+💰 Yeni Bakiye : {new_balance:.2f}$"""
                 )
 
             elif price >= sl:
+
                 update_trade_result(symbol, "SL")
+
+                new_balance = update_balance_after_trade("SL")
+
                 send_telegram(
-                    f"⛔ SL HIT\n{symbol}\nSL: {format_price(sl)}"
+                    f"""⛔ SL HIT
+
+📉 {symbol}
+
+SL : {format_price(sl)}
+
+💰 Yeni Bakiye : {new_balance:.2f}$"""
                 )
