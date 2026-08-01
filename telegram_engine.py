@@ -1,3 +1,4 @@
+from money_manager import update_balance_after_trade
 import requests
 
 from config import TG_BOT_TOKEN, TG_CHAT_ID
