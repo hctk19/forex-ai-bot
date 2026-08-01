@@ -1,67 +1,94 @@
-import json
-import os
-
-BALANCE_FILE = "balance.json"
+import math
 
 
-def load_account():
-
-    if not os.path.exists(BALANCE_FILE):
-
-        account = {
-            "balance": 300,
-            "risk_percent": 8,
-            "target_percent": 15
-        }
-
-        save_account(account)
-
-        return account
-
-    with open(BALANCE_FILE, "r") as f:
-        return json.load(f)
-
-
-def save_account(account):
-
-    with open(BALANCE_FILE, "w") as f:
-        json.dump(account, f, indent=4)
-
-def account_balance():
-
-    return load_account()["balance"]
-
-
-def risk_percent():
-
-    return load_account()["risk_percent"]
-
-
-def target_percent():
-
-    return load_account()["target_percent"]
-def update_balance_after_trade(result):
+def calculate_position_size(symbol, entry, sl):
 
     account = load_account()
 
     balance = account["balance"]
+    risk_percent = account["risk_percent"]
 
-    if result == "TP":
+    risk_amount = balance * (risk_percent / 100)
 
-        balance *= (
-            1 +
-            account["target_percent"] / 100
-        )
+    stop_distance = abs(entry - sl)
 
-    elif result == "SL":
+    if stop_distance <= 0:
+        return None
 
-        balance *= (
-            1 -
-            account["risk_percent"] / 100
-        )
+    symbol = symbol.upper()
 
-    account["balance"] = round(balance, 2)
+    # =============================
+    # PIP / POINT VALUE
+    # =============================
 
-    save_account(account)
+    if "XAU" in symbol:
+        value_per_lot = 100      # 1$ hareket = 100$
+        min_lot = 0.01
 
-    return balance
+    elif "XAG" in symbol:
+        value_per_lot = 500
+        min_lot = 0.01
+
+    elif "BTC" in symbol:
+        value_per_lot = 1
+        min_lot = 0.01
+
+    elif "ETH" in symbol:
+        value_per_lot = 1
+        min_lot = 0.01
+
+    elif any(x in symbol for x in ["US30","NAS100","SPX","GER40","UK100"]):
+        value_per_lot = 1
+        min_lot = 0.10
+
+    else:
+        # Forex
+        value_per_lot = 100000
+        min_lot = 0.01
+
+    lot = risk_amount / (stop_distance * value_per_lot)
+
+    if lot < min_lot:
+        lot = min_lot
+
+    lot = math.floor(lot * 100) / 100
+
+    reward_amount = balance * (
+        account["target_percent"] / 100
+    )
+
+    balance_after_sl = round(
+        balance - risk_amount,
+        2
+    )
+
+    balance_after_tp = round(
+        balance + reward_amount,
+        2
+    )
+
+    rr = reward_amount / risk_amount
+
+    return {
+
+        "balance": round(balance, 2),
+
+        "lot": round(lot, 2),
+
+        "risk_percent": account["risk_percent"],
+
+        "target_percent": account["target_percent"],
+
+        "risk_amount": round(risk_amount, 2),
+
+        "reward_amount": round(reward_amount, 2),
+
+        "balance_after_sl": balance_after_sl,
+
+        "balance_after_tp": balance_after_tp,
+
+        "sl_distance": round(stop_distance, 5),
+
+        "rr": round(rr, 2)
+
+    }
