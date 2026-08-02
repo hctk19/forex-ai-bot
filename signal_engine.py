@@ -384,12 +384,26 @@ def analyze_symbol(symbol: str):
     if candle_strength < 0.35:
         return None, f"{symbol} weak candle"
 
-    if direction == "BUY":
+        if direction == "BUY":
         sl = price - atr_val * 1.5
-        tp = price + atr_val * 3.0
     else:
         sl = price + atr_val * 1.5
-        tp = price - atr_val * 3.0
+
+    signal_tmp = {
+        "direction": direction,
+        "sl": sl
+    }
+
+    sl = calculate_stop(signal_tmp, candles)
+
+    risk = abs(price - sl)
+
+    RR = 2.2
+
+    if direction == "BUY":
+        tp = price + risk * RR
+    else:
+        tp = price - risk * RR
         
     # ===== TP DISTANCE FILTER =====
     tp_distance = abs(tp - price)
