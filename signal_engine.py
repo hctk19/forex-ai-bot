@@ -1,3 +1,5 @@
+from trend_engine import get_market_trend
+from stop_engine import calculate_stop
 from utils import format_price
 from indicators import (
     ema,
@@ -92,6 +94,7 @@ def premium_discount_zone(candles, lookback=50):
         return "PREMIUM"
 def analyze_symbol(symbol: str):
     candles = fetch_ohlc(symbol)
+    trend = get_market_trend(symbol)
 
     if not candles or len(candles) < 50:
         return None, f"{symbol} veri yetersiz"
@@ -117,13 +120,8 @@ def analyze_symbol(symbol: str):
     if spread_ratio > 0.0015:
         return None, f"{symbol} spread pahalı"
 
-    candles_1h = fetch_ohlc_tf(symbol)
-
-    if candles_1h and len(candles_1h) > 50:
-        closes_1h = [c["close"] for c in candles_1h]
-        trend_1h = trend_direction(closes_1h)
-    else:
-        trend_1h = "NEUTRAL"
+    trend_1h = trend["1h"]
+    trend_4h = trend["4h"]
 
     # ===== İNDİCATORLAR =====
     rsi_val = rsi(closes, 14)
@@ -256,9 +254,13 @@ def analyze_symbol(symbol: str):
         score_long += 12
         reasons_long.append("Discount zone")
 
-    if trend_1h == "UP":
-        score_long += 10
-        reasons_long.append("1H trend yukarı")
+    if trend_1h == "bullish":
+        score_long += 8
+        reasons_long.append("1H Bullish")
+
+    if trend_4h == "bullish":
+        score_long += 15
+        reasons_long.append("4H Bullish")
 
     # ================= SHORT =================
 
@@ -324,9 +326,13 @@ def analyze_symbol(symbol: str):
         score_short += 12
         reasons_short.append("Premium zone")
 
-    if trend_1h == "DOWN":
-        score_short += 10
-        reasons_short.append("1H trend aşağı")
+    if trend_1h == "bearish":
+        score_short += 8
+        reasons_short.append("1H Bearish")
+
+    if trend_4h == "bearish":
+        score_short += 15
+        reasons_short.append("4H Bearish")
 
     direction = None
     score = 0
