@@ -207,8 +207,6 @@ def run_scan():
 
             continue
 
-        send_telegram(build_message(signal))
-
         news_comment = analyze_news(
             signal["symbol"],
             theme_state,
@@ -217,18 +215,13 @@ def run_scan():
 
         risk_score, confidence = calculate_risk(signal)
 
-        confidence = min(confidence, 100)
+        signal["news_comment"] = news_comment
+        signal["risk_score"] = risk_score
+        signal["confidence"] = min(confidence, 100)
 
-        extra = f"""
-📰 Haber Yorumu
-{news_comment}
-
-⚠️ Risk Skoru: {risk_score}/10
-
-🎯 Güven Puanı: {confidence}%
-"""
-
-        send_telegram(extra)
+        send_telegram(
+            build_message(signal)
+        )
 
         log_trade(signal)
 
