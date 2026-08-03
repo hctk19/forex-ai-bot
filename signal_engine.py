@@ -345,7 +345,32 @@ def analyze_symbol(symbol: str):
     if trend_strength >= 70:
         score_short += ai_score("TREND_STRENGTH", regime)
         reasons_short.append("Güçlü ana trend")
+    
+    direction = None
+    score = 0
+    reasons = []
 
+    if regime == "RANGE" and abs(score_long - score_short) < 10:
+        return None, f"{symbol} range market kararsız"
+
+    if score_long >= SCORE_THRESHOLD and score_long > score_short:
+        direction = "BUY"
+        score = score_long
+        reasons = reasons_long
+
+    elif score_short >= SCORE_THRESHOLD and score_short > score_long:
+        direction = "SELL"
+        score = score_short
+        reasons = reasons_short
+
+    else:
+        debug = (
+            f"{symbol} setup yok | "
+            f"LONG={score_long} SHORT={score_short} "
+            f"RSI={rsi_val:.2f} ATR%={(atr_ratio * 100):.2f} "
+            f"Price={format_price(price)}"
+        )
+        return None, debug
     # =========================
     # CANDLE MANIPULATION FILTER
     # =========================
