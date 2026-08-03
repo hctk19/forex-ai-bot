@@ -440,4 +440,3 @@ def analyze_symbol(symbol: str):
         f"{direction} | skor={score}"
     )
 
-    return signal, f"{symbol} sinyal bulundu | {direction} | skor={score}"
