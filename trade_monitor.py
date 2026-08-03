@@ -56,21 +56,8 @@ def check_trade_results():
         if not candles:
             continue
 
-            if price >= tp1 and not tp1_hit:
-
-                tp1_hit = True
-
-                send_telegram(
-                    f"""✅ TP1 HIT
-
-📈 {symbol}
-
-🎯 TP1 : {format_price(tp1)}
-
-🔒 Stop Break Even'a çek."""
-                )
-        
         price = candles[-1]["close"]
+
         tp1_hit = False
         # =========================
         # BUY
