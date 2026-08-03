@@ -97,3 +97,37 @@ def update_trade_result(symbol, result):
 
         writer = csv.writer(file)
         writer.writerows(rows)
+
+def update_trade_flags(
+    symbol,
+    tp1_hit=None,
+    break_even=None,
+    trailing=None
+):
+
+    rows = []
+
+    with open("trade_log.csv", "r") as file:
+
+        reader = csv.reader(file)
+        rows = list(reader)
+
+    for i in range(len(rows) - 1, 0, -1):
+
+        if rows[i][1] == symbol and rows[i][-1] == "OPEN":
+
+            if tp1_hit is not None:
+                rows[i][15] = str(tp1_hit)
+
+            if break_even is not None:
+                rows[i][16] = str(break_even)
+
+            if trailing is not None:
+                rows[i][17] = str(trailing)
+
+            break
+
+    with open("trade_log.csv", "w", newline="") as file:
+
+        writer = csv.writer(file)
+        writer.writerows(rows)
