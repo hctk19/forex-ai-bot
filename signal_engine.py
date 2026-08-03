@@ -95,7 +95,8 @@ def premium_discount_zone(candles, lookback=50):
 def analyze_symbol(symbol: str):
     candles = fetch_ohlc(symbol)
     trend = get_market_trend(symbol)
-
+    trend_strength = trend.get("strength", 0)
+    
     if not candles or len(candles) < 50:
         return None, f"{symbol} veri yetersiz"
 
@@ -259,7 +260,10 @@ def analyze_symbol(symbol: str):
     if trend_4h == "bullish":
         score_long += 15
         reasons_long.append("4H Bullish")
-
+        
+    if trend_strength >= 70:
+        score_long += 10
+        reasons_long.append("Güçlü ana trend")
     # ================= SHORT =================
 
     if rsi_val >= 68:
@@ -331,6 +335,10 @@ def analyze_symbol(symbol: str):
     if trend_4h == "bearish":
         score_short += 15
         reasons_short.append("4H Bearish")
+
+    if trend_strength >= 70:
+        score_short += 10
+        reasons_short.append("Güçlü ana trend")
 
     direction = None
     score = 0
