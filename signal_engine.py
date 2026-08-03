@@ -1,6 +1,7 @@
 from trend_engine import get_market_trend
 from stop_engine import calculate_stop
 from utils import format_price
+from money_manager import calculate_position_size
 from indicators import (
     ema,
     bollinger_bands,
@@ -409,7 +410,13 @@ def analyze_symbol(symbol: str):
 
     if tp_distance < current_spread * 3:
         return None, f"{symbol} TP mesafesi spread'e göre çok dar"
-        
+
+    lot_info = calculate_position_size(
+        symbol,
+        price,
+        sl
+    )
+
     signal = {
         "symbol": symbol,
         "direction": direction,
@@ -421,6 +428,16 @@ def analyze_symbol(symbol: str):
         "rsi": rsi_val,
         "atr_ratio": atr_ratio,
         "reasons": reasons,
+
+        "lot": lot_info["lot"],
+        "risk_amount": lot_info["risk_amount"],
+        "reward_amount": lot_info["reward_amount"],
+        "rr": lot_info["rr"]
     }
+
+    return signal, (
+        f"{symbol} sinyal bulundu | "
+        f"{direction} | skor={score}"
+    )
 
     return signal, f"{symbol} sinyal bulundu | {direction} | skor={score}"
