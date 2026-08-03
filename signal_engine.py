@@ -7,7 +7,6 @@ from indicators import (
     rsi,
     macd,
     atr,
-    trend_direction,
 )
 
 from price_action import (
