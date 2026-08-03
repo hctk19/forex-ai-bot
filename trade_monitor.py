@@ -20,9 +20,33 @@ def check_trade_results():
 
         symbol = row[1]
         direction = row[2]
-        tp = float(row[4])
-        sl = float(row[5])
-        result = row[-1]
+        tp1 = float(row[4])
+        tp2 = float(row[5])
+        sl = float(row[6])
+
+        lot = float(row[7])
+        balance = float(row[8])
+
+        risk_amount = float(row[9])
+        reward_amount = float(row[10])
+
+        rr = float(row[11])
+
+        score = float(row[12])
+
+        rsi = float(row[13])
+
+        atr_percent = float(row[14])
+
+        break_even = (
+            row[15] == "True"
+        )
+
+        trailing = (
+            row[16] == "True"
+        )
+
+        result = row[17]
 
         if result != "OPEN":
             continue
