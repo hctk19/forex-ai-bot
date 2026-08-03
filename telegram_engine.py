@@ -33,10 +33,16 @@ def build_message(signal):
 
     
 
-    score_display = min(signal["score"], 100)
+        score_display = min(signal["score"], 100)
+
+    direction_icon = (
+        "🟢"
+        if signal["direction"] == "BUY"
+        else "🔴"
+    )
 
     return (
-        f"🟢 {signal['direction']} | {signal['symbol']}\n"
+        f"{direction_icon} {signal['direction']} | {signal['symbol']}\n"
         f"━━━━━━━━━━━━━━━━━━\n\n"
 
         f"📍 Entry\n"
@@ -50,7 +56,7 @@ def build_message(signal):
 
         f"━━━━━━━━━━━━━━━━━━\n\n"
 
-        f"📦 Lot : {signal['lot']}\n"
+        f"📦 Lot : {signal['lot']:.2f}\n"
         f"📉 Risk : ${signal['risk_amount']:.2f}\n"
         f"📈 Hedef : ${signal['reward_amount']:.2f}\n"
         f"⚖️ RR : {signal['rr']:.2f}\n\n"
