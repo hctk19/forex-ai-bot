@@ -101,12 +101,10 @@ def analyze_symbol(symbol: str):
     closes = [c["close"] for c in candles]
 
     last = candles[-2]
-    prev = candles[-3]
+    
 
     price = last["close"]
-    sweep = liquidity_sweep(candles)
-    displacement = displacement_candle(last)
-
+    
     # ===== SPREAD FILTER =====
     current_spread = last["high"] - last["low"]
     regime = market_regime(candles)
@@ -115,8 +113,8 @@ def analyze_symbol(symbol: str):
         return None, f"{symbol} regime belirlenemedi"
 
     
-    trend_1h = trend["1h"]
-    trend_4h = trend["4h"]
+    trend_1h = trend.get("1h", "neutral")
+    trend_4h = trend.get("4h", "neutral")
 
     # ===== İNDİCATORLAR =====
     rsi_val = rsi(closes, 14)
