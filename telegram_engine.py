@@ -33,7 +33,7 @@ def build_message(signal):
 
     
 
-        score_display = min(signal["score"], 100)
+    score_display = min(signal["score"], 100)
 
     direction_icon = (
         "🟢"
