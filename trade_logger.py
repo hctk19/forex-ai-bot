@@ -34,8 +34,9 @@ def log_trade(signal):
                 "score",
                 "rsi",
                 "atr_percent",
-                "break_even",
-                "trailing",
+                "tp1_hit",
+                "break_even_active",
+                "trailing_active",
                 "result"
             ])
 
@@ -66,9 +67,11 @@ def log_trade(signal):
 
             round(signal["atr_ratio"] * 100, 2),
 
-            signal["break_even"],
+            False,
 
-            signal["trailing"],
+            False,
+
+            False,
 
             "OPEN"
         ])
