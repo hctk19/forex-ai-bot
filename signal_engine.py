@@ -26,7 +26,7 @@ from smart_money import (
 )
 
 from config import *
-from data_provider import fetch_ohlc, fetch_ohlc_tf
+from data_provider import fetch_ohlc
 
 def market_regime(candles):
 
@@ -47,32 +47,7 @@ def market_regime(candles):
         return "TREND"
     else:
         return "RANGE"
-def liquidity_sweep(candles):
 
-    if len(candles) < 5:
-        return False
-
-    last = candles[-1]
-    prev_high = max(c["high"] for c in candles[-5:-1])
-    prev_low = min(c["low"] for c in candles[-5:-1])
-
-    if last["high"] > prev_high or last["low"] < prev_low:
-        return True
-
-    return False
-
-
-def displacement_candle(candle):
-
-    body = abs(candle["close"] - candle["open"])
-    full = candle["high"] - candle["low"]
-
-    if full == 0:
-        return False
-
-    body_ratio = body / full
-
-    return body_ratio > 0.65
     
 def premium_discount_zone(candles, lookback=50):
 
@@ -153,7 +128,6 @@ def analyze_symbol(symbol: str):
     
     # displacement kontrolü
     current_range = candles[-1]["high"] - candles[-1]["low"]
-    strong_move = current_range > atr_val * 0.8
 
     if current_range > atr_val * 2.5:
         return None, f"{symbol} news spike volatility"
