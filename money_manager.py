@@ -148,3 +148,9 @@ def calculate_position_size(symbol, entry, sl):
         "rr": round(rr, 2)
 
     }
+    
+def get_current_balance():
+
+    balance = load_balance()
+
+    return balance["balance"]
