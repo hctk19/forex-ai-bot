@@ -100,8 +100,10 @@ def check_trade_results():
                     "TP",
                     direction,
                     score,
-                    rr
-            )
+                    rr,
+                    risk_amount,
+                    reward_amount
+                )
 
                 new_balance = update_balance_after_trade("TP")
 
@@ -112,7 +114,7 @@ def check_trade_results():
 
 💰 Yeni Bakiye : {new_balance:.2f}$"""
                 )
-
+                
             elif price <= sl:
 
                 update_trade_result(symbol, "SL")
@@ -125,7 +127,7 @@ def check_trade_results():
                     rr,
                     risk_amount,
                     reward_amount
-            )
+                )
 
                 new_balance = update_balance_after_trade("SL")
 
@@ -174,7 +176,7 @@ def check_trade_results():
                     rr,
                     risk_amount,
                     reward_amount
-            )
+                )
 
                 new_balance = update_balance_after_trade("TP")
 
@@ -198,7 +200,7 @@ def check_trade_results():
                     rr,
                     risk_amount,
                     reward_amount
-            )
+                )
 
                 new_balance = update_balance_after_trade("SL")
 
