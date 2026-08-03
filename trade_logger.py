@@ -154,3 +154,24 @@ def has_open_trade(symbol):
             return True
 
     return False
+
+def update_stop_loss(symbol, new_sl):
+
+    rows = []
+
+    with open("trade_log.csv", "r") as file:
+
+        reader = csv.reader(file)
+        rows = list(reader)
+
+    for i in range(len(rows) - 1, 0, -1):
+
+        if rows[i][1] == symbol and rows[i][18] == "OPEN":
+
+            rows[i][6] = str(new_sl)
+            break
+
+    with open("trade_log.csv", "w", newline="") as file:
+
+        writer = csv.writer(file)
+        writer.writerows(rows)
