@@ -170,7 +170,18 @@ def check_trade_results():
                 )
 
                 sl = price
-            elif trailing_active:
+
+                send_telegram(
+                    f"""✅ TP1 HIT
+
+📉 {symbol}
+
+🎯 TP1 : {format_price(tp1)}
+
+🔒 Stop Break Even'a çek."""
+                )
+
+            elif trailing_active and price < tp1:
 
                 new_sl = price + abs(tp2 - tp1) * 0.25
 
@@ -182,15 +193,6 @@ def check_trade_results():
                     )
 
                     sl = new_sl
-                send_telegram(
-                    f"""✅ TP1 HIT
-
-📉 {symbol}
-
-🎯 TP1 : {format_price(tp1)}
-
-🔒 Stop Break Even'a çek."""
-                )
 
             elif price <= tp2:
 
