@@ -151,6 +151,6 @@ def calculate_position_size(symbol, entry, sl):
     
 def get_current_balance():
 
-    balance = load_balance()
+    account = load_account()
 
-    return balance["balance"]
+    return account["balance"]
