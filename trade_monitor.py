@@ -72,18 +72,43 @@ def check_trade_results():
 
         if direction == "BUY":
 
-            if price >= tp2:
+            if price >= tp1 and not tp1_hit:
+
+                update_trade_flags(
+                    symbol,
+                    tp1_hit=True,
+                    break_even=True,
+                    trailing=True
+                )
+
+                send_telegram(
+                    f"""✅ TP1 HIT
+
+📈 {symbol}
+
+🎯 TP1 : {format_price(tp1)}
+
+🔒 Stop Break Even'a çek."""
+                )
+
+            elif price >= tp2:
 
                 update_trade_result(symbol, "TP")
+
+                save_trade_result(
+                    symbol,
+                    "TP",
+                    direction,
+                    score,
+                    rr
+                )
 
                 new_balance = update_balance_after_trade("TP")
 
                 send_telegram(
-                    f"""🎯 TP HIT
+                    f"""🏆 TP2 HIT
 
 📈 {symbol}
-
-TP2 : {format_price(tp2)}
 
 💰 Yeni Bakiye : {new_balance:.2f}$"""
                 )
@@ -92,14 +117,20 @@ TP2 : {format_price(tp2)}
 
                 update_trade_result(symbol, "SL")
 
+                save_trade_result(
+                    symbol,
+                    "SL",
+                    direction,
+                    score,
+                    rr
+                )
+
                 new_balance = update_balance_after_trade("SL")
 
                 send_telegram(
-                    f"""⛔ SL HIT
+                    f"""⛔ STOP LOSS
 
 📉 {symbol}
-
-SL : {format_price(sl)}
 
 💰 Yeni Bakiye : {new_balance:.2f}$"""
                 )
