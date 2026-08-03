@@ -37,6 +37,21 @@ def build_message(signal):
     news_bias = signal.get("news_bias", 0)
     news_notes = ", ".join(signal.get("news_notes", [])[:3])
 
+    news_comment = signal.get(
+        "news_comment",
+        "-"
+    )
+
+    risk_score = signal.get(
+        "risk_score",
+        0
+    )
+
+    confidence = min(
+        signal.get("confidence", signal["score"]),
+        100
+    )
+
     score_display = min(signal["score"], 100)
 
     direction_icon = (
