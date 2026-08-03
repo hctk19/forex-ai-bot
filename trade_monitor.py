@@ -5,6 +5,7 @@ from data_provider import fetch_ohlc
 from trade_logger import (
     update_trade_result,
     update_trade_flags,
+    update_stop_loss,
 )
 from telegram_engine import send_telegram
 from utils import format_price
