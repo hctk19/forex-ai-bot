@@ -107,4 +107,11 @@ def build_message(signal):
         + "━━━━━━━━━━━━━━━━━━\n\n"
 
         + reasons
-    )
+
+        + "\n\n━━━━━━━━━━━━━━━━━━\n\n"
+
+        + f"📰 Haber Yorumu\n{news_comment}\n\n"
+
+        + f"⚠️ Risk : {risk_score}/10\n"
+
+        + f"🎯 AI Güveni : {confidence}%"
