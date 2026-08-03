@@ -1,5 +1,6 @@
 from trend_engine import get_market_trend
 from stop_engine import calculate_stop
+from ai_score_engine import ai_score
 from utils import format_price
 from money_manager import calculate_position_size
 from indicators import (
@@ -195,26 +196,28 @@ def analyze_symbol(symbol: str):
     # ================= LONG =================
 
     if rsi_val <= 32:
-        score_long += 18
+        score_long += ai_score("RSI", regime)
+
     elif rsi_val <= 36:
-        score_long += 12
+        score_long += ai_score("RSI", regime) - 6
 
     if price <= lower * 1.003:
         score_long += 12
+
     elif bb_pos <= 0.20:
         score_long += 8
         reasons_long.append("Band altına yakın")
 
     if ema20 > ema50:
-        score_long += 8
+        score_long += ai_score("EMA", regime)
         reasons_long.append("EMA trend yukarı")
 
     if histogram is not None and histogram > 0:
-        score_long += 6
+        score_long += ai_score("MACD", regime)
         reasons_long.append("MACD pozitif")
 
     if atr_ratio >= 0.0025:
-        score_long += 10
+        score_long += ai_score("ATR", regime)
         reasons_long.append("Volatilite yeterli")
 
     if atr_ratio >= 0.0040:
@@ -226,70 +229,73 @@ def analyze_symbol(symbol: str):
         reasons_long.append("Son mum toparlanıyor")
 
     if momentum_up:
-        score_long += 8
+        score_long += ai_score("MOMENTUM", regime)
         reasons_long.append("Momentum yukarı")
 
     if liquidity_sweep_long(candles):
-        score_long += 18
+        score_long += ai_score("LIQUIDITY", regime)
         reasons_long.append("Likidite sweep long")
 
     if false_breakout_bearish(candles):
-        score_long += 10
+        score_long += ai_score("FALSE_BREAKOUT", regime)
         reasons_long.append("Fake breakout aşağı")
 
     if volatility_expansion(candles, atr_val):
-        score_long += 8
+        score_long += ai_score("VOLATILITY", regime)
         reasons_long.append("Volatilite patlaması")
 
     if squeeze:
-        score_long += 6
+        score_long += ai_score("SQUEEZE", regime)
         reasons_long.append("ATR squeeze breakout")
 
     if displacement_bullish(candles):
-        score_long += 16
+        score_long += ai_score("DISPLACEMENT", regime)
         reasons_long.append("Bullish displacement")
 
     if pd_zone == "DISCOUNT":
-        score_long += 12
+        score_long += ai_score("PD_ZONE", regime)
         reasons_long.append("Discount zone")
 
     if trend_1h == "bullish":
-        score_long += 8
+        score_long += ai_score("TREND_1H", regime)
         reasons_long.append("1H Bullish")
 
     if trend_4h == "bullish":
-        score_long += 15
+        score_long += ai_score("TREND_4H", regime)
         reasons_long.append("4H Bullish")
-        
+
     if trend_strength >= 70:
-        score_long += 10
+        score_long += ai_score("TREND_STRENGTH", regime)
         reasons_long.append("Güçlü ana trend")
+        
     # ================= SHORT =================
 
     if rsi_val >= 68:
-        score_short += 18
+        score_short += ai_score("RSI", regime)
         reasons_short.append("RSI güçlü tepe")
+
     elif rsi_val >= 64:
-        score_short += 12
+        score_short += ai_score("RSI", regime) - 6
         reasons_short.append("RSI tepe bölgesi")
 
     if price >= upper * 0.997:
         score_short += 12
         reasons_short.append("Üst Bollinger teması")
+
     elif bb_pos >= 0.80:
         score_short += 8
         reasons_short.append("Band üstüne yakın")
 
     if ema20 < ema50:
-        score_short += 8
+        score_short += ai_score("EMA", regime)
         reasons_short.append("EMA trend aşağı")
 
     if histogram is not None and histogram < 0:
-        score_short += 6
+        score_short += ai_score("MACD", regime)
         reasons_short.append("MACD negatif")
 
     if atr_ratio >= 0.0025:
-        score_short += 10
+        score_short += ai_score("ATR", regime)
         reasons_short.append("Volatilite yeterli")
 
     if atr_ratio >= 0.0040:
@@ -301,69 +307,44 @@ def analyze_symbol(symbol: str):
         reasons_short.append("Son mum zayıf")
 
     if momentum_down:
-        score_short += 8
+        score_short += ai_score("MOMENTUM", regime)
         reasons_short.append("Momentum aşağı")
 
     if liquidity_sweep_short(candles):
-        score_short += 18
+        score_short += ai_score("LIQUIDITY", regime)
         reasons_short.append("Likidite sweep short")
 
     if false_breakout_bullish(candles):
-        score_short += 10
+        score_short += ai_score("FALSE_BREAKOUT", regime)
         reasons_short.append("Fake breakout yukarı")
 
     if volatility_expansion(candles, atr_val):
-        score_short += 8
+        score_short += ai_score("VOLATILITY", regime)
         reasons_short.append("Volatilite patlaması")
 
     if squeeze:
-        score_short += 6
+        score_short += ai_score("SQUEEZE", regime)
         reasons_short.append("ATR squeeze breakout")
 
     if displacement_bearish(candles):
-        score_short += 16
+        score_short += ai_score("DISPLACEMENT", regime)
         reasons_short.append("Bearish displacement")
 
     if pd_zone == "PREMIUM":
-        score_short += 12
+        score_short += ai_score("PD_ZONE", regime)
         reasons_short.append("Premium zone")
 
     if trend_1h == "bearish":
-        score_short += 8
+        score_short += ai_score("TREND_1H", regime)
         reasons_short.append("1H Bearish")
 
     if trend_4h == "bearish":
-        score_short += 15
+        score_short += ai_score("TREND_4H", regime)
         reasons_short.append("4H Bearish")
 
     if trend_strength >= 70:
-        score_short += 10
+        score_short += ai_score("TREND_STRENGTH", regime)
         reasons_short.append("Güçlü ana trend")
-
-    direction = None
-    score = 0
-    reasons = []
-    if regime == "RANGE" and abs(score_long - score_short) < 10:
-        return None, f"{symbol} range market kararsız"
-
-    if score_long >= SCORE_THRESHOLD and score_long > score_short:
-        direction = "BUY"
-        score = score_long
-        reasons = reasons_long
-
-    elif score_short >= SCORE_THRESHOLD and score_short > score_long:
-        direction = "SELL"
-        score = score_short
-        reasons = reasons_short
-
-    else:
-        debug = (
-            f"{symbol} setup yok | "
-            f"LONG={score_long} SHORT={score_short} "
-            f"RSI={rsi_val:.2f} ATR%={(atr_ratio * 100):.2f} "
-            f"Price={format_price(price)}"
-        )
-        return None, debug
 
     # =========================
     # CANDLE MANIPULATION FILTER
