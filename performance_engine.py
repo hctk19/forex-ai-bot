@@ -31,7 +31,9 @@ def save_trade_result(
     result,
     direction,
     score,
-    rr
+    rr,
+    risk_amount,
+    reward_amount
 ):
 
     initialize_performance()
@@ -41,11 +43,14 @@ def save_trade_result(
         writer = csv.writer(f)
 
         writer.writerow([
+            datetime.now().strftime("%Y-%m-%d %H:%M"),
             symbol,
             result,
             direction,
             score,
-            rr
+            rr,
+            risk_amount,
+            reward_amount
         ])
 
 def get_statistics():
