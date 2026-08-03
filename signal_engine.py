@@ -113,9 +113,9 @@ def analyze_symbol(symbol: str):
         spread_atr_ratio = current_spread / atr_val
 
         if regime == "TREND":
-            max_spread = 0.60
+            max_spread = 0.70
         else:
-            max_spread = 0.45
+            max_spread = 0.50
 
         if spread_atr_ratio > max_spread:
             return None, (
@@ -356,7 +356,7 @@ def analyze_symbol(symbol: str):
 
     wick = range_candle - body
 
-    if wick > body * 1.5:
+    if wick > body * 1.7:
         return None, f"{symbol} wick manipulation"
 
     candle_strength = body / range_candle
