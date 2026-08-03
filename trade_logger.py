@@ -114,13 +114,17 @@ def update_trade_flags(
 
     for i in range(len(rows) - 1, 0, -1):
 
-        if rows[i][1] == symbol and rows[i][-1] == "OPEN":
+        if rows[i][1] == symbol and rows[i][18] == "OPEN":
 
             if tp1_hit is not None:
                 rows[i][15] = str(tp1_hit)
 
             if break_even is not None:
+
                 rows[i][16] = str(break_even)
+
+                # Stop Loss'u Entry Price'a taşı
+                rows[i][6] = rows[i][3]
 
             if trailing is not None:
                 rows[i][17] = str(trailing)
