@@ -1,4 +1,3 @@
-from money_manager import update_balance_after_trade
 import requests
 
 from config import TG_BOT_TOKEN, TG_CHAT_ID
@@ -32,7 +31,7 @@ def build_message(signal):
     news_bias = signal.get("news_bias", 0)
     news_notes = ", ".join(signal.get("news_notes", [])[:3])
 
-    money = signal.get("money", {})
+    
 
     score_display = min(signal["score"], 100)
 
@@ -51,14 +50,10 @@ def build_message(signal):
 
         f"━━━━━━━━━━━━━━━━━━\n\n"
 
-        f"💰 Bakiye : {money.get('balance',0):.2f}$\n"
-        f"📦 Lot : {money.get('lot',0)}\n"
-        f"📉 Risk : {money.get('risk_amount',0):.2f}$\n"
-        f"📈 Hedef : {money.get('reward_amount',0):.2f}$\n"
-        f"⚖️ RR : {money.get('rr',0)}\n\n"
-
-        f"💵 TP Sonrası : {money.get('balance_after_tp',0):.2f}$\n"
-        f"💵 SL Sonrası : {money.get('balance_after_sl',0):.2f}$\n\n"
+        f"📦 Lot : {signal['lot']}\n"
+        f"📉 Risk : ${signal['risk_amount']:.2f}\n"
+        f"📈 Hedef : ${signal['reward_amount']:.2f}\n"
+        f"⚖️ RR : {signal['rr']:.2f}\n\n"
 
         f"━━━━━━━━━━━━━━━━━━\n\n"
 
