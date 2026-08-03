@@ -55,10 +55,6 @@ def update_balance_after_trade(result):
 
 def calculate_position_size(symbol, entry, sl):
 
-    ...
-
-def calculate_position_size(symbol, entry, sl):
-
     account = load_account()
 
     balance = account["balance"]
@@ -123,7 +119,11 @@ def calculate_position_size(symbol, entry, sl):
         2
     )
 
-    rr = reward_amount / risk_amount
+    rr = (
+    reward_amount / risk_amount
+    if risk_amount > 0
+    else 0
+    )
 
     return {
 
