@@ -113,12 +113,8 @@ def analyze_symbol(symbol: str):
 
     if regime == "UNKNOWN":
         return None, f"{symbol} regime belirlenemedi"
-        
-    spread_ratio = current_spread / price
 
-    if spread_ratio > 0.0015:
-        return None, f"{symbol} spread pahalı"
-
+    
     trend_1h = trend["1h"]
     trend_4h = trend["4h"]
 
@@ -136,20 +132,24 @@ def analyze_symbol(symbol: str):
     current_spread = last["high"] - last["low"]
 
     if atr_val and atr_val > 0:
+
         spread_atr_ratio = current_spread / atr_val
 
-        if spread_atr_ratio > 0.48:
-            return None, f"{symbol} spread ATR'e göre pahalı"
-            
+        if regime == "TREND":
+            max_spread = 0.60
+        else:
+            max_spread = 0.45
+
+        if spread_atr_ratio > max_spread:
+            return None, (
+                f"{symbol} spread yüksek "
+                f"({spread_atr_ratio:.2f} ATR)"
+            )
     # ATR güvenlik kontrolü
     if atr_val is None:
         return None, f"{symbol} ATR hesaplanamadı"
 # spread filtresi
-    spread = last["high"] - last["low"]
-
-    if atr_val and spread > atr_val * 2:
-        return None, f"{symbol} spread çok yüksek"
-
+    
     # displacement kontrolü
     current_range = candles[-1]["high"] - candles[-1]["low"]
     strong_move = current_range > atr_val * 0.8
