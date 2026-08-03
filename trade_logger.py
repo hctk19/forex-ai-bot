@@ -23,7 +23,8 @@ def log_trade(signal):
                 "symbol",
                 "direction",
                 "entry",
-                "tp",
+                "tp1",
+                "tp2",
                 "sl",
                 "lot",
                 "balance",
@@ -33,6 +34,8 @@ def log_trade(signal):
                 "score",
                 "rsi",
                 "atr_percent",
+                "break_even",
+                "trailing",
                 "result"
             ])
 
@@ -43,24 +46,29 @@ def log_trade(signal):
             signal["direction"],
 
             signal["price"],
-            signal["tp"],
+            signal["tp1"],
+            signal["tp2"],
             signal["sl"],
 
-            money.get("lot", 0),
+            signal["lot"],
 
             money.get("balance", 0),
 
-            money.get("risk_amount", 0),
+            signal["risk_amount"],
 
-            money.get("reward_amount", 0),
+            signal["reward_amount"],
 
-            money.get("rr", 0),
+            signal["rr"],
 
             signal["score"],
 
             round(signal["rsi"], 2),
 
             round(signal["atr_ratio"] * 100, 2),
+
+            signal["break_even"],
+
+            signal["trailing"],
 
             "OPEN"
         ])
