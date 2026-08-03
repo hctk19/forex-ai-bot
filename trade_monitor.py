@@ -80,7 +80,8 @@ def check_trade_results():
                     break_even=True,
                     trailing=True
                 )
-
+                
+                sl = price
                 send_telegram(
                     f"""✅ TP1 HIT
 
@@ -154,6 +155,7 @@ def check_trade_results():
                     trailing=True
                 )
 
+                sl = price
                 send_telegram(
                     f"""✅ TP1 HIT
 
