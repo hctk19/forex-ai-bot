@@ -208,6 +208,16 @@ def run_scan():
 
             continue
 
+        valid, reason = validate_signal(signal)
+
+        if not valid:
+
+            log(
+                f"{signal['symbol']} filtre reddetti: {reason}"
+            )
+
+            continue
+
         news_comment = analyze_news(
             signal["symbol"],
             theme_state,
