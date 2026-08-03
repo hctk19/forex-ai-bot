@@ -1,6 +1,7 @@
 from trend_engine import get_market_trend
 from stop_engine import calculate_stop
 from ai_score_engine import ai_score
+from position_manager import build_position_plan
 from utils import format_price
 from money_manager import calculate_position_size
 from indicators import (
@@ -397,7 +398,11 @@ def analyze_symbol(symbol: str):
         price,
         sl
     )
-
+    position = build_position_plan(
+        price,
+        sl,
+        direction
+    )
     signal = {
         "symbol": symbol,
         "direction": direction,
@@ -413,11 +418,16 @@ def analyze_symbol(symbol: str):
         "lot": lot_info["lot"],
         "risk_amount": lot_info["risk_amount"],
         "reward_amount": lot_info["reward_amount"],
-        "rr": lot_info["rr"]
+        "rr": lot_info["rr"],
+
+        "tp1": position["tp1"],
+        "tp2": position["tp2"],
+        "break_even": position["break_even_after_tp1"],
+        "close_percent": position["close_percent_tp1"],
+        "trailing": position["trail_after_tp1"]
     }
 
     return signal, (
         f"{symbol} sinyal bulundu | "
         f"{direction} | skor={score}"
     )
-
