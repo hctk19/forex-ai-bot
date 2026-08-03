@@ -95,7 +95,7 @@ def check_trade_results():
 
                 update_trade_result(symbol, "TP")
 
-            save_trade_result(
+                save_trade_result(
                 symbol,
                 "TP",
                 direction,
@@ -117,7 +117,7 @@ def check_trade_results():
 
                 update_trade_result(symbol, "SL")
 
-            save_trade_result(
+                save_trade_result(
                 symbol,
                 "SL",
                 direction,
@@ -166,7 +166,7 @@ def check_trade_results():
 
                 update_trade_result(symbol, "TP")
 
-            save_trade_result(
+                save_trade_result(
                 symbol,
                 "TP",
                 direction,
@@ -190,7 +190,7 @@ def check_trade_results():
 
                 update_trade_result(symbol, "SL")
 
-            save_trade_result(
+                save_trade_result(
                 symbol,
                 "SL",
                 direction,
