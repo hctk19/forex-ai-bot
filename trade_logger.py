@@ -12,8 +12,6 @@ def log_trade(signal):
 
     file_exists = os.path.isfile("trade_log.csv")
 
-    money = signal.get("money", {})
-
     with open("trade_log.csv", "a", newline="") as file:
 
         writer = csv.writer(file)
@@ -55,7 +53,7 @@ def log_trade(signal):
 
             signal["lot"],
 
-            money.get("balance", 0),
+            get_current_balance(),
 
             signal["risk_amount"],
 
