@@ -95,13 +95,13 @@ def check_trade_results():
 
                 update_trade_result(symbol, "TP")
 
-                save_trade_result(
-                    symbol,
-                    "TP",
-                    direction,
-                    score,
-                    rr
-                )
+            save_trade_result(
+                symbol,
+                "TP",
+                direction,
+                score,
+                rr
+            )
 
                 new_balance = update_balance_after_trade("TP")
 
@@ -117,13 +117,15 @@ def check_trade_results():
 
                 update_trade_result(symbol, "SL")
 
-                save_trade_result(
-                    symbol,
-                    "SL",
-                    direction,
-                    score,
-                    rr
-                )
+            save_trade_result(
+                symbol,
+                "SL",
+                direction,
+                score,
+                rr,
+                risk_amount,
+                reward_amount
+            )
 
                 new_balance = update_balance_after_trade("SL")
 
@@ -164,13 +166,15 @@ def check_trade_results():
 
                 update_trade_result(symbol, "TP")
 
-                save_trade_result(
-                    symbol,
-                    "TP",
-                    direction,
-                    score,
-                    rr
-                )
+            save_trade_result(
+                symbol,
+                "TP",
+                direction,
+                score,
+                rr,
+                risk_amount,
+                reward_amount
+            )
 
                 new_balance = update_balance_after_trade("TP")
 
@@ -186,13 +190,15 @@ def check_trade_results():
 
                 update_trade_result(symbol, "SL")
 
-                save_trade_result(
-                    symbol,
-                    "SL",
-                    direction,
-                    score,
-                    rr
-                )
+            save_trade_result(
+                symbol,
+                "SL",
+                direction,
+                score,
+                rr,
+                risk_amount,
+                reward_amount
+            )
 
                 new_balance = update_balance_after_trade("SL")
 
