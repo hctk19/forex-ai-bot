@@ -19,6 +19,7 @@ from news_engine import (
 from risk_engine import calculate_risk
 from trade_planner import build_trade_plan
 from utils import format_price, log
+from trade_filter import validate_signal
 from telegram_engine import send_telegram, build_message
 from calendar_engine import (
     fetch_economic_calendar,
