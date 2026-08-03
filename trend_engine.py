@@ -7,7 +7,8 @@ def get_market_trend(symbol):
     trend = {
         "4h": "neutral",
         "1h": "neutral",
-        "15m": "neutral"
+        "15m": "neutral",
+        "strength": 0
     }
 
     timeframes = {
@@ -15,6 +16,8 @@ def get_market_trend(symbol):
         "1h": "1h",
         "15m": "15min"
     }
+
+    strength = 0
 
     for key, tf in timeframes.items():
 
@@ -28,10 +31,28 @@ def get_market_trend(symbol):
         ema50 = ema(closes, 50)
         ema200 = ema(closes, 200)
 
+        price = closes[-1]
+
         if ema50 > ema200:
+
             trend[key] = "bullish"
 
+            if price > ema50:
+                strength += 15
+
+            if ema50 > ema200 * 1.002:
+                strength += 10
+
         elif ema50 < ema200:
+
             trend[key] = "bearish"
+
+            if price < ema50:
+                strength += 15
+
+            if ema50 < ema200 * 0.998:
+                strength += 10
+
+    trend["strength"] = min(strength, 100)
 
     return trend
