@@ -64,7 +64,7 @@ def check_trade_results():
 
         if direction == "BUY":
 
-            if price >= tp:
+            if price >= tp2:
 
                 update_trade_result(symbol, "TP")
 
@@ -75,7 +75,7 @@ def check_trade_results():
 
 📈 {symbol}
 
-TP : {format_price(tp)}
+TP2 : {format_price(tp2)}
 
 💰 Yeni Bakiye : {new_balance:.2f}$"""
                 )
@@ -102,7 +102,7 @@ SL : {format_price(sl)}
 
         elif direction == "SELL":
 
-            if price <= tp:
+            if price <= tp2:
 
                 update_trade_result(symbol, "TP")
 
@@ -113,7 +113,7 @@ SL : {format_price(sl)}
 
 📈 {symbol}
 
-TP : {format_price(tp)}
+TP2 : {format_price(tp2)}
 
 💰 Yeni Bakiye : {new_balance:.2f}$"""
                 )
