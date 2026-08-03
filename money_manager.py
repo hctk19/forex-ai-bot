@@ -1,5 +1,61 @@
+import json
 import math
+import os
 
+ACCOUNT_FILE = "balance.json"
+
+
+def load_account():
+
+    if not os.path.isfile(ACCOUNT_FILE):
+
+        account = {
+            "balance": 400,
+            "risk_percent": 9,
+            "target_percent": 15
+        }
+
+        with open(ACCOUNT_FILE, "w") as f:
+            json.dump(account, f, indent=4)
+
+        return account
+
+    with open(ACCOUNT_FILE, "r") as f:
+        return json.load(f)
+
+
+def save_account(account):
+
+    with open(ACCOUNT_FILE, "w") as f:
+        json.dump(account, f, indent=4)
+
+
+def update_balance_after_trade(result):
+
+    account = load_account()
+
+    if result == "TP":
+
+        account["balance"] = round(
+            account["balance"] * (1 + account["target_percent"] / 100),
+            2
+        )
+
+    elif result == "SL":
+
+        account["balance"] = round(
+            account["balance"] * (1 - account["risk_percent"] / 100),
+            2
+        )
+
+    save_account(account)
+
+    return account["balance"]
+
+
+def calculate_position_size(symbol, entry, sl):
+
+    ...
 
 def calculate_position_size(symbol, entry, sl):
 
