@@ -2,10 +2,14 @@ import os
 import csv
 
 from data_provider import fetch_ohlc
-from trade_logger import update_trade_result
+from trade_logger import (
+    update_trade_result,
+    update_trade_flags,
+)
 from telegram_engine import send_telegram
 from utils import format_price
 from money_manager import update_balance_after_trade
+from performance_engine import save_trade_result
 
 
 def check_trade_results():
@@ -38,15 +42,19 @@ def check_trade_results():
 
         atr_percent = float(row[14])
 
-        break_even = (
+        tp1_hit = (
             row[15] == "True"
         )
 
-        trailing = (
+        break_even_active = (
             row[16] == "True"
         )
 
-        result = row[17]
+        trailing_active = (
+            row[17] == "True"
+        )
+
+        result = row[18]
 
         if result != "OPEN":
             continue
@@ -58,7 +66,6 @@ def check_trade_results():
 
         price = candles[-1]["close"]
 
-        tp1_hit = False
         # =========================
         # BUY
         # =========================
