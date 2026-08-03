@@ -5,6 +5,7 @@ from utils import format_price
 
 
 def send_telegram(text: str):
+
     url = f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendMessage"
 
     payload = {
@@ -13,7 +14,12 @@ def send_telegram(text: str):
     }
 
     try:
-        r = requests.post(url, data=payload, timeout=15)
+
+        r = requests.post(
+            url,
+            data=payload,
+            timeout=15
+        )
 
         if r.status_code != 200:
             print(f"Telegram hata {r.status_code}: {r.text}")
@@ -31,8 +37,6 @@ def build_message(signal):
     news_bias = signal.get("news_bias", 0)
     news_notes = ", ".join(signal.get("news_notes", [])[:3])
 
-    
-
     score_display = min(signal["score"], 100)
 
     direction_icon = (
@@ -42,7 +46,9 @@ def build_message(signal):
     )
 
     return (
+
         f"{direction_icon} {signal['direction']} | {signal['symbol']}\n"
+
         f"━━━━━━━━━━━━━━━━━━\n\n"
 
         f"📍 Entry\n"
@@ -51,8 +57,17 @@ def build_message(signal):
         f"🛑 Stop Loss\n"
         f"{format_price(signal['sl'])}\n\n"
 
-        f"🎯 Take Profit\n"
-        f"{format_price(signal['tp'])}\n\n"
+        f"🎯 TP1 ({signal['close_percent']}%)\n"
+        f"{format_price(signal['tp1'])}\n\n"
+
+        f"🎯 TP2\n"
+        f"{format_price(signal['tp2'])}\n\n"
+
+        f"🔒 Break Even\n"
+        f"{'Aktif' if signal['break_even'] else 'Pasif'}\n\n"
+
+        f"📈 Trailing Stop\n"
+        f"{'Aktif' if signal['trailing'] else 'Pasif'}\n\n"
 
         f"━━━━━━━━━━━━━━━━━━\n\n"
 
@@ -64,9 +79,9 @@ def build_message(signal):
         f"━━━━━━━━━━━━━━━━━━\n\n"
 
         f"📊 Güven : {score_display}%\n"
-        f"📈 Market : {signal.get('regime','?')}\n"
+        f"📈 Market : {signal.get('regime', '?')}\n"
         f"📉 RSI : {signal['rsi']:.2f}\n"
-        f"📏 ATR : {(signal['atr_ratio']*100):.2f}%\n"
+        f"📏 ATR : {(signal['atr_ratio'] * 100):.2f}%\n"
         f"📰 News Bias : {news_bias}\n"
 
         + (
