@@ -1,3 +1,4 @@
+from datetime import datetime
 import csv
 import os
 
@@ -15,13 +16,15 @@ def initialize_performance():
         writer = csv.writer(f)
 
         writer.writerow([
+            "time",
             "symbol",
             "result",
             "direction",
             "score",
-            "rr"
+            "rr",
+            "risk_amount",
+            "reward_amount"
         ])
-
 
 def save_trade_result(
     symbol,
