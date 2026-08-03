@@ -131,3 +131,22 @@ def update_trade_flags(
 
         writer = csv.writer(file)
         writer.writerows(rows)
+
+def has_open_trade(symbol):
+
+    if not os.path.isfile("trade_log.csv"):
+        return False
+
+    with open("trade_log.csv") as f:
+
+        rows = list(csv.reader(f))
+
+    for row in rows[1:]:
+
+        if (
+            row[1] == symbol
+            and row[18] == "OPEN"
+        ):
+            return True
+
+    return False
