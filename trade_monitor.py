@@ -83,6 +83,19 @@ def check_trade_results():
                 )
                 
                 sl = price
+
+                elif trailing_active:
+
+                new_sl = price - abs(tp2 - tp1) * 0.25
+
+                if new_sl > sl:
+
+                    update_stop_loss(
+                        symbol,
+                        new_sl
+                    )
+
+                    sl = new_sl
                 send_telegram(
                     f"""✅ TP1 HIT
 
@@ -157,6 +170,18 @@ def check_trade_results():
                 )
 
                 sl = price
+            elif trailing_active:
+
+                new_sl = price + abs(tp2 - tp1) * 0.25
+
+                if new_sl < sl:
+
+                    update_stop_loss(
+                        symbol,
+                        new_sl
+                    )
+
+                    sl = new_sl
                 send_telegram(
                     f"""✅ TP1 HIT
 
