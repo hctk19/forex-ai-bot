@@ -115,3 +115,4 @@ def build_message(signal):
         + f"⚠️ Risk : {risk_score}/10\n"
 
         + f"🎯 AI Güveni : {confidence}%"
+    )
