@@ -3,6 +3,8 @@ import os
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
+from money_manager import get_current_balance
+
 TR_TZ = ZoneInfo("Europe/Istanbul")
 
 
