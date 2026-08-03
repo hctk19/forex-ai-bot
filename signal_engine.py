@@ -101,7 +101,7 @@ def analyze_symbol(symbol: str):
     ema50 = ema(closes, 50)
 
     # ===== MACD ve ATR =====
-    macd_line, signal_line, histogram = macd(closes)
+    _, _, histogram = macd(closes)
     atr_val = atr(candles, 14)
     
     # ===== SPREAD vs ATR FILTER =====
@@ -135,13 +135,6 @@ def analyze_symbol(symbol: str):
     last_range = candles[-1]["high"] - candles[-1]["low"]
     prev_range = candles[-2]["high"] - candles[-2]["low"]
 
-    # Liquidity Sweep
-    prev_high = candles[-2]["high"]
-    prev_low = candles[-2]["low"]
-
-    last_high = candles[-1]["high"]
-    last_low = candles[-1]["low"]
-    last_close = candles[-1]["close"]
 
     # düşük volatilite filtresi
     if last_range < atr_val * 0.20 and prev_range < atr_val * 0.20:
