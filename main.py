@@ -190,10 +190,19 @@ def run_scan():
     candidates.sort(key=lambda x: x["score"], reverse=True)
 
     for signal in candidates:
+
         if has_open_trade(signal["symbol"]):
 
             log(
                 f"{signal['symbol']} açık işlem var. Yeni sinyal gönderilmiyor."
+            )
+
+            continue
+
+        if not cooldown_ok(signal["symbol"]):
+
+            log(
+                f"{signal['symbol']} cooldown aktif."
             )
 
             continue
