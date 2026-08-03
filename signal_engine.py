@@ -384,7 +384,7 @@ def analyze_symbol(symbol: str):
     if candle_strength < 0.35:
         return None, f"{symbol} weak candle"
 
-        if direction == "BUY":
+    if direction == "BUY":
         sl = price - atr_val * 1.5
     else:
         sl = price + atr_val * 1.5
