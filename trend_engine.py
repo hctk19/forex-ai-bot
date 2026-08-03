@@ -25,11 +25,14 @@ def get_market_trend(symbol):
 
         if not candles or len(candles) < 220:
             continue
-
+            
         closes = [c["close"] for c in candles]
 
         ema50 = ema(closes, 50)
         ema200 = ema(closes, 200)
+
+        if ema50 is None or ema200 is None:
+            continue
 
         price = closes[-1]
 
