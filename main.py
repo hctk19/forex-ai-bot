@@ -6,7 +6,10 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 import requests
 
-from trade_logger import log_trade
+from trade_logger import (
+    log_trade,
+    has_open_trade,
+)
 from news_engine import (
     analyze_news,
     fetch_general_market_news,
@@ -187,6 +190,13 @@ def run_scan():
     candidates.sort(key=lambda x: x["score"], reverse=True)
 
     for signal in candidates:
+        if has_open_trade(signal["symbol"]):
+
+            log(
+                f"{signal['symbol']} açık işlem var. Yeni sinyal gönderilmiyor."
+            )
+
+            continue
 
         send_telegram(build_message(signal))
 
