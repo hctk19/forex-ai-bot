@@ -321,7 +321,12 @@ def analyze_symbol(symbol: str):
     if trend_strength >= 70:
         score_short += ai_score("TREND_STRENGTH", regime)
         reasons_short.append("Güçlü ana trend")
-    
+
+    log(
+        f"{symbol} | "
+        f"LONG={score_long} -> {reasons_long} | "
+        f"SHORT={score_short} -> {reasons_short}"
+    )
     direction = None
     score = 0
     reasons = []
