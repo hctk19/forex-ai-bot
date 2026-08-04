@@ -72,7 +72,7 @@ Reasons:
 
         response = client.chat.completions.create(
 
-            model="gpt-4.1-mini",
+            model="gpt-5"
 
             temperature=0.2,
 
@@ -113,3 +113,41 @@ Reasons:
             "risks":[]
 
         }
+
+if __name__ == "__main__":
+
+    signal = {
+
+        "symbol": "XAU/USD",
+
+        "direction": "BUY",
+
+        "score": 84,
+
+        "rr": 2.56,
+
+        "regime": "TREND",
+
+        "rsi": 32,
+
+        "atr_ratio": 0.42,
+
+        "news_bias": 8,
+
+        "reasons": [
+
+            "EMA Trend",
+
+            "Liquidity Sweep",
+
+            "Order Block",
+
+            "BOS"
+
+        ]
+
+    }
+
+    print(
+        analyze_signal(signal)
+    )
