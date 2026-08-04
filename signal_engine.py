@@ -84,8 +84,7 @@ def analyze_symbol(symbol: str):
 
     price = last["close"]
     
-    # ===== SPREAD FILTER =====
-    current_spread = last["high"] - last["low"]
+    # ===== MARKET REGIME =====
     regime = market_regime(candles)
 
     if regime == "UNKNOWN":
