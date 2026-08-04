@@ -6,20 +6,41 @@ def fetch_ohlc(symbol: str, interval="15min", outputsize=120):
     try:
 
         symbol_map = {
+
+            # ======================
+            # METALS
+            # ======================
+
             "XAU/USD": "GC=F",
             "XAG/USD": "SI=F",
+
+            # ======================
+            # CRYPTO
+            # ======================
+
             "BTC/USD": "BTC-USD",
             "ETH/USD": "ETH-USD",
-            "SPX": "^GSPC",
+
+            # ======================
+            # INDICES
+            # ======================
+
+            "SPX500": "^GSPC",
             "NAS100": "^NDX",
             "US30": "^DJI",
             "GER40": "^GDAXI",
             "UK100": "^FTSE",
-            "USOIL": "CL=F",
-            "UKOIL": "BZ=F",
-            "NATGAS": "NG=F"
-        }
+            "JPN225": "^N225",
 
+            # ======================
+            # ENERGY
+            # ======================
+
+            "BRENT": "BZ=F",
+            "WTI": "CL=F",
+            "NATGAS": "NG=F",
+
+        }
         yf_symbol = symbol_map.get(symbol, symbol.replace("/", "") + "=X")
 
         data = yf.download(
