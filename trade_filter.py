@@ -1,4 +1,5 @@
 from trade_logger import has_open_trade
+from config import SCORE_THRESHOLD
 
 
 def validate_signal(signal):
@@ -8,11 +9,11 @@ def validate_signal(signal):
         return False, "Open trade"
 
     # Minimum skor
-    if signal["score"] < 70:
+    if signal["score"] < SCORE_THRESHOLD:
         return False, "Score düşük"
 
     # Minimum RR
-    if signal["rr"] < 2.0:
+    if signal["rr"] < 1.5:
         return False, "RR düşük"
 
     # ATR çok düşük
@@ -20,7 +21,7 @@ def validate_signal(signal):
         return False, "ATR düşük"
 
     # Sebep sayısı
-    if len(signal["reasons"]) < 5:
+    if len(signal["reasons"]) < 4:
         return False, "Yetersiz konfluens"
 
     return True, "OK"
