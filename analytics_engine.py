@@ -468,3 +468,51 @@ if __name__ == "__main__":
     print()
 
     print(build_ai_report())
+
+def get_symbol_ai(symbol):
+
+    stats = calculate_statistics()
+
+    symbols = symbol_statistics()
+
+    data = symbols.get(symbol)
+
+    if not data:
+
+        return {
+            "winrate": stats["winrate"],
+            "symbol_winrate": "-",
+            "avg_rr": "-",
+            "avg_score": "-",
+            "confidence": "Yeni"
+        }
+
+    if data["WinRate"] >= 70:
+
+        confidence = "🟢 Yüksek"
+
+    elif data["WinRate"] >= 60:
+
+        confidence = "🟡 İyi"
+
+    elif data["WinRate"] >= 50:
+
+        confidence = "🟠 Orta"
+
+    else:
+
+        confidence = "🔴 Düşük"
+
+    return {
+
+        "winrate": stats["winrate"],
+
+        "symbol_winrate": data["WinRate"],
+
+        "avg_rr": data["AvgRR"],
+
+        "avg_score": data["AvgScore"],
+
+        "confidence": confidence
+
+    }
