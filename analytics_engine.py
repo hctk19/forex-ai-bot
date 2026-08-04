@@ -233,10 +233,6 @@ def print_report():
 
     print("=" * 60)
 
-if __name__ == "__main__":
-
-    print_report()
-
 from datetime import datetime
 
 
@@ -370,11 +366,7 @@ def print_time_statistics():
             f" | Win %{wr}"
 
         )
-if __name__ == "__main__":
 
-    print_report()
-
-    print_time_statistics()
 
 def build_ai_report():
 
