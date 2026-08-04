@@ -79,7 +79,7 @@ def analyze_symbol(symbol: str):
 
     closes = [c["close"] for c in candles]
 
-    last = candles[-2]
+    last = candles[-1]
     
 
     price = last["close"]
