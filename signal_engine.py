@@ -105,30 +105,31 @@ def analyze_symbol(symbol: str):
     _, _, histogram = macd(closes)
     atr_val = atr(candles, 14)
     
-    # ===== SPREAD vs ATR FILTER =====
-    current_spread = last["high"] - last["low"]
+    # ===== CANDLE RANGE FILTER =====
+    current_range = last["high"] - last["low"]
 
     if atr_val and atr_val > 0:
 
-        spread_atr_ratio = current_spread / atr_val
+        range_atr_ratio = current_range / atr_val
 
         if regime == "TREND":
-            max_spread = 0.85
+            max_range_ratio = 1.80
         else:
-            max_spread = 0.65
+            max_range_ratio = 1.50
+
         log(
             f"{symbol} | "
-            f"Range={current_spread:.5f} | "
+            f"Range={current_range:.5f} | "
             f"ATR={atr_val:.5f} | "
-            f"Ratio={spread_atr_ratio:.2f} | "
-            f"Limit={max_spread} | "
+            f"Ratio={range_atr_ratio:.2f} | "
+            f"Limit={max_range_ratio:.2f} | "
             f"Regime={regime}"
         )
 
-        if spread_atr_ratio > max_spread:
+        if range_atr_ratio > max_range_ratio:
             return None, (
-                f"{symbol} spread yüksek "
-                f"({spread_atr_ratio:.2f} ATR)"
+                f"{symbol} mum aralığı aşırı yüksek "
+                f"({range_atr_ratio:.2f} ATR)"
             )
     # ATR güvenlik kontrolü
     if atr_val is None:
@@ -136,13 +137,13 @@ def analyze_symbol(symbol: str):
 # spread filtresi
     
     # displacement kontrolü
-    current_range = candles[-1]["high"] - candles[-1]["low"]
+    current_range = last["high"] - last["low"]
 
     if current_range > atr_val * 2.5:
         return None, f"{symbol} news spike volatility"
     # candle range kontrolü
-    last_range = candles[-1]["high"] - candles[-1]["low"]
-    prev_range = candles[-2]["high"] - candles[-2]["low"]
+    last_range = last["high"] - last["low"]
+    prev_range = candles[-3]["high"] - candles[-3]["low"]
 
 
     # düşük volatilite filtresi
