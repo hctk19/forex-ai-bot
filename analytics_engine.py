@@ -236,3 +236,243 @@ def print_report():
 if __name__ == "__main__":
 
     print_report()
+
+from datetime import datetime
+
+
+def time_statistics():
+
+    performance = load_performance()
+
+    hours = Counter()
+    weekdays = Counter()
+
+    hour_tp = Counter()
+    weekday_tp = Counter()
+
+    for row in performance:
+
+        if "time" not in row:
+            continue
+
+        try:
+
+            dt = datetime.fromisoformat(
+                row["time"]
+            )
+
+        except:
+
+            continue
+
+        hour = dt.hour
+
+        day = dt.strftime("%A")
+
+        hours[hour] += 1
+
+        weekdays[day] += 1
+
+        if row["result"] == "TP":
+
+            hour_tp[hour] += 1
+
+            weekday_tp[day] += 1
+
+    return {
+
+        "hours": hours,
+
+        "days": weekdays,
+
+        "hour_tp": hour_tp,
+
+        "day_tp": weekday_tp
+
+    }
+
+def print_time_statistics():
+
+    data = time_statistics()
+
+    print("\n")
+    print("=" * 60)
+    print("⏰ SAAT ANALİZİ")
+    print("=" * 60)
+
+    for hour in sorted(data["hours"]):
+
+        total = data["hours"][hour]
+
+        tp = data["hour_tp"][hour]
+
+        wr = 0
+
+        if total:
+
+            wr = round(
+                tp / total * 100,
+                2
+            )
+
+        print(
+
+            f"{hour:02d}:00"
+
+            f" | Trade:{total:3}"
+
+            f" | TP:{tp:3}"
+
+            f" | Win %{wr}"
+
+        )
+
+    print("\n")
+    print("=" * 60)
+    print("📅 GÜN ANALİZİ")
+    print("=" * 60)
+
+    for day in [
+
+        "Monday",
+
+        "Tuesday",
+
+        "Wednesday",
+
+        "Thursday",
+
+        "Friday"
+
+    ]:
+
+        total = data["days"][day]
+
+        tp = data["day_tp"][day]
+
+        wr = 0
+
+        if total:
+
+            wr = round(
+                tp / total * 100,
+                2
+            )
+
+        print(
+
+            f"{day:10}"
+
+            f" | Trade:{total:3}"
+
+            f" | TP:{tp:3}"
+
+            f" | Win %{wr}"
+
+        )
+if __name__ == "__main__":
+
+    print_report()
+
+    print_time_statistics()
+
+def build_ai_report():
+
+    stats = calculate_statistics()
+
+    symbols = symbol_statistics()
+
+    report = []
+
+    report.append("🤖 AI ANALYTICS")
+    report.append("")
+
+    report.append(f"Toplam İşlem : {stats['total_trades']}")
+    report.append(f"Win Rate : %{stats['winrate']}")
+    report.append("")
+
+    if symbols:
+
+        best_symbol = max(
+            symbols.items(),
+            key=lambda x: x[1]["WinRate"]
+        )
+
+        worst_symbol = min(
+            symbols.items(),
+            key=lambda x: x[1]["WinRate"]
+        )
+
+        report.append("🏆 En Başarılı Parite")
+
+        report.append(
+            f"{best_symbol[0]} "
+            f"(%{best_symbol[1]['WinRate']})"
+        )
+
+        report.append("")
+
+        report.append("📉 En Zayıf Parite")
+
+        report.append(
+            f"{worst_symbol[0]} "
+            f"(%{worst_symbol[1]['WinRate']})"
+        )
+
+        report.append("")
+
+    if stats["winrate"] >= 70:
+
+        report.append("🟢 AI Güven : ÇOK YÜKSEK")
+
+    elif stats["winrate"] >= 60:
+
+        report.append("🟡 AI Güven : YÜKSEK")
+
+    elif stats["winrate"] >= 50:
+
+        report.append("🟠 AI Güven : ORTA")
+
+    else:
+
+        report.append("🔴 AI Güven : DÜŞÜK")
+
+    report.append("")
+
+    report.append("AI Yorumu")
+
+    if stats["winrate"] >= 70:
+
+        report.append(
+            "Bot son dönemde oldukça istikrarlı."
+        )
+
+    elif stats["winrate"] >= 60:
+
+        report.append(
+            "Performans iyi, mevcut filtreler korunabilir."
+        )
+
+    elif stats["winrate"] >= 50:
+
+        report.append(
+            "Filtre optimizasyonu önerilir."
+        )
+
+    else:
+
+        report.append(
+            "Strateji yeniden gözden geçirilmeli."
+        )
+
+    return "\n".join(report)
+
+if __name__ == "__main__":
+
+    print_report()
+
+    print_time_statistics()
+
+    print()
+
+    print(build_ai_report())
