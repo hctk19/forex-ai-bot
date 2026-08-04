@@ -6,8 +6,36 @@ from config import OPENAI_API_KEY
 client = OpenAI(
     api_key=OPENAI_API_KEY
 )
-def analyze_signal(signal):
 
+SYSTEM_PROMPT = """
+You are an institutional Forex trading analyst.
+
+Your job is NOT to create signals.
+
+Your job is ONLY to evaluate the signal provided.
+
+Rules:
+
+- Never change BUY or SELL.
+- Never change SL.
+- Never change TP.
+- Never invent market data.
+- Be objective.
+- Keep explanations short.
+- Return ONLY valid JSON.
+
+JSON format:
+
+{
+  "confidence": 0,
+  "summary": "",
+  "strengths": [],
+  "risks": []
+}
+"""
+
+def analyze_signal(signal):
+    
     prompt = f"""
 
 Symbol:
