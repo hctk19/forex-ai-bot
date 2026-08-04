@@ -170,7 +170,7 @@ def run_scan():
             if signal:
 
                 # Haber etkisini uygula
-                signal = apply_news_bias_to_signal(signal, theme_state)
+                # signal = apply_news_bias_to_signal(signal, theme_state)
 
                 # Trade planı oluştur (Money Manager)
                 signal = build_trade_plan(signal)
