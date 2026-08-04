@@ -140,6 +140,7 @@ def market_status_check():
 
 def run_scan():
 
+    global signals_sent_today
     events = fetch_economic_calendar()
 
     if not events:
