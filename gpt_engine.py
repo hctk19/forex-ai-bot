@@ -74,8 +74,6 @@ Reasons:
 
             model="gpt-5",
 
-            temperature=0.2,
-
             response_format={
                 "type": "json_object"
             },
