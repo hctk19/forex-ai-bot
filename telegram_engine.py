@@ -1,5 +1,5 @@
 import requests
-from analytics_engine import get_symbol_ai
+
 from config import TG_BOT_TOKEN, TG_CHAT_ID
 from utils import format_price
 
@@ -115,4 +115,38 @@ def build_message(signal):
         + f"⚠️ Risk : {risk_score}/10\n"
 
         + f"🎯 AI Güveni : {confidence}%"
-    )
+
+        + (
+
+            "\n\n━━━━━━━━━━━━━━━━━━\n\n"
+
+            + "🤖 GPT ANALİZİ\n\n"
+
+            + f"🎯 Güven : {int(signal['gpt'].get('confidence', 0) * 100)}%\n\n"
+
+            + "💪 Güçlü Yönler\n"
+
+            + "\n".join(
+                f"• {x}"
+                for x in signal["gpt"].get("strengths", [])
+            )
+
+            + "\n\n⚠️ Riskler\n"
+
+            + "\n".join(
+                f"• {x}"
+                for x in signal["gpt"].get("risks", [])
+            )
+
+            + "\n\n💬 Özet\n"
+
+            + signal["gpt"].get(
+                "summary",
+                "-"
+            )
+
+            if signal.get("gpt")
+
+            else ""
+
+        )
