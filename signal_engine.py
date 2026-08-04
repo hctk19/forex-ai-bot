@@ -396,10 +396,44 @@ def analyze_symbol(symbol: str):
             f"({candle_strength:.2f})"
         )
 
-    if direction == "BUY":
-        sl = price - atr_val * 1.5
+    # =========================
+    # DYNAMIC ATR MULTIPLIER
+    # =========================
+
+    if "XAU" in symbol or "XAG" in symbol:
+        atr_multiplier = 1.3
+
+    elif symbol in ["WTI", "BRENT"]:
+        atr_multiplier = 1.2
+
+    elif any(x in symbol for x in [
+        "US30",
+        "NAS100",
+        "SPX500",
+        "GER40",
+        "UK100",
+        "JPN225"
+    ]):
+        atr_multiplier = 1.8
+
+    elif regime == "TREND":
+        atr_multiplier = 1.2
+
     else:
-        sl = price + atr_val * 1.5
+        atr_multiplier = 1.0
+
+
+    if direction == "BUY":
+        sl = price - atr_val * atr_multiplier
+    else:
+        sl = price + atr_val * atr_multiplier
+
+    log(
+        f"{symbol} | "
+        f"ATR={atr_val:.5f} | "
+        f"ATRx={atr_multiplier:.2f} | "
+        f"SL Distance={abs(price-sl):.5f}"
+    )
 
     signal_tmp = {
         "direction": direction,
