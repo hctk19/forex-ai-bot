@@ -72,24 +72,24 @@ Reasons:
 
         response = client.chat.completions.create(
 
-            model="gpt-5"
+            model="gpt-5",
 
             temperature=0.2,
 
             response_format={
-                "type":"json_object"
+                "type": "json_object"
             },
 
             messages=[
 
                 {
-                    "role":"system",
-                    "content":SYSTEM_PROMPT
+                    "role": "system",
+                    "content": SYSTEM_PROMPT
                 },
 
                 {
-                    "role":"user",
-                    "content":prompt
+                    "role": "user",
+                    "content": prompt
                 }
 
             ]
