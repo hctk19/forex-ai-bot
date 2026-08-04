@@ -50,8 +50,12 @@ def fetch_ohlc(symbol: str, interval="15min", outputsize=120):
             progress=False
         )
 
-        # veri güvenlik kontrolü
         if data is None or data.empty:
+
+            print(
+                f"{symbol} -> {yf_symbol} veri bulunamadı"
+            )
+
             return []
 
         # MULTIINDEX FIX
