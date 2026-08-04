@@ -172,11 +172,11 @@ def analyze_symbol(symbol: str):
     
     # ================= LONG =================
 
-    if rsi_val <= 32:
+    if rsi_val <= 34:
         score_long += ai_score("RSI", regime)
 
-    elif rsi_val <= 36:
-        score_long += ai_score("RSI", regime) - 6
+    elif rsi_val <= 40:
+        score_long += ai_score("RSI", regime) - 3
 
     if price <= lower * 1.003:
         score_long += 12
@@ -247,12 +247,12 @@ def analyze_symbol(symbol: str):
         
     # ================= SHORT =================
 
-    if rsi_val >= 68:
+    if rsi_val >= 66:
         score_short += ai_score("RSI", regime)
         reasons_short.append("RSI güçlü tepe")
 
-    elif rsi_val >= 64:
-        score_short += ai_score("RSI", regime) - 6
+    elif rsi_val >= 60:
+        score_short += ai_score("RSI", regime) - 3
         reasons_short.append("RSI tepe bölgesi")
 
     if price >= upper * 0.997:
@@ -368,15 +368,34 @@ def analyze_symbol(symbol: str):
     if range_candle == 0:
         return None, f"{symbol} candle range sıfır"
 
-    wick = range_candle - body
+    upper_wick = high_p - max(open_p, close_p)
+    lower_wick = min(open_p, close_p) - low_p
 
-    if wick > body * 3:
-        return None, f"{symbol} wick manipulation"
+    # Manipülasyon filtresi
+    if direction == "BUY":
+        if upper_wick > body * 3.5:
+            return None, (
+                f"{symbol} üst fitil manipülasyonu"
+            )
+
+    else:
+        if lower_wick > body * 3.5:
+            return None, (
+                f"{symbol} alt fitil manipülasyonu"
+            )
 
     candle_strength = body / range_candle
 
-    if candle_strength < 0.35:
-        return None, f"{symbol} weak candle"
+    if regime == "TREND":
+        min_body_ratio = 0.25
+    else:
+        min_body_ratio = 0.20
+
+    if candle_strength < min_body_ratio:
+        return None, (
+            f"{symbol} weak candle "
+            f"({candle_strength:.2f})"
+        )
 
     if direction == "BUY":
         sl = price - atr_val * 1.5
@@ -402,10 +421,16 @@ def analyze_symbol(symbol: str):
     # ===== TP DISTANCE FILTER =====
     tp_distance = abs(tp - price)
 
-    current_spread = last["high"] - last["low"]
+    current_range = last["high"] - last["low"]
 
-    if tp_distance < current_spread * 3:
-        return None, f"{symbol} TP mesafesi spread'e göre çok dar"
+    # TP en az ATR'nin %60'ı kadar uzakta olmalı
+    min_tp_distance = max(current_range * 2.0, atr_val * 0.60)
+
+    if tp_distance < min_tp_distance:
+        return None, (
+            f"{symbol} TP çok yakın "
+            f"(TP={tp_distance:.5f} Min={min_tp_distance:.5f})"
+        )
 
     lot_info = calculate_position_size(
         symbol,
