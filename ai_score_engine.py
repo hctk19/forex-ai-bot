@@ -3,36 +3,36 @@ AI_SCORES = {
     "TREND": {
 
         "RSI": 8,
-        "EMA": 15,
-        "MACD": 12,
+        "EMA": 16,
+        "MACD": 14,
         "ATR": 8,
-        "MOMENTUM": 12,
+        "MOMENTUM": 14,
         "LIQUIDITY": 18,
-        "DISPLACEMENT": 16,
+        "DISPLACEMENT": 18,
         "FALSE_BREAKOUT": 10,
         "VOLATILITY": 10,
         "SQUEEZE": 8,
         "PD_ZONE": 12,
         "TREND_1H": 8,
-        "TREND_4H": 15,
+        "TREND_4H": 16,
         "TREND_STRENGTH": 12
     },
 
     "RANGE": {
 
         "RSI": 18,
-        "EMA": 4,
-        "MACD": 5,
+        "EMA": 8,
+        "MACD": 8,
         "ATR": 6,
-        "MOMENTUM": 5,
+        "MOMENTUM": 8,
         "LIQUIDITY": 18,
         "DISPLACEMENT": 10,
         "FALSE_BREAKOUT": 14,
-        "VOLATILITY": 5,
+        "VOLATILITY": 7,
         "SQUEEZE": 10,
         "PD_ZONE": 18,
-        "TREND_1H": 4,
-        "TREND_4H": 6,
+        "TREND_1H": 6,
+        "TREND_4H": 8,
         "TREND_STRENGTH": 4
     }
 
