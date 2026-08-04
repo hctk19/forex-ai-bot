@@ -75,11 +75,13 @@ def fetch_ohlc(symbol: str, interval="15min", outputsize=120):
 
         print(f"{symbol} mum sayısı: {len(candles)}")
         
-        log(
-            f"YF DEBUG | {yf_symbol}\n"
-            f"Last Candle : {candles[-2]}\n"
-            f"Current Candle : {candles[-1]}"
-        )
+        print(f"{symbol} mum sayısı: {len(candles)}")
+
+        return candles
+
+    except Exception as e:
+        print(f"{symbol} veri alınamadı: {e}")
+        return []
 
         return candles
 
