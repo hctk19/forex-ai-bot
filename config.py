@@ -23,26 +23,98 @@ OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "").strip()
 # SYMBOLS
 # =========================
 
-SYMBOLS = [
-    s.strip()
-    for s in os.getenv(
-        "SYMBOLS",
-        (
-            "XAU/USD,XAG/USD,"
-            "BTC/USD,ETH/USD,"
-            "EUR/USD,GBP/USD,USD/JPY,USD/CHF,USD/CAD,"
-            "AUD/USD,NZD/USD,"
-            "EUR/JPY,GBP/JPY,EUR/GBP,"
-            "AUD/JPY,NZD/JPY,"
-            "EUR/AUD,EUR/CAD,EUR/CHF,"
-            "GBP/AUD,GBP/CAD,GBP/CHF,"
-            "AUD/CAD,AUD/CHF,CAD/JPY,CHF/JPY,"
-            "US30,NAS100,SPX,GER40,UK100,"
-            "USOIL,UKOIL,NATGAS"
-        )
-    ).split(",")
-    if s.strip()
+# ===========================
+# FOREX
+# ===========================
+
+FOREX_SYMBOLS = [
+
+    "EUR/USD",
+    "GBP/USD",
+    "USD/JPY",
+    "USD/CHF",
+    "USD/CAD",
+    "AUD/USD",
+    "NZD/USD",
+
+    "EUR/JPY",
+    "GBP/JPY",
+    "AUD/JPY",
+    "NZD/JPY",
+    "CAD/JPY",
+    "CHF/JPY",
+
+    "EUR/GBP",
+    "EUR/AUD",
+    "EUR/CAD",
+    "EUR/CHF",
+    "EUR/NZD",
+
+    "GBP/AUD",
+    "GBP/CAD",
+    "GBP/CHF",
+    "GBP/NZD",
+
+    "AUD/CAD",
+    "AUD/CHF",
+    "AUD/NZD",
+
+    "NZD/CAD",
+    "NZD/CHF",
+
+    "CAD/CHF"
+
 ]
+
+# ===========================
+# METALS
+# ===========================
+
+METAL_SYMBOLS = [
+
+    "XAU/USD",
+    "XAG/USD"
+
+]
+
+# ===========================
+# INDICES
+# ===========================
+
+INDEX_SYMBOLS = [
+
+    "GER40",
+    "US30",
+    "NAS100",
+    "SPX500",
+    "UK100",
+    "JPN225"
+
+]
+
+# ===========================
+# ENERGY
+# ===========================
+
+ENERGY_SYMBOLS = [
+
+    "BRENT",
+    "WTI"
+
+]
+
+# ===========================
+# FINAL
+# ===========================
+
+SYMBOLS = (
+
+    FOREX_SYMBOLS
+    + METAL_SYMBOLS
+    + INDEX_SYMBOLS
+    + ENERGY_SYMBOLS
+
+)
 
 # =========================
 # BOT SETTINGS
