@@ -1,5 +1,5 @@
 import requests
-
+from analytics_engine import get_symbol_ai
 from config import TG_BOT_TOKEN, TG_CHAT_ID
 from utils import format_price
 
