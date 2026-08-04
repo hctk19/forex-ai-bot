@@ -16,6 +16,10 @@ from news_engine import (
     build_market_theme_state,
     apply_news_bias_to_signal
 )
+from analytics_engine import (
+    calculate_statistics,
+    symbol_statistics
+)
 from risk_engine import calculate_risk
 from trade_planner import build_trade_plan
 from utils import format_price, log
