@@ -2,6 +2,7 @@ from config import *
 import os
 import time
 import traceback
+from gpt_engine import analyze_signal
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 import requests
@@ -233,6 +234,19 @@ def run_scan():
         signal["news_comment"] = news_comment
         signal["risk_score"] = risk_score
         signal["confidence"] = min(confidence, 100)
+
+        # GPT Analizi (sadece kaliteli sinyaller için)
+        signal["gpt"] = None
+
+        if signal["score"] >= 75:
+
+            try:
+
+                signal["gpt"] = analyze_signal(signal)
+
+            except Exception as e:
+
+                log(f"GPT analiz hatası: {e}")
 
         send_telegram(
             build_message(signal)
