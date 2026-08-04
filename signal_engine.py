@@ -81,9 +81,12 @@ def analyze_symbol(symbol: str):
 
     last = candles[-2]
     
-
     price = last["close"]
-    
+    log(
+        f"{symbol} | "
+        f"Last Close={candles[-2]['close']:.5f} | "
+        f"Current Close={candles[-1]['close']:.5f}"
+    )
     # ===== MARKET REGIME =====
     regime = market_regime(candles)
 
