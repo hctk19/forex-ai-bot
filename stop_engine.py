@@ -17,11 +17,15 @@ def calculate_stop(signal, candles):
             for c in candles[-10:]
         )
 
-        stop = min(
-            signal["sl"],
-            swing - atr_value * 0.30
-        )
+        swing_stop = swing - atr_value * 0.30
 
+        # Swing stop en fazla ATR'nin %25'i kadar daha geniş olabilir
+        max_allowed = signal["sl"] - atr_value * 0.25
+
+        stop = max(
+            swing_stop,
+            max_allowed
+        )
     else:
 
         swing = max(
@@ -29,9 +33,13 @@ def calculate_stop(signal, candles):
             for c in candles[-10:]
         )
 
-        stop = max(
-            signal["sl"],
-            swing + atr_value * 0.30
-        )
+        swing_stop = swing + atr_value * 0.30
 
+        # Swing stop en fazla ATR'nin %25'i kadar daha geniş olabilir
+        max_allowed = signal["sl"] + atr_value * 0.25
+
+        stop = min(
+            swing_stop,
+            max_allowed
+        )
     return round(stop, 5)
