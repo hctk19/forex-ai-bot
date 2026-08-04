@@ -73,6 +73,8 @@ def fetch_ohlc(symbol: str, interval="15min", outputsize=120):
                 "close": float(row["Close"])
             })
 
+        print(f"{symbol} mum sayısı: {len(candles)}")
+
         return candles
 
     except Exception as e:
