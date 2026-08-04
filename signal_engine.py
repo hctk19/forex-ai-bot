@@ -116,6 +116,14 @@ def analyze_symbol(symbol: str):
             max_spread = 0.70
         else:
             max_spread = 0.50
+        log(
+            f"{symbol} | "
+            f"Range={current_spread:.5f} | "
+            f"ATR={atr_val:.5f} | "
+            f"Ratio={spread_atr_ratio:.2f} | "
+            f"Limit={max_spread} | "
+            f"Regime={regime}"
+        )
 
         if spread_atr_ratio > max_spread:
             return None, (
