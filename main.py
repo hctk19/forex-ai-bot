@@ -184,7 +184,7 @@ def run_scan():
 
                 else:
                     log(
-                        f"{symbol} haber bias sonrası elendi | "
+                        f"{symbol} skor düşük | "
                         f"skor={signal['score']} | "
                         f"news_bias={signal.get('news_bias', 0)}"
                     )
