@@ -46,7 +46,7 @@ def run_scan():
 
             if signal:
 
-                signal = apply_news_bias_to_signal(signal, theme_state)
+                # signal = apply_news_bias_to_signal(signal, theme_state)
 
                 if signal["score"] >= SCORE_THRESHOLD:
                     candidates.append(signal)
