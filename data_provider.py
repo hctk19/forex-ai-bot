@@ -42,13 +42,15 @@ def fetch_ohlc(symbol: str, interval="15min", outputsize=120):
 
         }
         yf_symbol = symbol_map.get(symbol, symbol.replace("/", "") + "=X")
-
+        
+        print(f"DOWNLOADING: {yf_symbol}")
         data = yf.download(
             yf_symbol,
             interval="15m",
             period="5d",
             progress=False
         )
+        print(data.tail(2))
 
         if data is None or data.empty:
 
