@@ -50,7 +50,8 @@ def fetch_ohlc(symbol: str, interval="15min", outputsize=120):
             period="5d",
             progress=False
         )
-
+        
+        print(f"SYMBOL = [{symbol}]")
         if symbol == "BRENT":
 
             ticker = yf.Ticker("BZ=F")
