@@ -46,7 +46,7 @@ def fetch_ohlc(symbol: str, interval="15min", outputsize=120):
         data = yf.download(
             yf_symbol,
             interval="15m",
-            period="1mo",
+            period="5d",
             progress=False
         )
 
@@ -72,10 +72,6 @@ def fetch_ohlc(symbol: str, interval="15min", outputsize=120):
                 "low": float(row["Low"]),
                 "close": float(row["Close"])
             })
-
-        print(f"{symbol} mum sayısı: {len(candles)}")
-
-        print("DEBUG LAST:", candles[-2], candles[-1])
 
         return candles
 
