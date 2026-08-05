@@ -67,6 +67,14 @@ def check_trade_results():
 
         price = candles[-1]["close"]
 
+        print(
+            f"MONITOR DEBUG | {symbol} | "
+            f"Price={price} | "
+            f"TP1={signal['tp1']} | "
+            f"TP2={signal['tp2']} | "
+            f"SL={signal['sl']}"
+        )
+        
         # =========================
         # BUY
         # =========================
