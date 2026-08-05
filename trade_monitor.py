@@ -70,9 +70,9 @@ def check_trade_results():
         print(
             f"MONITOR DEBUG | {symbol} | "
             f"Price={price} | "
-            f"TP1={signal['tp1']} | "
-            f"TP2={signal['tp2']} | "
-            f"SL={signal['sl']}"
+            f"TP1={tp1} | "
+            f"TP2={tp2} | "
+            f"SL={sl}"
         )
         
         # =========================
