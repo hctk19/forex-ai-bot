@@ -249,6 +249,16 @@ def run_scan():
 
                 log(f"GPT analiz hatası: {e}")
 
+        print(
+            "FINAL SIGNAL:",
+            signal["symbol"],
+            signal["direction"],
+            signal["price"],
+            signal["sl"],
+            signal["tp1"],
+            signal["tp2"]
+        )
+
         send_telegram(
             build_message(signal)
         )
