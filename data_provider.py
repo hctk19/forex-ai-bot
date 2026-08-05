@@ -50,7 +50,21 @@ def fetch_ohlc(symbol: str, interval="15min", outputsize=120):
             period="5d",
             progress=False
         )
-        print(data.tail(2))
+
+        if symbol == "BRENT":
+
+            ticker = yf.Ticker("BZ=F")
+
+            print("\n========== DOWNLOAD ==========")
+            print(data.tail(2)[["Open", "High", "Low", "Close"]])
+
+            print("\n========== HISTORY ==========")
+            print(
+                ticker.history(
+                    period="5d",
+                    interval="15m"
+                ).tail(2)
+            )
 
         if data is None or data.empty:
 
