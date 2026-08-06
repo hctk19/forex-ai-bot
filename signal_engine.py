@@ -44,7 +44,7 @@ def market_regime(candles):
 
     diff = abs(ema50_val - ema200_val) / ema200_val
 
-    if diff > 0.0025:
+    if diff > 0.0015:
         return "TREND"
     else:
         return "RANGE"
