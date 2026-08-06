@@ -19,7 +19,7 @@ def fetch_ohlc(symbol: str, interval="15min", outputsize=120):
         
         data = yf.download(
             yf_symbol,
-            interval="15m",
+            interval=interval,
             period="5d",
             progress=False
         )
