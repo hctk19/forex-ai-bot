@@ -464,7 +464,7 @@ def analyze_symbol(symbol: str):
     current_range = last["high"] - last["low"]
 
     # TP en az ATR'nin %60'ı kadar uzakta olmalı
-    min_tp_distance = max(current_range * 2.0, atr_val * 0.60)
+    min_tp_distance = current_range * 3
 
     if tp_distance < min_tp_distance:
         log(f"{symbol} ELENDI -> TP çok yakın")
