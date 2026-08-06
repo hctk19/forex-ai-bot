@@ -142,6 +142,7 @@ def analyze_symbol(symbol: str):
     current_range = last["high"] - last["low"]
 
     if current_range > atr_val * 2.5:
+        log(f"{symbol} ELENDI -> news spike volatility")
         return None, f"{symbol} news spike volatility"
     # candle range kontrolü
     last_range = last["high"] - last["low"]
@@ -150,8 +151,9 @@ def analyze_symbol(symbol: str):
 
     # düşük volatilite filtresi
     if last_range < atr_val * 0.20 and prev_range < atr_val * 0.20:
+        log(f"{symbol} ELENDI -> volatilite düşük")
         return None, f"{symbol} volatilite düşük"
-
+        
     if upper is None or lower is None:
         return None, f"{symbol} bollinger hesaplanamadı"
 
@@ -335,8 +337,9 @@ def analyze_symbol(symbol: str):
     reasons = []
 
     if regime == "RANGE" and abs(score_long - score_short) < 10:
+        log(f"{symbol} ELENDI -> range market kararsız")
         return None, f"{symbol} range market kararsız"
-
+        
     if score_long >= SCORE_THRESHOLD and score_long > score_short:
         direction = "BUY"
         score = score_long
@@ -354,6 +357,7 @@ def analyze_symbol(symbol: str):
             f"RSI={rsi_val:.2f} ATR%={(atr_ratio * 100):.2f} "
             f"Price={format_price(price)}"
         )
+        log(f"ELENDI -> {debug}")
         return None, debug
     # =========================
     # CANDLE MANIPULATION FILTER
@@ -463,6 +467,7 @@ def analyze_symbol(symbol: str):
     min_tp_distance = max(current_range * 2.0, atr_val * 0.60)
 
     if tp_distance < min_tp_distance:
+        log(f"{symbol} ELENDI -> TP çok yakın")
         return None, (
             f"{symbol} TP çok yakın "
             f"(TP={tp_distance:.5f} Min={min_tp_distance:.5f})"
