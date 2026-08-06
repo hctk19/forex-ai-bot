@@ -2,48 +2,21 @@ import requests
 import yfinance as yf
 
 from config import TWELVE_KEY
+from symbol_manager import SYMBOLS
+
 def fetch_ohlc(symbol: str, interval="15min", outputsize=120):
     try:
 
-        symbol_map = {
+        if symbol not in SYMBOLS:
+            print(f"[ERROR] Unknown symbol: {symbol}")
+            return []
 
-            # ======================
-            # METALS
-            # ======================
-
-            "XAU/USD": "GC=F",
-            "XAG/USD": "SI=F",
-
-            # ======================
-            # CRYPTO
-            # ======================
-
-            "BTC/USD": "BTC-USD",
-            "ETH/USD": "ETH-USD",
-
-            # ======================
-            # INDICES
-            # ======================
-
-            "SPX500": "^GSPC",
-            "NAS100": "^NDX",
-            "US30": "^DJI",
-            "GER40": "^GDAXI",
-            "UK100": "^FTSE",
-            "JPN225": "^N225",
-
-            # ======================
-            # ENERGY
-            # ======================
-
-            "BRENT": "BZ=F",
-            "WTI": "CL=F",
-            "NATGAS": "NG=F",
-
-        }
-        yf_symbol = symbol_map.get(symbol, symbol.replace("/", "") + "=X")
+        yf_symbol = SYMBOLS[symbol]["yf"]
         
         print(f"DOWNLOADING: {yf_symbol}")
+        
+        interval = interval.replace("min", "m")
+        
         data = yf.download(
             yf_symbol,
             interval="15m",
@@ -98,8 +71,13 @@ def fetch_ohlc(symbol: str, interval="15min", outputsize=120):
         
 def fetch_ohlc_tf(symbol: str, interval="1h", outputsize=120):
     url = "https://api.twelvedata.com/time_series"
+    if symbol not in SYMBOLS:
+        return None
+
+    td_symbol = SYMBOLS[symbol]["twelvedata"]
+
     params = {
-        "symbol": symbol,
+        "symbol": td_symbol,
         "interval": interval,
         "outputsize": outputsize,
         "apikey": TWELVE_KEY,
