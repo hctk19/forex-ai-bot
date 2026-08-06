@@ -1,4 +1,4 @@
-from trend_engine import get_market_trend
+    from trend_engine import get_market_trend
 from stop_engine import calculate_stop
 from ai_score_engine import ai_score
 from position_manager import build_position_plan
