@@ -104,6 +104,8 @@ def fetch_ohlc_tf(symbol: str, interval="1h", outputsize=120):
 
     values = list(reversed(data["values"]))
 
+    print(f"{symbol} {interval} -> {len(values)} candles")
+
     candles = []
     for v in values:
         candles.append({
