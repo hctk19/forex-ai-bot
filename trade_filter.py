@@ -17,6 +17,12 @@ def validate_signal(signal):
         return False, "RR düşük"
 
     # ATR çok düşük
+    print(
+        f"DEBUG ATR FILTER -> "
+        f"{signal['symbol']} | "
+        f"ATR%={signal['atr_ratio'] * 100:.3f}%"
+    )
+
     if signal["atr_ratio"] < 0.0025:
         return False, "ATR düşük"
 
