@@ -63,6 +63,18 @@ def fetch_ohlc(symbol: str, interval="15min", outputsize=120):
                 "close": float(row["Close"])
             })
 
+        print("\n===== LAST 10 CANDLES =====")
+
+        if symbol == "XAU/USD":
+            for c in candles[-10:]:
+                print(
+                    c["datetime"],
+                    c["open"],
+                    c["high"],
+                    c["low"],
+                    c["close"]
+                )
+
         return candles
 
     except Exception as e:
