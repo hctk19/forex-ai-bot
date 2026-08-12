@@ -6,12 +6,13 @@ It deliberately contains no broker API, order creation, or position tracking.
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from dataclasses import dataclass
 from typing import Callable, Mapping, Sequence
 
 from .analyst import analyze_market
 from .context import CalendarEvent, NewsItem
 from .decision import ExecutionQuality
-from .market_data import CandleSeries, MultiTimeframeData, normalize_candles
+from .market_data import CandleSeries, MarketDataUnavailable, MultiTimeframeData, normalize_candles
 from .models import MarketAnalysis, Timeframe
 from .reporting import render_telegram_analysis
 
@@ -23,6 +24,26 @@ TIMEFRAME_INTERVALS: Mapping[Timeframe, str] = {
     Timeframe.H1: "1h",
     Timeframe.M15: "15min",
     Timeframe.M5: "5min",
+}
+
+
+@dataclass(frozen=True)
+class PrescanCandidate:
+    symbol: str
+    tier: str
+    score: float
+    has_cached_data: bool
+
+
+DEEP_REFRESH_SECONDS: Mapping[str, Mapping[Timeframe, int]] = {
+    "HOT": {
+        Timeframe.WEEKLY: 604800, Timeframe.DAILY: 86400, Timeframe.H4: 43200,
+        Timeframe.H1: 14400, Timeframe.M15: 3600, Timeframe.M5: 1800,
+    },
+    "WARM": {
+        Timeframe.WEEKLY: 604800, Timeframe.DAILY: 86400, Timeframe.H4: 43200,
+        Timeframe.H1: 21600, Timeframe.M15: 7200, Timeframe.M5: 14400,
+    },
 }
 
 
@@ -56,14 +77,57 @@ def build_snapshot(
     return MultiTimeframeData(symbol=symbol, series=series, fetched_at=fetched_at)
 
 
-def build_provider_snapshot(symbol: str, provider, *, limit: int = 260, timeframes: Sequence[Timeframe] = tuple(TIMEFRAME_INTERVALS)) -> MultiTimeframeData:
+def build_provider_snapshot(
+    symbol: str,
+    provider,
+    *,
+    limit: int = 260,
+    timeframes: Sequence[Timeframe] = tuple(TIMEFRAME_INTERVALS),
+    refresh_seconds: Mapping[Timeframe, int] | None = None,
+) -> MultiTimeframeData:
     fetched_at = datetime.now(UTC)
     series = {}
     for timeframe in timeframes:
-        candles = tuple(provider.get_completed_candles(symbol, timeframe, limit))
+        try:
+            kwargs = {"minimum_refresh_seconds": refresh_seconds[timeframe]} if refresh_seconds and timeframe in refresh_seconds else {}
+            candles = tuple(provider.get_completed_candles(symbol, timeframe, limit, **kwargs))
+        except MarketDataUnavailable:
+            raise
+        except Exception as exc:
+            raise MarketDataUnavailable(f"{symbol} {timeframe.value} data unavailable: {exc}") from exc
         if candles:
             series[timeframe] = CandleSeries(symbol, timeframe, candles, provider.__class__.__name__, fetched_at)
+    missing = [timeframe.value for timeframe in timeframes if timeframe not in series]
+    if missing:
+        raise MarketDataUnavailable(f"{symbol} incomplete snapshot; missing {', '.join(missing)}")
     return MultiTimeframeData(symbol, series, fetched_at)
+
+
+def rank_cached_candidates(symbols: Sequence[str], provider, *, limit: int = 260) -> tuple[PrescanCandidate, ...]:
+    """Rank all assets from persistent cached technical data without HTTP."""
+    candidates = [_rank_cached_symbol(symbol, provider, limit) for symbol in symbols]
+    tier_order = {"HOT": 2, "WARM": 1, "COLD": 0}
+    return tuple(sorted(candidates, key=lambda item: (tier_order[item.tier], item.score, item.symbol), reverse=True))
+
+
+def _rank_cached_symbol(symbol: str, provider, limit: int) -> PrescanCandidate:
+    series = []
+    for timeframe in (Timeframe.M15, Timeframe.H1, Timeframe.M5):
+        candles = provider.cached_candles(symbol, timeframe, limit, allow_stale=True)
+        if candles and len(candles) >= 2:
+            series.append((timeframe, candles))
+    if not series:
+        return PrescanCandidate(symbol, "COLD", -100.0, False)
+    momentum = 0.0
+    coverage = len(series)
+    for timeframe, candles in series:
+        lookback = candles[-min(12, len(candles))].close
+        if lookback:
+            weight = {Timeframe.H1: 1.5, Timeframe.M15: 1.0, Timeframe.M5: .5}[timeframe]
+            momentum += abs((candles[-1].close - lookback) / lookback * 100) * weight
+    score = momentum * 20 + coverage * 8
+    tier = "HOT" if momentum >= .30 else "WARM" if momentum >= .08 or coverage >= 2 else "COLD"
+    return PrescanCandidate(symbol, tier, round(score, 4), True)
 
 
 def analyze_with_existing_services(
@@ -90,4 +154,3 @@ def notify_analysis(analysis: MarketAnalysis, sender: Callable[[str], object]) -
     """Send a finished analysis through an injected notifier such as Telegram."""
 
     return sender(render_telegram_analysis(analysis))
-

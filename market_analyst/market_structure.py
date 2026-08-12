@@ -63,7 +63,7 @@ def analyze_market_structure(
             swing_lows=(),
             zones=(),
             liquidity_sweep=LiquiditySweep.NONE,
-            rationale=(f"Requires at least {minimum} closed candles; received {len(candles)}.",),
+            rationale=(f"En az {minimum} kapanmış mum gerekir; mevcut mum sayısı {len(candles)}.",),
         )
 
     swing_highs, swing_lows = _find_swings(candles, swing_window)
@@ -99,17 +99,17 @@ def _find_swings(candles: Sequence[Candle], window: int) -> tuple[list[SwingPoin
 
 def _structure_bias(highs: Sequence[SwingPoint], lows: Sequence[SwingPoint]) -> tuple[StructureBias, str]:
     if len(highs) < 2 or len(lows) < 2:
-        return StructureBias.NEUTRAL, "Not enough confirmed swing pairs to establish higher-high/lower-low structure."
+        return StructureBias.NEUTRAL, "Yüksek tepe/düşük dip yapısı için yeterli teyitli swing çifti yok."
 
     higher_highs = highs[-1].price > highs[-2].price
     higher_lows = lows[-1].price > lows[-2].price
     lower_highs = highs[-1].price < highs[-2].price
     lower_lows = lows[-1].price < lows[-2].price
     if higher_highs and higher_lows:
-        return StructureBias.BULLISH, "Confirmed higher high and higher low structure."
+        return StructureBias.BULLISH, "Daha yüksek tepe ve daha yüksek dip yapısı teyit edildi."
     if lower_highs and lower_lows:
-        return StructureBias.BEARISH, "Confirmed lower high and lower low structure."
-    return StructureBias.NEUTRAL, "Swing highs and lows are mixed; no directional structure is confirmed."
+        return StructureBias.BEARISH, "Daha düşük tepe ve daha düşük dip yapısı teyit edildi."
+    return StructureBias.NEUTRAL, "Swing tepe ve dipleri karışık; yönsel yapı teyit edilmedi."
 
 
 def _liquidity_sweep(candles: Sequence[Candle], lookback: int) -> tuple[LiquiditySweep, str | None]:
@@ -120,9 +120,9 @@ def _liquidity_sweep(candles: Sequence[Candle], lookback: int) -> tuple[Liquidit
     prior_low = min(candle.low for candle in prior)
     prior_high = max(candle.high for candle in prior)
     if last.low < prior_low and last.close > prior_low:
-        return LiquiditySweep.BULLISH, "Last candle swept prior sell-side liquidity and closed back above it."
+        return LiquiditySweep.BULLISH, "Son mum önceki satış tarafı likiditesini süpürdü ve yeniden üzerinde kapandı."
     if last.high > prior_high and last.close < prior_high:
-        return LiquiditySweep.BEARISH, "Last candle swept prior buy-side liquidity and closed back below it."
+        return LiquiditySweep.BEARISH, "Son mum önceki alış tarafı likiditesini süpürdü ve yeniden altında kapandı."
     return LiquiditySweep.NONE, None
 
 
@@ -137,25 +137,25 @@ def _pivot_zones(
     for point in highs[-3:]:
         zones.append(
             PriceZone(
-                label="Pivot resistance",
+                label="Pivot direnç",
                 lower=point.price - range_buffer,
                 upper=point.price + range_buffer,
                 timeframe=timeframe,
                 kind="resistance",
                 strength=65,
-                rationale="Confirmed swing high; treat as a candidate resistance/liquidity area.",
+                rationale="Teyitli swing tepesi; olası direnç/likidite bölgesi olarak değerlendirilir.",
             )
         )
     for point in lows[-3:]:
         zones.append(
             PriceZone(
-                label="Pivot support",
+                label="Pivot destek",
                 lower=point.price - range_buffer,
                 upper=point.price + range_buffer,
                 timeframe=timeframe,
                 kind="support",
                 strength=65,
-                rationale="Confirmed swing low; treat as a candidate support/liquidity area.",
+                rationale="Teyitli swing dibi; olası destek/likidite bölgesi olarak değerlendirilir.",
             )
         )
     return zones

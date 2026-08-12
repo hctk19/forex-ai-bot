@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from dataclasses import asdict
+from datetime import datetime, timedelta
 from pathlib import Path
 from contextlib import closing
 from uuid import uuid4
@@ -45,6 +46,72 @@ class AnalysisMemory:
         if not updated:
             raise ValueError(f"Unknown analysis id: {analysis_id}")
 
+    def record_signal_snapshot(self, analysis_id: str, horizon: str, *, price: float, max_favorable_excursion: float, max_adverse_excursion: float, tp1_hit: bool, tp2_hit: bool, sl_hit: bool, outcome: str) -> None:
+        if horizon not in {"15m", "1h", "4h"}:
+            raise ValueError("Signal snapshot horizon must be 15m, 1h, or 4h.")
+        with closing(sqlite3.connect(self.database_path)) as connection, connection:
+            if not connection.execute("SELECT 1 FROM analyses WHERE id=?", (analysis_id,)).fetchone():
+                raise ValueError(f"Unknown analysis id: {analysis_id}")
+            connection.execute(
+                """INSERT INTO signal_snapshots(analysis_id,horizon,price,max_favorable_excursion,max_adverse_excursion,tp1_hit,tp2_hit,sl_hit,outcome)
+                VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(analysis_id,horizon) DO UPDATE SET price=excluded.price,max_favorable_excursion=excluded.max_favorable_excursion,max_adverse_excursion=excluded.max_adverse_excursion,tp1_hit=excluded.tp1_hit,tp2_hit=excluded.tp2_hit,sl_hit=excluded.sl_hit,outcome=excluded.outcome""",
+                (analysis_id, horizon, price, max_favorable_excursion, max_adverse_excursion, int(tp1_hit), int(tp2_hit), int(sl_hit), outcome),
+            )
+
+    def register_pending_signal(self, analysis_id: str, analysis: MarketAnalysis) -> None:
+        idea = analysis.trade_idea
+        if analysis.decision.value not in {"BUY", "SELL"} or idea is None:
+            raise ValueError("Only actionable analyses can be registered as pending signals.")
+        targets = tuple(idea.targets)
+        with closing(sqlite3.connect(self.database_path)) as connection, connection:
+            connection.execute(
+                """INSERT OR IGNORE INTO pending_signals
+                (analysis_id,symbol,decision,created_at,entry,invalidation,tp1,tp2)
+                VALUES(?,?,?,?,?,?,?,?)""",
+                (
+                    analysis_id, analysis.asset, analysis.decision.value, analysis.created_at.isoformat(),
+                    (idea.entry_low + idea.entry_high) / 2, idea.invalidation,
+                    targets[0], targets[1] if len(targets) > 1 else None,
+                ),
+            )
+
+    def due_signal_horizons(self, symbol: str, now: datetime) -> tuple[dict[str, object], ...]:
+        horizons = (("15m", timedelta(minutes=15)), ("1h", timedelta(hours=1)), ("4h", timedelta(hours=4)))
+        with closing(sqlite3.connect(self.database_path)) as connection:
+            rows = connection.execute(
+                """SELECT p.analysis_id,p.decision,p.created_at,p.entry,p.invalidation,p.tp1,p.tp2,s.horizon
+                FROM pending_signals p LEFT JOIN signal_snapshots s ON s.analysis_id=p.analysis_id
+                WHERE p.symbol=?""",
+                (symbol,),
+            ).fetchall()
+        grouped: dict[str, dict[str, object]] = {}
+        completed: dict[str, set[str]] = {}
+        for analysis_id, decision, created_at, entry, invalidation, tp1, tp2, completed_horizon in rows:
+            grouped[analysis_id] = {
+                "analysis_id": analysis_id, "decision": decision,
+                "created_at": datetime.fromisoformat(created_at), "entry": entry,
+                "invalidation": invalidation, "tp1": tp1, "tp2": tp2,
+            }
+            if completed_horizon:
+                completed.setdefault(analysis_id, set()).add(completed_horizon)
+        due: list[dict[str, object]] = []
+        for analysis_id, signal in grouped.items():
+            created_at = signal["created_at"]
+            for horizon, duration in horizons:
+                due_at = created_at + duration
+                if horizon not in completed.get(analysis_id, set()) and now >= due_at:
+                    due.append({**signal, "horizon": horizon, "due_at": due_at})
+        return tuple(due)
+
+    def confluence_statistics(self, symbol: str, regime: str) -> dict[str, float | int]:
+        with closing(sqlite3.connect(self.database_path)) as connection:
+            rows = connection.execute(
+                """SELECT s.tp1_hit,s.tp2_hit,s.sl_hit,s.max_favorable_excursion,s.max_adverse_excursion FROM signal_snapshots s JOIN analyses a ON a.id=s.analysis_id WHERE a.symbol=? AND a.regime=? AND s.horizon='4h'""",
+                (symbol, regime),
+            ).fetchall()
+        count = len(rows)
+        return {"sample_size": count, "tp1_hit_rate": round(sum(row[0] for row in rows) / count * 100, 2) if count else 0.0, "tp2_hit_rate": round(sum(row[1] for row in rows) / count * 100, 2) if count else 0.0, "sl_hit_rate": round(sum(row[2] for row in rows) / count * 100, 2) if count else 0.0, "average_mfe": round(sum(row[3] for row in rows) / count, 4) if count else 0.0, "average_mae": round(sum(row[4] for row in rows) / count, 4) if count else 0.0}
+
     def condition_statistics(self, symbol: str, decision: str | None = None) -> dict[str, float | int]:
         query = "SELECT outcome, r_multiple FROM analyses WHERE symbol = ? AND outcome IS NOT NULL"
         params: list[str] = [symbol]
@@ -65,4 +132,14 @@ class AnalysisMemory:
                 id TEXT PRIMARY KEY, created_at TEXT NOT NULL, symbol TEXT NOT NULL,
                 decision TEXT NOT NULL, confidence INTEGER NOT NULL, regime TEXT NOT NULL,
                 payload TEXT NOT NULL, outcome TEXT, r_multiple REAL)"""
+            )
+            connection.execute(
+                """CREATE TABLE IF NOT EXISTS signal_snapshots (
+                analysis_id TEXT NOT NULL,horizon TEXT NOT NULL,price REAL NOT NULL,max_favorable_excursion REAL NOT NULL,max_adverse_excursion REAL NOT NULL,tp1_hit INTEGER NOT NULL,tp2_hit INTEGER NOT NULL,sl_hit INTEGER NOT NULL,outcome TEXT NOT NULL,PRIMARY KEY(analysis_id,horizon),FOREIGN KEY(analysis_id) REFERENCES analyses(id))"""
+            )
+            connection.execute(
+                """CREATE TABLE IF NOT EXISTS pending_signals (
+                analysis_id TEXT PRIMARY KEY,symbol TEXT NOT NULL,decision TEXT NOT NULL,
+                created_at TEXT NOT NULL,entry REAL NOT NULL,invalidation REAL NOT NULL,
+                tp1 REAL NOT NULL,tp2 REAL,FOREIGN KEY(analysis_id) REFERENCES analyses(id))"""
             )

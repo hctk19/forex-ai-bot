@@ -81,7 +81,7 @@ def analyze_multi_timeframe(data: MultiTimeframeData) -> MultiTimeframeTrend:
             direction=TrendDirection.INSUFFICIENT_DATA,
             alignment_score=0,
             assessments=assessments,
-            rationale=("No timeframe has enough closed-candle history for a reliable trend assessment.",),
+            rationale=("Güvenilir trend değerlendirmesi için hiçbir zaman diliminde yeterli kapanmış mum geçmişi yok.",),
         )
 
     bullish_weight = sum(_TIMEFRAME_WEIGHTS[assessment.timeframe] for assessment in usable if assessment.direction == TrendDirection.BULLISH)
@@ -94,15 +94,15 @@ def analyze_multi_timeframe(data: MultiTimeframeData) -> MultiTimeframeTrend:
     if bullish_weight and bearish_weight:
         state = AlignmentState.MIXED
         rationale = (
-            f"Timeframes conflict: bullish weight={bullish_weight}, bearish weight={bearish_weight}.",
-            "Later decision logic must treat this as a quality/risk concern rather than force a trade.",
+            f"Zaman dilimleri çelişiyor: yükseliş ağırlığı={bullish_weight}, düşüş ağırlığı={bearish_weight}.",
+            "Karar mantığı işlem zorlamak yerine bunu kalite/risk sorunu olarak değerlendirmeli.",
         )
     elif dominant_direction == TrendDirection.BULLISH:
         state = AlignmentState.ALIGNED_BULLISH
-        rationale = ("All usable timeframes are bullish on closed-candle EMA/price evidence.",)
+        rationale = ("Kullanılabilir tüm zaman dilimleri kapanmış mum EMA/fiyat kanıtlarına göre yükseliş yönünde.",)
     else:
         state = AlignmentState.ALIGNED_BEARISH
-        rationale = ("All usable timeframes are bearish on closed-candle EMA/price evidence.",)
+        rationale = ("Kullanılabilir tüm zaman dilimleri kapanmış mum EMA/fiyat kanıtlarına göre düşüş yönünde.",)
 
     return MultiTimeframeTrend(
         symbol=data.symbol,
@@ -124,7 +124,7 @@ def _analyze_timeframe(timeframe: Timeframe, candles: Sequence[object]) -> Timef
             close=closes[-1] if closes else None,
             fast_ema=None,
             slow_ema=None,
-            rationale=f"Requires {_SLOW_PERIOD} completed candles; received {len(closes)}.",
+            rationale=f"{_SLOW_PERIOD} kapanmış mum gerekir; mevcut mum sayısı {len(closes)}.",
         )
 
     fast_ema = _ema(closes, _FAST_PERIOD)
@@ -135,13 +135,13 @@ def _analyze_timeframe(timeframe: Timeframe, candles: Sequence[object]) -> Timef
 
     if fast_ema > slow_ema and close >= fast_ema:
         direction = TrendDirection.BULLISH
-        rationale = "Close is above fast EMA and fast EMA is above slow EMA."
+        rationale = "Kapanış hızlı EMA üzerinde, hızlı EMA ise yavaş EMA üzerinde."
     elif fast_ema < slow_ema and close <= fast_ema:
         direction = TrendDirection.BEARISH
-        rationale = "Close is below fast EMA and fast EMA is below slow EMA."
+        rationale = "Kapanış hızlı EMA altında, hızlı EMA ise yavaş EMA altında."
     else:
         direction = TrendDirection.NEUTRAL
-        rationale = "EMA and close structure do not establish a directional trend."
+        rationale = "EMA ve kapanış yapısı yönsel bir trend oluşturmuyor."
 
     return TimeframeTrend(
         timeframe=timeframe,

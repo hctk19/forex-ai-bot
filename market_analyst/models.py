@@ -95,6 +95,10 @@ class ConfidenceBreakdown:
     liquidity: int
     trend: int
     execution: int
+    structure: int = 50
+    volatility: int = 50
+    correlation: int = 50
+    session: int = 50
 
     def __post_init__(self) -> None:
         for label, value in self.as_dict().items():
@@ -109,6 +113,10 @@ class ConfidenceBreakdown:
             "liquidity": self.liquidity,
             "trend": self.trend,
             "execution": self.execution,
+            "structure": self.structure,
+            "volatility": self.volatility,
+            "correlation": self.correlation,
+            "session": self.session,
         }
 
 
@@ -135,6 +143,7 @@ class TradeIdea:
     invalidation: float
     targets: Sequence[float]
     risk_note: str
+    target_rationales: Sequence[str] = field(default_factory=tuple)
 
     def __post_init__(self) -> None:
         if self.entry_low > self.entry_high:

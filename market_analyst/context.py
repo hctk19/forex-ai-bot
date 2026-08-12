@@ -97,13 +97,13 @@ def assess_context(
     macro_score = _macro_score(macro_factors)
     rationale: list[str] = []
     if blocking:
-        rationale.append(f"{len(blocking)} high-impact calendar event is inside the risk window.")
+        rationale.append(f"Risk penceresinde {len(blocking)} yüksek etkili takvim verisi bulunuyor.")
     if relevant_news:
-        rationale.append(f"{len(relevant_news)} relevant news item contributed to the contextual assessment.")
+        rationale.append(f"Bağlamsal değerlendirmeye {len(relevant_news)} ilgili haber katkı sağladı.")
     if macro_factors:
-        rationale.append(f"{len(macro_factors)} macro factor contributed to the contextual assessment.")
+        rationale.append(f"Bağlamsal değerlendirmeye {len(macro_factors)} makro faktör katkı sağladı.")
     if not rationale:
-        rationale.append("No normalized news, calendar, or macro context was supplied; confidence remains conservative.")
+        rationale.append("Normalize edilmiş haber, takvim veya makro bağlam sağlanmadı; güven değerlendirmesi temkinli tutuluyor.")
     return ContextAssessment(news_score, macro_score, blocking, relevant_news, tuple(macro_factors), tuple(rationale))
 
 

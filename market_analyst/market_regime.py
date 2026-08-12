@@ -35,13 +35,13 @@ def classify_market_regime(
         return RegimeAssessment(
             regime=MarketRegime.NEWS_DRIVEN,
             confidence=90,
-            rationale=("A high-impact event is inside the configured risk window.", "Technical setups require separate post-event confirmation."),
+            rationale=("Yüksek etkili bir veri tanımlanan risk penceresinde.", "Teknik kurulumlar haber sonrasında ayrıca teyit edilmelidir."),
         )
     if len(candles) < 30:
         return RegimeAssessment(
             regime=MarketRegime.UNKNOWN,
             confidence=0,
-            rationale=("At least 30 closed candles are required for volatility-regime analysis.",),
+            rationale=("Volatilite rejimi analizi için en az 30 kapanmış mum gerekir.",),
         )
 
     ranges = [candle.high - candle.low for candle in candles]
@@ -55,48 +55,48 @@ def classify_market_regime(
         return RegimeAssessment(
             regime=MarketRegime.MANIPULATION,
             confidence=70,
-            rationale=("A liquidity sweep occurred while higher timeframes conflict.", "Wait for a confirmed structure shift before treating the move as directional."),
+            rationale=("Üst zaman dilimleri çelişirken likidite süpürmesi oluştu.", "Hareket yönsel kabul edilmeden önce teyitli yapı değişimi beklenmeli."),
         )
     if recent_range < baseline_range * 0.65:
         return RegimeAssessment(
             regime=MarketRegime.COMPRESSION,
             confidence=_ratio_confidence(baseline_range, recent_range),
-            rationale=("Recent volatility is materially below its 30-candle baseline.", "Treat any early breakout as unconfirmed until it closes and retests."),
+            rationale=("Son volatilite 30 mumluk baz seviyenin belirgin biçimde altında.", "Erken kırılım, kapanış ve retest gerçekleşene kadar teyitsiz kabul edilmeli."),
         )
     if last.close > prior_high or last.close < prior_low:
         return RegimeAssessment(
             regime=MarketRegime.BREAKOUT,
             confidence=75,
-            rationale=("The latest close is outside the previous 20-candle range.", "Require follow-through or a retest; a breakout is not automatically a trade."),
+            rationale=("Son kapanış önceki 20 mumluk aralığın dışında.", "Devam hareketi veya retest gerekir; kırılım otomatik olarak işlem anlamına gelmez."),
         )
     if recent_range > baseline_range * 1.6:
         return RegimeAssessment(
             regime=MarketRegime.EXPANSION,
             confidence=_ratio_confidence(recent_range, baseline_range),
-            rationale=("Recent volatility is materially above its 30-candle baseline.", "Execution risk and false-breakout risk are elevated."),
+            rationale=("Son volatilite 30 mumluk baz seviyenin belirgin biçimde üzerinde.", "Uygulama ve sahte kırılım riski yüksek."),
         )
     if _is_aligned_structure(trend, structure):
         return RegimeAssessment(
             regime=MarketRegime.STRONG_TREND,
             confidence=min(95, max(70, trend.alignment_score)),
-            rationale=("Multi-timeframe trend and confirmed swing structure point in the same direction.",),
+            rationale=("Çoklu zaman dilimi trendi ile teyitli swing yapısı aynı yönü gösteriyor.",),
         )
     if trend.direction in {TrendDirection.BULLISH, TrendDirection.BEARISH}:
         return RegimeAssessment(
             regime=MarketRegime.WEAK_TREND,
             confidence=min(69, max(45, trend.alignment_score)),
-            rationale=("Directional trend evidence exists, but swing structure is not fully aligned.",),
+            rationale=("Yönsel trend kanıtı var ancak swing yapısı tam uyumlu değil.",),
         )
     if structure.bias == StructureBias.NEUTRAL:
         return RegimeAssessment(
             regime=MarketRegime.RANGE,
             confidence=60,
-            rationale=("Neither multi-timeframe trend nor swing structure has established a directional edge.",),
+            rationale=("Çoklu zaman dilimi trendi ve swing yapısı yönsel avantaj oluşturmadı.",),
         )
     return RegimeAssessment(
         regime=MarketRegime.UNKNOWN,
         confidence=25,
-        rationale=("The available technical evidence does not justify a confident regime label.",),
+        rationale=("Mevcut teknik kanıtlar güvenilir bir rejim sınıflandırması için yeterli değil.",),
     )
 
 

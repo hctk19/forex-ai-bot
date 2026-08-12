@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import time
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -13,74 +14,214 @@ from .analyst import analyze_market
 from .assets import list_asset_profiles
 from .context import CalendarEvent, MacroFactor, NewsItem, Sentiment
 from .cooldown import PersistentCooldown
-from .market_data import TwelveDataV2Provider
+from .market_data import MarketDataUnavailable
 from .memory import AnalysisMemory
-from .models import Timeframe
+from .models import AnalysisReason, Decision, Timeframe
 from .news_macro import (
     Direction, FinancialModelingPrepCalendarSource, IntradayMarketState, MacroObservation,
     NewsMacroContext, NewsMacroIntelligence, OpenAISemanticInterpreter, RssNewsSource, SourceArticle,
 )
 from .reporting import render_telegram_analysis
-from .runner import build_provider_snapshot
+from .provider_router import HybridMarketDataProvider
+from .runner import DEEP_REFRESH_SECONDS, build_provider_snapshot
+from .semantic_news_cache import PersistentSemanticNewsCache
+from .contextual_evidence import assess_session
 
 LOG = logging.getLogger("market_analyst")
+_DEFAULT_INTERPRETER = object()
 
 
 def main() -> None:
     _configure_logging()
     interval = int(os.getenv("SCAN_INTERVAL_SEC", "300"))
     once = os.getenv("RUN_ONCE", "false").lower() == "true"
+    provider = HybridMarketDataProvider()
     while True:
-        scan_once()
+        scan_once(provider=provider)
         if once:
             return
         time.sleep(interval)
 
 
-def scan_once(*, provider=None, articles=None, calendar=None, observations=None) -> dict[str, int]:
+def scan_once(
+    *, provider=None, articles=None, calendar=None, observations=None,
+    semantic_interpreter=_DEFAULT_INTERPRETER, semantic_cache_path=None,
+) -> dict[str, int]:
     """Run provider -> technical -> semantic news/macro -> decision -> delivery."""
-    provider = provider or TwelveDataV2Provider(htf_cache_seconds=int(os.getenv("HTF_CACHE_SEC", "900")))
+    provider = provider or HybridMarketDataProvider()
+    if hasattr(provider, "reset_scan_metrics"):
+        provider.reset_scan_metrics()
+    profiles = tuple(list_asset_profiles())
+    scan_started_at = datetime.now(UTC)
+    if isinstance(provider, HybridMarketDataProvider):
+        refresh_policies = {profile.symbol: _refresh_policy(profile, provider, scan_started_at) for profile in profiles}
+        provider.prepare_scan(refresh_policies)
     calendar = tuple(calendar) if calendar is not None else _calendar_events()
     articles = tuple(articles) if articles is not None else _source_articles()
     observations = tuple(observations) if observations is not None else _macro_observations(provider)
-    interpreter = OpenAISemanticInterpreter()
     intelligence = NewsMacroIntelligence()
     state_dir = Path(os.getenv("V2_STATE_DIR", "."))
     state_dir.mkdir(parents=True, exist_ok=True)
-    memory = AnalysisMemory(state_dir / "market_analyst.db")
-    cooldown = PersistentCooldown(state_dir / "market_analyst.db", int(os.getenv("ALERT_COOLDOWN_MINUTES", "60")))
-    counts = {"BUY": 0, "SELL": 0, "WAIT": 0, "NO_TRADE": 0, "COOLDOWN": 0, "ERROR": 0}
-
-    for profile in list_asset_profiles():
+    database_path = state_dir / "market_analyst.db"
+    memory = AnalysisMemory(database_path)
+    cooldown = PersistentCooldown(database_path, int(os.getenv("ALERT_COOLDOWN_MINUTES", "60")))
+    counts = {"BUY": 0, "SELL": 0, "WAIT": 0, "NO_TRADE": 0, "DATA_UNAVAILABLE": 0, "COLD": 0, "COOLDOWN": 0, "ERROR": 0}
+    interpreter = OpenAISemanticInterpreter() if semantic_interpreter is _DEFAULT_INTERPRETER else semantic_interpreter
+    global_assets = tuple(profile.symbol for profile in profiles) + ("DXY", "US10Y", "VIX")
+    semantic_batch = PersistentSemanticNewsCache(
+        semantic_cache_path or database_path, interpreter, global_assets,
+    ).interpret(articles)
+    for profile in profiles:
         try:
             now = datetime.now(UTC)
-            snapshot = build_provider_snapshot(profile.symbol, provider)
+            refresh_seconds = _refresh_policy(profile, provider, now)
+            snapshot = build_provider_snapshot(
+                profile.symbol, provider, timeframes=getattr(profile, "preferred_timeframes", tuple(DEEP_REFRESH_SECONDS["WARM"])),
+                refresh_seconds=refresh_seconds,
+            )
+            _update_pending_signals(memory, profile.symbol, snapshot, now)
             market_state = _market_state(snapshot)
             news_macro = intelligence.build(
-                profile.symbol, articles, calendar, observations, interpreter,
-                now=now, market_state=market_state,
+                profile.symbol, articles, calendar, observations, None,
+                now=now, market_state=market_state, assessments=semantic_batch.assessments,
             )
             events, news, macro = _decision_context(news_macro)
-            execution = provider.execution_quality(snapshot)
+            # The first pass is cache-only. A TwelveData quote is fetched only
+            # when every other gate has produced an actionable recommendation.
+            execution = provider.execution_quality(snapshot, allow_http=False)
             analysis = analyze_market(
                 snapshot, created_at=now, events=events, news=news, macro_factors=macro,
-                execution=execution, news_macro=news_macro,
+                execution=execution, news_macro=news_macro, macro_observations=observations,
             )
-            counts[analysis.decision.value] += 1
-            LOG.info(json.dumps({"symbol": profile.symbol, "decision": analysis.decision.value, "confidence": analysis.confidence, "news_macro": news_macro.narrative}))
+            analysis = _apply_data_freshness_gate(analysis, profile, provider, snapshot, now)
             if analysis.decision.value in {"BUY", "SELL"}:
                 if not cooldown.allows(profile.symbol, analysis.decision.value, now=now):
+                    counts[analysis.decision.value] += 1
                     counts["COOLDOWN"] += 1
                     LOG.info("cooldown_active symbol=%s decision=%s", profile.symbol, analysis.decision.value)
                     continue
-                if _notify(render_telegram_analysis(analysis)):
-                    cooldown.mark_sent(profile.symbol, analysis.decision.value, now=now)
-                    memory.record(analysis)
+                execution = provider.execution_quality(snapshot, allow_http=True)
+                analysis = analyze_market(
+                    snapshot, created_at=now, events=events, news=news, macro_factors=macro,
+                    execution=execution, news_macro=news_macro, macro_observations=observations,
+                )
+                analysis = _apply_data_freshness_gate(analysis, profile, provider, snapshot, now)
+            counts[analysis.decision.value] += 1
+            LOG.info(json.dumps({"symbol": profile.symbol, "decision": analysis.decision.value, "confidence": analysis.confidence, "news_macro": news_macro.narrative}))
+            if analysis.decision.value in {"BUY", "SELL"}:
+                analysis_id = memory.record(analysis)
+                memory.register_pending_signal(analysis_id, analysis)
+                cooldown.mark_sent(profile.symbol, analysis.decision.value, now=now)
+                _notify(render_telegram_analysis(analysis))
+        except MarketDataUnavailable:
+            counts["DATA_UNAVAILABLE"] += 1
+            LOG.warning("%s skipped | data unavailable", profile.symbol)
         except Exception as exc:
             counts["ERROR"] += 1
             LOG.exception("scan_error symbol=%s error=%s", profile.symbol, exc)
-    LOG.info(json.dumps({"event": "scan_complete", "assets": len(list_asset_profiles()), **counts}))
+    _log_market_data_summary(provider)
+    metrics = semantic_batch.metrics
+    LOG.info(
+        "NEWS_AI | articles=%s | unique_articles=%s | cache_hits=%s | openai_calls=%s",
+        metrics.articles, metrics.unique_articles, metrics.cache_hits, metrics.openai_calls,
+    )
+    LOG.info(json.dumps({"event": "scan_complete", "assets": len(profiles), **counts}))
     return counts
+
+
+def _refresh_policy(profile, provider, now: datetime):
+    """Asset/session-aware refresh cadence, independent of five-minute analysis frequency."""
+    policy = dict(DEEP_REFRESH_SECONDS["WARM"])
+    if not hasattr(provider, "provider_name") or not hasattr(profile, "asset_class") or not hasattr(profile, "active_sessions"):
+        return policy
+    session = assess_session(profile, now)
+    if provider.provider_name(profile.symbol) != "twelvedata":
+        if session.relevant:
+            policy.update({
+                Timeframe.H1: _seconds("YFINANCE_ACTIVE_H1_REFRESH_SEC", 7200),
+                Timeframe.M15: _seconds("YFINANCE_ACTIVE_15M_REFRESH_SEC", 1800),
+                Timeframe.M5: _seconds("YFINANCE_ACTIVE_5M_REFRESH_SEC", 900),
+            })
+        else:
+            policy.update({
+                Timeframe.H1: _seconds("YFINANCE_OFFSESSION_H1_REFRESH_SEC", 21600),
+                Timeframe.M15: _seconds("YFINANCE_OFFSESSION_15M_REFRESH_SEC", 7200),
+                Timeframe.M5: _seconds("YFINANCE_OFFSESSION_5M_REFRESH_SEC", 3600),
+            })
+        return policy
+    policy.update({
+        Timeframe.WEEKLY: 604800, Timeframe.DAILY: 86400,
+        Timeframe.H4: 43200,
+    })
+    core_fast = profile.symbol in {"XAU/USD", "XAG/USD", "WTI", "BRENT"}
+    if session.relevant:
+        policy[Timeframe.H1] = _seconds("TWELVEDATA_CORE_H1_REFRESH_SEC", 14400) if core_fast else _seconds("TWELVEDATA_SECONDARY_H1_REFRESH_SEC", 21600)
+        policy[Timeframe.M15] = _seconds("TWELVEDATA_CORE_15M_REFRESH_SEC", 7200) if core_fast else _seconds("TWELVEDATA_SECONDARY_15M_REFRESH_SEC", 14400)
+        policy[Timeframe.M5] = {
+            "XAU/USD": _seconds("TWELVEDATA_XAU_XAG_5M_REFRESH_SEC", 900),
+            "XAG/USD": _seconds("TWELVEDATA_XAU_XAG_5M_REFRESH_SEC", 900),
+            "WTI": _seconds("TWELVEDATA_WTI_BRENT_5M_REFRESH_SEC", 1800),
+            "BRENT": _seconds("TWELVEDATA_WTI_BRENT_5M_REFRESH_SEC", 1800),
+        }.get(profile.symbol, _seconds("TWELVEDATA_SECONDARY_5M_REFRESH_SEC", 14400))
+    else:
+        policy[Timeframe.H1] = _seconds("TWELVEDATA_OFFSESSION_H1_REFRESH_SEC", 28800)
+        policy[Timeframe.M15] = _seconds("TWELVEDATA_OFFSESSION_CORE_15M_REFRESH_SEC", 14400) if core_fast else _seconds("TWELVEDATA_OFFSESSION_SECONDARY_15M_REFRESH_SEC", 28800)
+        policy[Timeframe.M5] = _seconds("TWELVEDATA_OFFSESSION_XAU_XAG_5M_REFRESH_SEC", 3600) if profile.symbol in {"XAU/USD", "XAG/USD"} else _seconds("TWELVEDATA_OFFSESSION_WTI_BRENT_5M_REFRESH_SEC", 7200) if core_fast else _seconds("TWELVEDATA_OFFSESSION_SECONDARY_5M_REFRESH_SEC", 28800)
+    return policy
+
+
+def _seconds(name: str, default: int) -> int:
+    return max(1, int(os.getenv(name, str(default))))
+
+
+def _apply_data_freshness_gate(analysis, profile, provider, snapshot, now: datetime):
+    """Block new entries when either the cache fetch or latest closed candle is stale."""
+    if analysis.decision not in {Decision.BUY, Decision.SELL}:
+        return analysis
+    policy = _refresh_policy(profile, provider, now)
+    stale = []
+    durations = {Timeframe.M5: 300, Timeframe.M15: 900, Timeframe.H1: 3600}
+    for timeframe in (Timeframe.M5, Timeframe.M15, Timeframe.H1):
+        if timeframe not in snapshot.series:
+            stale.append(f"{timeframe.value} verisi mevcut değil")
+            continue
+        maximum_age = policy[timeframe]
+        latest = snapshot.get(timeframe).latest.timestamp
+        fetched_at = provider.cache_fetched_at(profile.symbol, timeframe, 260) if hasattr(provider, "cache_fetched_at") else snapshot.get(timeframe).fetched_at
+        candle_age = max(0.0, (now - latest).total_seconds() - durations[timeframe])
+        fetch_age = max(0.0, (now - fetched_at).total_seconds()) if fetched_at else float("inf")
+        if candle_age > maximum_age or fetch_age > maximum_age:
+            stale.append(f"{timeframe.value} kapanmış mum/cache yaşı {maximum_age // 60} dakikayı aşıyor")
+    if not stale:
+        return analysis
+    reason = "Yeni bir işlem girişi için kısa vadeli piyasa verisi yeterince güncel değil. " + "; ".join(stale) + "."
+    evidence = AnalysisReason("data_freshness", reason, -100, "provider closed-candle freshness")
+    return replace(
+        analysis, decision=Decision.WAIT, trade_idea=None,
+        summary=f"WAIT: {reason}", reasons_against=tuple(analysis.reasons_against) + (evidence,),
+        waiting_conditions=tuple(analysis.waiting_conditions) + (reason,),
+    )
+
+
+def _log_market_data_summary(provider) -> None:
+    if not hasattr(provider, "scan_metrics") or not hasattr(provider, "budget_snapshot"):
+        return
+    metrics = provider.scan_metrics()
+    budget = provider.budget_snapshot()
+    LOG.info(
+        "MARKET_DATA | requests=%s | cache_hits=%s | cache_misses=%s | 429_count=%s | budget=%s/%s | remaining=%s",
+        metrics["http_requests"], metrics["cache_hits"], metrics["cache_misses"], metrics["429_count"],
+        budget.used_operational, budget.operational_budget, budget.operational_remaining,
+    )
+    if "yfinance_downloads" in metrics:
+        LOG.info(
+            "YFINANCE | downloads=%s | cache_hits=%s | cache_misses=%s",
+            metrics["yfinance_downloads"], metrics["yfinance_cache_hits"], metrics["yfinance_cache_misses"],
+        )
+    LOG.info(
+        "TD_BUDGET | used=%s | remaining=%s | operational_remaining=%s",
+        budget.used_today, budget.remaining_today, budget.operational_remaining,
+    )
 
 
 def _calendar_events():
@@ -123,6 +264,57 @@ def _market_state(snapshot) -> IntradayMarketState:
     tolerance = max((high - low) * .1, latest.close * .001)
     direction = Direction.BULLISH if change > .05 else Direction.BEARISH if change < -.05 else Direction.NEUTRAL
     return IntradayMarketState(snapshot.symbol, change, direction, high - latest.close <= tolerance, latest.close - low <= tolerance, snapshot.fetched_at, "V2 closed candles")
+
+
+def _update_pending_signals(memory: AnalysisMemory, symbol: str, snapshot, now: datetime) -> None:
+    timeframe = next((item for item in (Timeframe.M5, Timeframe.M15, Timeframe.H1) if item in snapshot.series), None)
+    if timeframe is None:
+        return
+    duration = {
+        Timeframe.M5: timedelta(minutes=5), Timeframe.M15: timedelta(minutes=15),
+        Timeframe.H1: timedelta(hours=1),
+    }[timeframe]
+    candles = snapshot.get(timeframe).candles
+    for pending in memory.due_signal_horizons(symbol, now):
+        created_at = pending["created_at"]
+        due_at = pending["due_at"]
+        eligible = tuple(
+            candle for candle in candles
+            if candle.timestamp >= created_at and candle.timestamp + duration <= due_at
+        )
+        if not eligible:
+            continue
+        entry = float(pending["entry"])
+        stop = float(pending["invalidation"])
+        tp1 = float(pending["tp1"])
+        tp2 = float(pending["tp2"]) if pending["tp2"] is not None else None
+        is_buy = pending["decision"] == "BUY"
+        highest = max(candle.high for candle in eligible)
+        lowest = min(candle.low for candle in eligible)
+        if is_buy:
+            favorable = max(0.0, highest - entry)
+            adverse = max(0.0, entry - lowest)
+            tp1_hit = highest >= tp1
+            tp2_hit = tp2 is not None and highest >= tp2
+            sl_hit = lowest <= stop
+            profitable = eligible[-1].close > entry
+        else:
+            favorable = max(0.0, entry - lowest)
+            adverse = max(0.0, highest - entry)
+            tp1_hit = lowest <= tp1
+            tp2_hit = tp2 is not None and lowest <= tp2
+            sl_hit = highest >= stop
+            profitable = eligible[-1].close < entry
+        outcome = "LOSS" if sl_hit else "WIN" if tp1_hit or profitable else "BREAKEVEN" if eligible[-1].close == entry else "LOSS"
+        memory.record_signal_snapshot(
+            str(pending["analysis_id"]), str(pending["horizon"]), price=eligible[-1].close,
+            max_favorable_excursion=favorable, max_adverse_excursion=adverse,
+            tp1_hit=tp1_hit, tp2_hit=tp2_hit, sl_hit=sl_hit, outcome=outcome,
+        )
+        LOG.info(
+            "SIGNAL_SNAPSHOT | symbol=%s | horizon=%s | outcome=%s",
+            symbol, pending["horizon"], outcome,
+        )
 
 
 def _decision_context(context: NewsMacroContext):

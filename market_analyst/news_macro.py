@@ -270,13 +270,7 @@ class OpenAISemanticInterpreter:
                 },
             },
         }
-        prompt = (
-            "Interpret only the supplied news article. Do not invent facts, prices, or events. "
-            "Return UNKNOWN/NEUTRAL if the impact cannot be justified. The output is evidence for "
-            "a human market analyst, never an instruction to trade.\n\n"
-            f"Source: {article.source}\nPublished: {article.published_at.isoformat()}\n"
-            f"Headline: {article.headline}\nSummary: {article.summary}\nAssets: {', '.join(assets)}"
-        )
+        prompt = build_semantic_prompt(article, assets)
         try:
             client = OpenAI(api_key=self.api_key)
             response = client.responses.create(
@@ -292,6 +286,19 @@ class OpenAISemanticInterpreter:
             return None
 
 
+def build_semantic_prompt(article: SourceArticle, assets: Sequence[str]) -> str:
+    return (
+        "Interpret only the supplied news article. Do not invent facts, prices, or events. "
+        "Return UNKNOWN/NEUTRAL if the impact cannot be justified. The output is evidence for "
+        "a human market analyst, never an instruction to trade. "
+        "Respond in Turkish. Use concise, professional trading language. "
+        "Do not translate instrument symbols, indicator names, timeframe names, "
+        "or standard market abbreviations unnecessarily.\n\n"
+        f"Source: {article.source}\nPublished: {article.published_at.isoformat()}\n"
+        f"Headline: {article.headline}\nSummary: {article.summary}\nAssets: {', '.join(assets)}"
+    )
+
+
 class NewsMacroIntelligence:
     """Builds auditable context; unavailable input stays unavailable rather than inferred."""
 
@@ -305,25 +312,33 @@ class NewsMacroIntelligence:
         *,
         now: datetime | None = None,
         market_state: IntradayMarketState | None = None,
+        assessments: Sequence[SemanticAssessment] | None = None,
     ) -> NewsMacroContext:
         now = now or datetime.now(UTC)
         assets = _relevant_assets(symbol)
-        assessments = tuple(filter(None, (interpreter.assess(article, assets) for article in articles))) if interpreter else ()
-        events = group_news_events(assessments, now)
+        if assessments is None:
+            selected = tuple(filter(None, (interpreter.assess(article, assets) for article in articles))) if interpreter else ()
+        else:
+            relevant = set(assets)
+            selected = tuple(
+                assessment for assessment in assessments
+                if any(impact.asset in relevant for impact in assessment.impacts)
+            )
+        events = group_news_events(selected, now)
         related_calendar = tuple(event for event in calendar if _matches_symbol(event.affected_assets, symbol))
         impacts = tuple(impact for event in events for impact in event.impacts if impact.asset == symbol)
         macro = build_macro_evidence(symbol, observations, now)
         notes: list[str] = []
         if not articles:
-            notes.append("No source articles were supplied.")
-        elif not interpreter:
-            notes.append("No semantic interpreter is configured; source articles were retained without inferred direction.")
-        elif not assessments:
-            notes.append("No article received a trustworthy semantic interpretation.")
+            notes.append("Kaynak makale sağlanmadı.")
+        elif assessments is None and not interpreter:
+            notes.append("Semantik yorumlayıcı yapılandırılmadı; kaynak makaleler yön çıkarımı yapılmadan korundu.")
+        elif not selected:
+            notes.append("Hiçbir haber için güvenilir semantik yorum üretilemedi.")
         if not observations:
-            notes.append("No timestamped macro observations were supplied.")
+            notes.append("Zaman damgalı makro gözlem sağlanmadı.")
         if market_state is None:
-            notes.append("No intraday price state was supplied; news cannot be evaluated against the current move or nearby zones.")
+            notes.append("Gün içi fiyat durumu sağlanmadı; haberler mevcut hareket veya yakın bölgelerle karşılaştırılamıyor.")
         narrative = build_intraday_narrative(symbol, impacts, macro, related_calendar, market_state)
         return NewsMacroContext(symbol, bool(events or macro or related_calendar), impacts, macro, related_calendar, events, market_state, narrative, tuple(notes))
 
@@ -362,17 +377,17 @@ def build_macro_evidence(symbol: str, observations: Sequence[MacroObservation], 
         if item:
             evidence.append(MacroEvidence(observation_symbol, direction, strength, rationale, item.observed_at, item.source))
     if symbol == "XAU/USD":
-        if latest.get("DXY") and latest["DXY"].change_percent < 0: add("DXY", Direction.BULLISH, _strength(latest["DXY"]), "A weaker DXY is supportive for gold.")
-        if latest.get("US10Y") and latest["US10Y"].change_percent < 0: add("US10Y", Direction.BULLISH, _strength(latest["US10Y"]), "Falling US yields are supportive for gold.")
-        if latest.get("VIX") and latest["VIX"].change_percent > 0: add("VIX", Direction.BULLISH, _strength(latest["VIX"]), "Rising volatility can support safe-haven demand for gold.")
+        if latest.get("DXY") and latest["DXY"].change_percent < 0: add("DXY", Direction.BULLISH, _strength(latest["DXY"]), "Zayıflayan DXY altını destekliyor.")
+        if latest.get("US10Y") and latest["US10Y"].change_percent < 0: add("US10Y", Direction.BULLISH, _strength(latest["US10Y"]), "Gerileyen ABD tahvil faizleri altını destekliyor.")
+        if latest.get("VIX") and latest["VIX"].change_percent > 0: add("VIX", Direction.BULLISH, _strength(latest["VIX"]), "Yükselen volatilite altına yönelik güvenli liman talebini destekleyebilir.")
     elif symbol == "USD/JPY":
-        if latest.get("DXY") and latest["DXY"].change_percent > 0: add("DXY", Direction.BULLISH, _strength(latest["DXY"]), "A stronger DXY supports USD-side demand.")
-        if latest.get("US10Y") and latest["US10Y"].change_percent > 0: add("US10Y", Direction.BULLISH, _strength(latest["US10Y"]), "Rising US yields support the yield-differential thesis.")
-        if latest.get("VIX") and latest["VIX"].change_percent > 0: add("VIX", Direction.BEARISH, _strength(latest["VIX"]), "Risk-off conditions can support JPY demand.")
+        if latest.get("DXY") and latest["DXY"].change_percent > 0: add("DXY", Direction.BULLISH, _strength(latest["DXY"]), "Güçlenen DXY, USD tarafındaki talebi destekliyor.")
+        if latest.get("US10Y") and latest["US10Y"].change_percent > 0: add("US10Y", Direction.BULLISH, _strength(latest["US10Y"]), "Yükselen ABD tahvil faizleri getiri farkı tezini destekliyor.")
+        if latest.get("VIX") and latest["VIX"].change_percent > 0: add("VIX", Direction.BEARISH, _strength(latest["VIX"]), "Riskten kaçış koşulları JPY talebini destekleyebilir.")
     elif symbol in {"WTI", "BRENT"}:
         other = "BRENT" if symbol == "WTI" else "WTI"
-        if latest.get(other) and latest[other].change_percent > 0: add(other, Direction.BULLISH, _strength(latest[other]), f"{other} strength supports the related oil benchmark.")
-        if latest.get("DXY") and latest["DXY"].change_percent > 0: add("DXY", Direction.BEARISH, _strength(latest["DXY"]), "A stronger dollar can pressure dollar-priced crude.")
+        if latest.get(other) and latest[other].change_percent > 0: add(other, Direction.BULLISH, _strength(latest[other]), f"{other} gücü ilgili petrol göstergesini destekliyor.")
+        if latest.get("DXY") and latest["DXY"].change_percent > 0: add("DXY", Direction.BEARISH, _strength(latest["DXY"]), "Güçlenen dolar, dolar cinsi ham petrol üzerinde baskı oluşturabilir.")
     else:
         dxy = latest.get("DXY")
         yield10 = latest.get("US10Y")
@@ -381,12 +396,12 @@ def build_macro_evidence(symbol: str, observations: Sequence[MacroObservation], 
             usd_is_base = symbol.startswith("USD/")
             if dxy and dxy.change_percent:
                 direction = Direction.BULLISH if (dxy.change_percent > 0) == usd_is_base else Direction.BEARISH
-                add("DXY", direction, _strength(dxy), "DXY direction is mapped to the USD side of the currency pair.")
+                add("DXY", direction, _strength(dxy), "DXY yönü paritenin USD tarafına göre eşleştirildi.")
             if yield10 and yield10.change_percent:
                 direction = Direction.BULLISH if (yield10.change_percent > 0) == usd_is_base else Direction.BEARISH
-                add("US10Y", direction, _strength(yield10), "US yield direction is mapped to the USD side of the currency pair.")
+                add("US10Y", direction, _strength(yield10), "ABD tahvil faizi yönü paritenin USD tarafına göre eşleştirildi.")
         if symbol in {"US30", "NAS100", "SPX500", "GER40", "UK100", "JPN225"} and vix and vix.change_percent:
-            add("VIX", Direction.BEARISH if vix.change_percent > 0 else Direction.BULLISH, _strength(vix), "VIX direction supplies cross-asset risk-appetite evidence for equity indices.")
+            add("VIX", Direction.BEARISH if vix.change_percent > 0 else Direction.BULLISH, _strength(vix), "VIX yönü hisse endeksleri için varlıklar arası risk iştahı kanıtı sağlıyor.")
     return tuple(evidence)
 
 
@@ -394,16 +409,16 @@ def build_intraday_narrative(symbol: str, impacts: Sequence[AssetImpact], macro:
     bullish = sum(item.strength for item in (*impacts, *macro) if item.direction == Direction.BULLISH)
     bearish = sum(item.strength for item in (*impacts, *macro) if item.direction == Direction.BEARISH)
     if calendar and any(item.is_high_impact for item in calendar):
-        return f"{symbol}: high-impact calendar risk is active; do not treat supporting news as a reason to chase price."
+        return f"{symbol}: yüksek etkili takvim riski aktif; destekleyici haberler fiyatı kovalamak için gerekçe sayılmamalı."
     if bullish > bearish and market_state and market_state.direction == Direction.BULLISH and market_state.near_resistance:
-        return f"{symbol}: news/macro evidence supports the current rise, but price is already up {market_state.change_percent:.2f}% and near resistance; WAIT is preferable to chasing a new BUY."
+        return f"{symbol}: haber/makro kanıtlar mevcut yükselişi destekliyor ancak fiyat zaten %{market_state.change_percent:.2f} yükseldi ve dirence yakın; yeni BUY kovalamak yerine beklemek daha uygun."
     if bearish > bullish and market_state and market_state.direction == Direction.BEARISH and market_state.near_support:
-        return f"{symbol}: news/macro evidence supports the current decline, but price is already down {abs(market_state.change_percent):.2f}% and near support; WAIT is preferable to chasing a new SELL."
+        return f"{symbol}: haber/makro kanıtlar mevcut düşüşü destekliyor ancak fiyat zaten %{abs(market_state.change_percent):.2f} geriledi ve desteğe yakın; yeni SELL kovalamak yerine beklemek daha uygun."
     if bullish > bearish:
-        return f"{symbol}: current news/macro evidence is net supportive, but entry timing must still be checked against technical resistance and risk gates."
+        return f"{symbol}: mevcut haber/makro kanıtların net etkisi destekleyici; giriş zamanlaması yine teknik direnç ve risk kontrollerine göre doğrulanmalı."
     if bearish > bullish:
-        return f"{symbol}: current news/macro evidence is net negative, but technical support and risk gates remain decisive."
-    return f"{symbol}: no directional news/macro edge is established from the available timestamped evidence."
+        return f"{symbol}: mevcut haber/makro kanıtların net etkisi negatif; teknik destek ve risk kontrolleri belirleyici olmaya devam ediyor."
+    return f"{symbol}: mevcut zaman damgalı kanıtlardan yönsel bir haber/makro avantajı oluşmadı."
 
 
 def _parse_rss_timestamp(value: str) -> datetime | None:

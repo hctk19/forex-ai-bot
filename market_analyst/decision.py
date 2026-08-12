@@ -1,23 +1,35 @@
-"""Quality gates and explainable BUY/SELL/WAIT/NO_TRADE decisions."""
+"""Multi-evidence quality gates and explainable manual-trading decisions."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Sequence
+from enum import Enum
+from typing import Mapping, Sequence
 
+from .assets import AssetProfile
 from .context import ContextAssessment
+from .contextual_evidence import CorrelationAssessment, SessionAssessment
 from .market_regime import RegimeAssessment
 from .market_structure import LiquiditySweep, MarketStructureAnalysis, StructureBias
-from .models import AnalysisReason, ConfidenceBreakdown, Decision, MarketAnalysis, PriceZone, TradeIdea
+from .models import AnalysisReason, ConfidenceBreakdown, Decision, MarketAnalysis, MarketRegime, PriceZone, TradeIdea
 from .multi_timeframe import AlignmentState, MultiTimeframeTrend, TrendDirection
 from .news_macro import Direction, NewsMacroContext
+from .price_action import PriceActionAssessment
+from .technical_evidence import AdxState, EvidenceDirection, TechnicalAssessment
+from .volatility import VolatilityAssessment
+
+
+class SpreadState(str, Enum):
+    ACCEPTABLE = "acceptable"
+    UNACCEPTABLE = "unacceptable"
+    UNKNOWN = "unknown"
 
 
 @dataclass(frozen=True)
 class ExecutionQuality:
     score: int
-    spread_is_acceptable: bool
+    spread_is_acceptable: bool | None
     data_is_fresh: bool
     notes: Sequence[str] = ()
 
@@ -25,88 +37,190 @@ class ExecutionQuality:
         if not 0 <= self.score <= 100:
             raise ValueError("Execution score must be in the range 0..100.")
 
+    @property
+    def spread_state(self) -> SpreadState:
+        if self.spread_is_acceptable is True:
+            return SpreadState.ACCEPTABLE
+        if self.spread_is_acceptable is False:
+            return SpreadState.UNACCEPTABLE
+        return SpreadState.UNKNOWN
+
 
 def decide(
-    *,
-    symbol: str,
-    created_at: datetime,
-    price: float,
-    trend: MultiTimeframeTrend,
-    structure: MarketStructureAnalysis,
-    regime: RegimeAssessment,
-    context: ContextAssessment,
-    execution: ExecutionQuality,
-    news_macro: NewsMacroContext | None = None,
+    *, symbol: str, created_at: datetime, price: float, trend: MultiTimeframeTrend,
+    structure: MarketStructureAnalysis, regime: RegimeAssessment, context: ContextAssessment,
+    execution: ExecutionQuality, news_macro: NewsMacroContext | None = None,
+    technical: TechnicalAssessment | None = None, price_action: PriceActionAssessment | None = None,
+    volatility: VolatilityAssessment | None = None, correlation: CorrelationAssessment | None = None,
+    session: SessionAssessment | None = None, profile: AssetProfile | None = None,
 ) -> MarketAnalysis:
-    """Make one recommendation after explicit quality gates, never an order."""
-
-    breakdown = _confidence(trend, structure, context, execution)
-    reasons_for, reasons_against = _reasons(trend, structure, regime, context, execution)
-    if context.has_high_impact_event:
-        return _no_trade(symbol, created_at, breakdown, regime, reasons_against, "High-impact event risk is inside the configured window.")
-    if not execution.spread_is_acceptable or not execution.data_is_fresh or execution.score < 45:
-        return _no_trade(symbol, created_at, breakdown, regime, reasons_against, "Execution quality is insufficient for a reliable manual entry.")
-    if trend.state in {AlignmentState.MIXED, AlignmentState.INSUFFICIENT_DATA}:
-        return _wait(symbol, created_at, breakdown, regime, reasons_for, reasons_against, "Wait for multi-timeframe trend alignment.")
-    if regime.regime.value in {"compression", "manipulation", "unknown"}:
-        return _wait(symbol, created_at, breakdown, regime, reasons_for, reasons_against, "Wait for a confirmed close and structure confirmation.")
+    # Kurulum yönü yalnızca mevcut trend + yapı yolundan gelir; ADX yön üretmez.
     direction = _direction(trend, structure)
+    adx = assess_regime_adx(technical, regime, price_action, setup_direction=direction)
+    breakdown = _confidence(trend, structure, context, execution, technical, price_action, volatility, correlation, session, adx)
+    positive, negative = _reasons(trend, structure, regime, context, execution, technical, price_action, volatility, correlation, session, adx)
+    if context.has_high_impact_event or (news_macro and any(item.is_high_impact for item in news_macro.related_calendar_events)):
+        return _no_trade(symbol, created_at, breakdown, regime, negative, "Yüksek etkili veri riski tanımlanan zaman aralığında.", profile)
+    if volatility and volatility.data_anomaly:
+        return _no_trade(symbol, created_at, breakdown, regime, negative, "Volatilite kontrolü olası bir veri veya rollover anomalisi tespit etti.", profile)
+    if execution.spread_state == SpreadState.UNACCEPTABLE or not execution.data_is_fresh or execution.score < 35:
+        return _no_trade(symbol, created_at, breakdown, regime, negative, "Güvenilir bir manuel giriş için uygulama kalitesi yetersiz.", profile)
+    if technical and technical.quality_score < 40:
+        return _wait(symbol, created_at, breakdown, regime, positive, negative, "Teknik kanıt kalitesi yetersiz.", profile)
+    if adx.serious_contradiction and breakdown.technical < 55:
+        return _wait(symbol, created_at, breakdown, regime, positive, negative, adx.rationale, profile)
+    if trend.state in {AlignmentState.MIXED, AlignmentState.INSUFFICIENT_DATA}:
+        return _wait(symbol, created_at, breakdown, regime, positive, negative, "Çoklu zaman dilimi trend uyumunun oluşması beklenmeli.", profile)
+    if regime.regime.value in {"compression", "manipulation", "unknown"}:
+        return _wait(symbol, created_at, breakdown, regime, positive, negative, "Teyitli kapanış ve yapı doğrulaması beklenmeli.", profile)
     if direction is None:
-        return _wait(symbol, created_at, breakdown, regime, reasons_for, reasons_against, "Trend and market structure do not provide a directional edge.")
+        return _wait(symbol, created_at, breakdown, regime, positive, negative, "Trend ve piyasa yapısı yönsel bir avantaj sunmuyor.", profile)
+    evidence_direction = EvidenceDirection.BULLISH if direction == TrendDirection.BULLISH else EvidenceDirection.BEARISH
+    if technical and technical.dominant_direction not in {EvidenceDirection.NEUTRAL, evidence_direction} and technical.quality_score >= 55:
+        return _wait(symbol, created_at, breakdown, regime, positive, negative, "Teknik göstergeler trend ve piyasa yapısıyla belirgin biçimde çelişiyor.", profile)
+    if price_action:
+        supporting = price_action.bullish_score if direction == TrendDirection.BULLISH else price_action.bearish_score
+        opposing = price_action.bearish_score if direction == TrendDirection.BULLISH else price_action.bullish_score
+        if opposing > supporting + 15:
+            return _wait(symbol, created_at, breakdown, regime, positive, negative, "Fiyat hareketi kanıtları önerilen yönle çelişiyor.", profile)
     news_direction, news_strength = _news_macro_direction(news_macro)
-    technical_direction = Direction.BULLISH if direction == TrendDirection.BULLISH else Direction.BEARISH
-    if news_macro and any(event.is_high_impact for event in news_macro.related_calendar_events):
-        return _no_trade(symbol, created_at, breakdown, regime, reasons_against, "News/macro intelligence reports active high-impact calendar risk.")
-    if news_direction not in {Direction.NEUTRAL, Direction.UNKNOWN, technical_direction} and news_strength >= 35:
-        reasons_against.append(AnalysisReason("news_macro", news_macro.narrative, -news_strength, "NewsMacroIntelligence"))
-        return _wait(symbol, created_at, breakdown, regime, reasons_for, reasons_against, "News/macro evidence materially conflicts with the technical direction.")
-    if news_macro and "WAIT is preferable" in news_macro.narrative:
-        reasons_against.append(AnalysisReason("news_macro", news_macro.narrative, -30, "NewsMacroIntelligence"))
-        return _wait(symbol, created_at, breakdown, regime, reasons_for, reasons_against, news_macro.narrative)
-    if news_direction == technical_direction and news_strength:
-        reasons_for.append(AnalysisReason("news_macro", news_macro.narrative, min(100, news_strength), "NewsMacroIntelligence"))
-    idea = _trade_idea(direction, price, structure.zones)
+    news_expected = Direction.BULLISH if direction == TrendDirection.BULLISH else Direction.BEARISH
+    if news_direction not in {Direction.NEUTRAL, Direction.UNKNOWN, news_expected} and news_strength >= 35:
+        return _wait(symbol, created_at, breakdown, regime, positive, negative, "Haber ve makro kanıtlar teknik yönle belirgin biçimde çelişiyor.", profile)
+    if news_macro and "beklemek" in news_macro.narrative.lower():
+        return _wait(symbol, created_at, breakdown, regime, positive, negative, news_macro.narrative, profile)
+    if correlation and correlation.direction not in {EvidenceDirection.NEUTRAL, evidence_direction} and correlation.score >= 70:
+        return _wait(symbol, created_at, breakdown, regime, positive, negative, "Varlık kataloğundaki korelasyon kanıtları kurulumla belirgin biçimde çelişiyor.", profile)
+    if _is_chase(direction, technical, price_action, structure.zones, price):
+        return _wait(symbol, created_at, breakdown, regime, positive, negative, "Kurulum yönsel olarak güçlü ancak karşıt bölge yakınında fazla uzamış; fiyat kovalanmamalı.", profile)
+    idea = _trade_idea(direction, price, structure.zones, technical.atr if technical else 0, profile.minimum_rr if profile else 1.5)
     if idea is None:
-        return _wait(symbol, created_at, breakdown, regime, reasons_for, reasons_against, "No defensible support/resistance level is available for invalidation.")
+        return _wait(symbol, created_at, breakdown, regime, positive, negative, "Savunulabilir bir destek/direnç geçersizlik seviyesi bulunmuyor.", profile)
     decision = Decision.BUY if direction == TrendDirection.BULLISH else Decision.SELL
-    confidence = _overall_confidence(breakdown, regime.confidence)
+    confidence = _overall_confidence(breakdown, regime.confidence, profile.confidence_weights if profile else None)
+    if news_direction == news_expected and news_strength:
+        positive.append(AnalysisReason("news_macro", news_macro.narrative, min(100, news_strength), "NewsMacroIntelligence"))
     return MarketAnalysis(
-        asset=symbol, created_at=created_at, decision=decision, confidence=confidence,
-        regime=regime.regime, confidence_breakdown=breakdown,
-        summary=f"{decision.value} is supported by aligned closed-candle trend, structure, and quality gates.",
-        reasons_for=tuple(reasons_for), reasons_against=tuple(reasons_against),
-        invalidation_conditions=("Price closes beyond the stated invalidation level on the analysis timeframe.",),
+        symbol, created_at, decision, confidence, regime.regime, breakdown,
+        f"{decision.value}: kapanmış mum trendi, teknik yapı, piyasa yapısı, volatilite, bağlam ve uygulama kontrolleri geçildi.",
+        tuple(positive), tuple(negative),
+        invalidation_conditions=("Fiyat, piyasa yapısı ve ATR ile belirlenen geçersizlik seviyesinin ötesinde kapanır.",),
         zones=tuple(structure.zones), trade_idea=idea, data_quality_notes=tuple(execution.notes),
     )
 
 
-def _news_macro_direction(context: NewsMacroContext | None) -> tuple[Direction, int]:
-    if context is None:
-        return Direction.UNKNOWN, 0
-    evidence = (*context.event_impacts, *context.macro_evidence)
-    bullish = sum(item.strength for item in evidence if item.direction == Direction.BULLISH)
-    bearish = sum(item.strength for item in evidence if item.direction == Direction.BEARISH)
-    if bullish == bearish:
-        return Direction.NEUTRAL, 0
-    total = max(1, len(evidence))
-    return (Direction.BULLISH if bullish > bearish else Direction.BEARISH), min(100, round(abs(bullish - bearish) / total))
+@dataclass(frozen=True)
+class RegimeAdxAssessment:
+    adjustment: int
+    confirmation: bool
+    serious_contradiction: bool
+    rationale: str
 
 
-def _confidence(trend, structure, context, execution) -> ConfidenceBreakdown:
-    technical = 80 if structure.bias != StructureBias.NEUTRAL else 45
-    if structure.liquidity_sweep != LiquiditySweep.NONE:
-        technical = min(95, technical + 10)
+def assess_regime_adx(technical, regime, price_action=None, *, setup_direction=None) -> RegimeAdxAssessment:
+    if technical is None:
+        return RegimeAdxAssessment(0, False, False, "ADX kanıtı mevcut değil.")
+    value, slope, state = technical.adx, technical.adx_slope, technical.adx_state
+    label = regime.regime
+    regime_name = _regime_name(label)
+    if label in {MarketRegime.STRONG_TREND, MarketRegime.WEAK_TREND}:
+        if value >= 30:
+            adjustment = 12 if slope >= 0 else 8
+            return RegimeAdxAssessment(adjustment, True, False, f"{regime_name}: ADX {value:.1f} ({_adx_state_name(state)}) güçlü yönsel kuvveti doğruluyor.")
+        if value >= 25:
+            return RegimeAdxAssessment(7 if slope >= 0 else 3, True, False, f"{regime_name}: ADX {value:.1f} iyi bir trend teyidi sağlıyor.")
+        if value >= 20:
+            return RegimeAdxAssessment(-4 if slope <= 0 else 1, slope > 0, False, f"{regime_name}: ADX {value:.1f} yalnızca zayıf/orta düzey trend teyidi sağlıyor.")
+        penalty = -28 if value < 15 else -20
+        return RegimeAdxAssessment(penalty, False, True, f"Trend yönü mevcut olsa da ADX {value:.1f} ({_adx_state_name(state)}) seviyesinde ve kaliteli bir trend işlemi için yeterli yönsel kuvvet bulunmuyor.")
+    if label == MarketRegime.RANGE:
+        return RegimeAdxAssessment(0, False, False, f"Yatay piyasa rejiminde ADX {value:.1f} normaldir ve tek başına negatif kanıt sayılmaz.")
+    if label == MarketRegime.BREAKOUT:
+        if slope > 0.5:
+            adjustment = 14 if value >= 25 else 9
+            return RegimeAdxAssessment(adjustment, True, False, f"Kırılım rejiminde ADX {technical.adx_previous:.1f} seviyesinden {value:.1f} seviyesine yükseldi; artan kırılım kuvvetini doğruluyor.")
+        if slope < -0.5:
+            return RegimeAdxAssessment(-13, False, False, f"Kırılım rejiminde ADX {technical.adx_previous:.1f} seviyesinden {value:.1f} seviyesine düştü; momentum teyidi zayıflıyor.")
+        return RegimeAdxAssessment(-3, False, False, f"Kırılım rejiminde ADX {value:.1f} yatay; devam hareketi için sınırlı teyit sağlıyor.")
+    if label == MarketRegime.COMPRESSION:
+        return RegimeAdxAssessment(0, False, False, f"Sıkışma rejiminde düşük ADX {value:.1f} beklenen bir durumdur; otomatik ret nedeni değildir ancak kırılımı doğrulamaz.")
+    if label == MarketRegime.EXPANSION:
+        expected = (
+            EvidenceDirection.BULLISH if setup_direction == TrendDirection.BULLISH
+            else EvidenceDirection.BEARISH if setup_direction == TrendDirection.BEARISH
+            else None
+        )
+        displacements = tuple(item for item in price_action.signals if item.kind == "displacement") if price_action else ()
+        matching_displacement = bool(expected and any(item.direction == expected for item in displacements))
+        opposite_displacement = bool(expected and any(item.direction not in {expected, EvidenceDirection.NEUTRAL} for item in displacements))
+        if slope > 0.5 and matching_displacement:
+            return RegimeAdxAssessment(14, True, False, f"Genişleme rejiminde yükselen ADX {value:.1f} ve displacement birlikte yönsel genişlemeyi doğruluyor.")
+        if slope > 0.5 and opposite_displacement:
+            return RegimeAdxAssessment(-8, False, False, f"Genişleme rejiminde ADX {value:.1f} yükseliyor ancak displacement kurulum yönünün tersinde; ortak yön teyidi oluşmadı.")
+        if slope > 0.5:
+            return RegimeAdxAssessment(7, True, False, f"Genişleme rejiminde yükselen ADX {value:.1f} hareketi destekliyor ancak displacement teyidi bulunmuyor.")
+        if slope < -0.5:
+            return RegimeAdxAssessment(-10, False, False, f"Genişleme rejiminde düşen ADX {value:.1f}, hareketin yoruluyor olabileceğini gösteriyor.")
+    return RegimeAdxAssessment(0, False, False, f"{regime_name}: ADX {value:.1f} nötr destekleyici bağlam olarak korunuyor.")
+
+
+def _regime_name(regime: MarketRegime) -> str:
+    return {
+        MarketRegime.STRONG_TREND: "Güçlü trend", MarketRegime.WEAK_TREND: "Zayıf trend",
+        MarketRegime.RANGE: "Yatay piyasa", MarketRegime.COMPRESSION: "Sıkışma",
+        MarketRegime.EXPANSION: "Genişleme", MarketRegime.BREAKOUT: "Kırılım",
+        MarketRegime.NEWS_DRIVEN: "Haber odaklı piyasa", MarketRegime.MANIPULATION: "Manipülasyon",
+        MarketRegime.MEAN_REVERSION: "Ortalamaya dönüş", MarketRegime.UNKNOWN: "Belirsiz rejim",
+        MarketRegime.ACCUMULATION: "Birikim", MarketRegime.DISTRIBUTION: "Dağıtım",
+    }[regime]
+
+
+def _adx_state_name(state: AdxState) -> str:
+    return {
+        AdxState.STRONG_RISING: "güçlü ve yükseliyor", AdxState.STRONG_FALLING: "güçlü ancak düşüyor",
+        AdxState.STRONG_FLAT: "güçlü ve yatay", AdxState.WEAK_RISING: "zayıf ancak yükseliyor",
+        AdxState.WEAK_FLAT: "zayıf ve yatay", AdxState.WEAK_FALLING: "zayıf ve düşüyor",
+    }[state]
+
+
+def _confidence(trend, structure, context, execution, technical=None, price_action=None, volatility=None, correlation=None, session=None, adx=None):
+    technical_score = technical.quality_score if technical else (80 if structure.bias != StructureBias.NEUTRAL else 45)
+    if adx:
+        technical_score = min(100, max(0, technical_score + adx.adjustment))
     liquidity = 85 if structure.liquidity_sweep != LiquiditySweep.NONE else 55
     trend_score = trend.alignment_score if trend.state not in {AlignmentState.MIXED, AlignmentState.INSUFFICIENT_DATA} else 35
-    return ConfidenceBreakdown(technical, context.macro_score, context.news_score, liquidity, trend_score, execution.score)
+    structure_score = price_action.confirmation_score if price_action else (75 if structure.bias not in {StructureBias.NEUTRAL, StructureBias.INSUFFICIENT_DATA} else 40)
+    return ConfidenceBreakdown(
+        technical_score, context.macro_score, context.news_score, liquidity, trend_score, execution.score,
+        structure_score, volatility.quality_score if volatility else 50,
+        correlation.score if correlation else 50, session.liquidity_quality if session else 50,
+    )
 
 
-def _reasons(trend, structure, regime, context, execution):
-    positive = [AnalysisReason("trend", reason, 20, "multi_timeframe") for reason in trend.rationale]
-    positive += [AnalysisReason("structure", reason, 15, "market_structure") for reason in structure.rationale]
-    negative = [AnalysisReason("regime", reason, -15, "market_regime") for reason in regime.rationale if regime.regime.value in {"news_driven", "compression", "manipulation", "unknown"}]
-    negative += [AnalysisReason("context", reason, -25, "context") for reason in context.rationale if "high-impact" in reason]
-    negative += [AnalysisReason("execution", note, -20, "execution") for note in execution.notes]
+def _reasons(trend, structure, regime, context, execution, technical=None, price_action=None, volatility=None, correlation=None, session=None, adx=None):
+    positive = [AnalysisReason("trend", item, 20, "multi_timeframe") for item in trend.rationale]
+    positive += [AnalysisReason("structure", item, 15, "market_structure") for item in structure.rationale]
+    negative = [AnalysisReason("regime", item, -15, "market_regime") for item in regime.rationale if regime.regime.value in {"news_driven", "compression", "manipulation", "unknown"}]
+    negative += [AnalysisReason("context", item, -25, "context") for item in context.rationale if context.has_high_impact_event]
+    if technical:
+        positive += [AnalysisReason("technical", item, 12, "technical_evidence") for item in technical.rationale[:5]]
+    if adx:
+        target = positive if adx.adjustment > 0 else negative if adx.adjustment < 0 else positive
+        target.append(AnalysisReason("adx_regime", adx.rationale, max(-100, min(100, adx.adjustment * 3)), "technical_evidence+market_regime"))
+    if price_action:
+        positive += [AnalysisReason("price_action", item, 15, "price_action") for item in price_action.rationale[:4]]
+    if volatility:
+        target = negative if volatility.data_anomaly or volatility.news_spike else positive
+        target += [AnalysisReason("volatility", item, -30 if target is negative else 8, "volatility") for item in volatility.rationale]
+    if correlation:
+        positive += [AnalysisReason("correlation", item, 10, "asset_catalogue") for item in correlation.confirmations]
+        negative += [AnalysisReason("correlation", item, -15, "asset_catalogue") for item in correlation.contradictions]
+    if session:
+        target = positive if session.relevant else negative
+        target += [AnalysisReason("session", item, 8 if session.relevant else -10, "session_intelligence") for item in session.rationale]
+    negative += [AnalysisReason("execution", item, -20, "execution") for item in execution.notes]
+    if execution.spread_state == SpreadState.UNKNOWN:
+        negative.append(AnalysisReason("execution", "Broker üzerindeki güncel spread bilinmiyor ve işleme girmeden önce manuel olarak kontrol edilmeli.", -12, "execution"))
     return positive, negative
 
 
@@ -118,30 +232,58 @@ def _direction(trend, structure):
     return None
 
 
-def _trade_idea(direction: TrendDirection, price: float, zones: Sequence[PriceZone]) -> TradeIdea | None:
+def _trade_idea(direction, price, zones: Sequence[PriceZone], atr: float, minimum_rr: float):
     supports = [zone for zone in zones if zone.kind == "support" and zone.lower < price]
     resistances = [zone for zone in zones if zone.kind == "resistance" and zone.upper > price]
     if direction == TrendDirection.BULLISH and supports:
-        support = max(supports, key=lambda zone: zone.upper)
-        risk = max(price - support.lower, price * 0.001)
-        target = min((zone.lower for zone in resistances), default=price + risk * 2)
-        return TradeIdea(price, price, support.lower, (target,), "Manual entry only after confirmation at the stated level.")
+        level = max(supports, key=lambda zone: zone.upper)
+        invalidation = level.lower - max(atr * .25, price * .0005)
+        risk = max(price - invalidation, price * .001)
+        nearest = min((zone.lower for zone in resistances), default=price + risk * minimum_rr)
+        targets = (max(nearest, price + risk * minimum_rr), price + risk * max(2.2, minimum_rr + .7), price + risk * max(3.0, minimum_rr + 1.4))
+        return TradeIdea(price - atr * .08, price + atr * .04, invalidation, targets, "Yapısal geçersizlik seviyesi ATR tamponu içerir; güncel broker spreadini doğrulayın.", ("En yakın likidite/minimum RR", "ATR yapı projeksiyonu", "Uzak likidite hedefi"))
     if direction == TrendDirection.BEARISH and resistances:
-        resistance = min(resistances, key=lambda zone: zone.lower)
-        risk = max(resistance.upper - price, price * 0.001)
-        target = max((zone.upper for zone in supports), default=price - risk * 2)
-        return TradeIdea(price, price, resistance.upper, (target,), "Manual entry only after confirmation at the stated level.")
+        level = min(resistances, key=lambda zone: zone.lower)
+        invalidation = level.upper + max(atr * .25, price * .0005)
+        risk = max(invalidation - price, price * .001)
+        nearest = max((zone.upper for zone in supports), default=price - risk * minimum_rr)
+        targets = (min(nearest, price - risk * minimum_rr), price - risk * max(2.2, minimum_rr + .7), price - risk * max(3.0, minimum_rr + 1.4))
+        return TradeIdea(price - atr * .04, price + atr * .08, invalidation, targets, "Yapısal geçersizlik seviyesi ATR tamponu içerir; güncel broker spreadini doğrulayın.", ("En yakın likidite/minimum RR", "ATR yapı projeksiyonu", "Uzak likidite hedefi"))
     return None
 
 
-def _overall_confidence(breakdown: ConfidenceBreakdown, regime_score: int) -> int:
-    values = list(breakdown.as_dict().values()) + [regime_score]
-    return max(0, min(100, round(sum(values) / len(values))))
+def _news_macro_direction(context):
+    if context is None:
+        return Direction.UNKNOWN, 0
+    evidence = (*context.event_impacts, *context.macro_evidence)
+    bullish = sum(item.strength for item in evidence if item.direction == Direction.BULLISH)
+    bearish = sum(item.strength for item in evidence if item.direction == Direction.BEARISH)
+    if bullish == bearish:
+        return Direction.NEUTRAL, 0
+    return (Direction.BULLISH if bullish > bearish else Direction.BEARISH), min(100, round(abs(bullish - bearish) / max(1, len(evidence))))
 
 
-def _wait(symbol, created_at, breakdown, regime, positive, negative, condition):
-    return MarketAnalysis(symbol, created_at, Decision.WAIT, _overall_confidence(breakdown, regime.confidence), regime.regime, breakdown, f"WAIT: {condition}", tuple(positive), tuple(negative), waiting_conditions=(condition,), data_quality_notes=())
+def _overall_confidence(breakdown, regime_score, weights: Mapping[str, float] | None = None):
+    values, weights = breakdown.as_dict(), weights or {}
+    numerator = sum(value * float(weights.get(name, 1.0)) for name, value in values.items()) + regime_score
+    denominator = sum(float(weights.get(name, 1.0)) for name in values) + 1
+    return max(0, min(100, round(numerator / denominator)))
 
 
-def _no_trade(symbol, created_at, breakdown, regime, negative, condition):
-    return MarketAnalysis(symbol, created_at, Decision.NO_TRADE, _overall_confidence(breakdown, regime.confidence), regime.regime, breakdown, f"NO TRADE: {condition}", reasons_against=tuple(negative), invalidation_conditions=(condition,), data_quality_notes=())
+def _is_chase(direction, technical, price_action, zones, price):
+    if not technical:
+        return False
+    rsi = next((item.value for item in technical.indicators if item.name == "RSI14"), 50)
+    if direction == TrendDirection.BULLISH:
+        near = any(zone.kind == "resistance" and 0 < zone.lower - price <= max(technical.atr, price * .001) for zone in zones)
+        return (rsi >= 72 and near) or bool(price_action and price_action.premium_discount == "premium" and rsi >= 75)
+    near = any(zone.kind == "support" and 0 < price - zone.upper <= max(technical.atr, price * .001) for zone in zones)
+    return (rsi <= 28 and near) or bool(price_action and price_action.premium_discount == "discount" and rsi <= 25)
+
+
+def _wait(symbol, created_at, breakdown, regime, positive, negative, condition, profile=None):
+    return MarketAnalysis(symbol, created_at, Decision.WAIT, _overall_confidence(breakdown, regime.confidence, profile.confidence_weights if profile else None), regime.regime, breakdown, f"WAIT: {condition}", tuple(positive), tuple(negative), waiting_conditions=(condition,))
+
+
+def _no_trade(symbol, created_at, breakdown, regime, negative, condition, profile=None):
+    return MarketAnalysis(symbol, created_at, Decision.NO_TRADE, _overall_confidence(breakdown, regime.confidence, profile.confidence_weights if profile else None), regime.regime, breakdown, f"NO TRADE: {condition}", reasons_against=tuple(negative), invalidation_conditions=(condition,))

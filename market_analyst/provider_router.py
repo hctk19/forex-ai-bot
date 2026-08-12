@@ -1,0 +1,91 @@
+"""Central asset-to-provider routing for the V2 market-data runtime."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Mapping
+
+from .market_data import TwelveDataV2Provider
+from .yfinance_provider import YFINANCE_SYMBOLS, YFinanceProvider
+
+
+TWELVEDATA_SYMBOLS = {
+    "XAU/USD": "XAU/USD", "XAG/USD": "XAG/USD", "WTI": "WTI", "BRENT": "BRENT",
+    "NATGAS": "NATGAS", "COPPER": "XCU/USD", "PLATINUM": "XPT/USD", "PALLADIUM": "XPD/USD",
+}
+TWELVEDATA_ASSETS = frozenset(TWELVEDATA_SYMBOLS)
+
+
+class HybridMarketDataProvider:
+    """One provider interface; routing knowledge never leaks into analyzers."""
+
+    def __init__(
+        self,
+        twelve_data: TwelveDataV2Provider | None = None,
+        yfinance: YFinanceProvider | None = None,
+        *,
+        state_dir: str | Path | None = None,
+    ) -> None:
+        root = Path(state_dir) if state_dir is not None else None
+        self.twelve_data = twelve_data or TwelveDataV2Provider(cache_path=(root / "twelvedata_cache.sqlite3") if root else None)
+        self.yfinance = yfinance or YFinanceProvider(cache_path=(root / "yfinance_cache.sqlite3") if root else None)
+
+    def provider_for(self, symbol: str):
+        if symbol in TWELVEDATA_ASSETS:
+            return self.twelve_data
+        if symbol in YFINANCE_SYMBOLS:
+            return self.yfinance
+        raise ValueError(f"No market-data provider route exists for {symbol!r}.")
+
+    def provider_name(self, symbol: str) -> str:
+        return "twelvedata" if self.provider_for(symbol) is self.twelve_data else "yfinance"
+
+    def get_completed_candles(self, symbol, timeframe, limit, **kwargs):
+        provider = self.provider_for(symbol)
+        provider_symbol = TWELVEDATA_SYMBOLS[symbol] if provider is self.twelve_data else symbol
+        return provider.get_completed_candles(provider_symbol, timeframe, limit, **kwargs)
+
+    def cached_candles(self, symbol, timeframe, limit, **kwargs):
+        provider = self.provider_for(symbol)
+        provider_symbol = TWELVEDATA_SYMBOLS[symbol] if provider is self.twelve_data else symbol
+        return provider.cached_candles(provider_symbol, timeframe, limit, **kwargs)
+
+    def cache_fetched_at(self, symbol, timeframe, limit):
+        provider = self.provider_for(symbol)
+        provider_symbol = TWELVEDATA_SYMBOLS[symbol] if provider is self.twelve_data else symbol
+        return provider.cache_fetched_at(provider_symbol, timeframe, limit)
+
+    def execution_quality(self, snapshot, **kwargs):
+        provider = self.provider_for(snapshot.symbol)
+        if provider is self.twelve_data:
+            kwargs["provider_symbol"] = TWELVEDATA_SYMBOLS[snapshot.symbol]
+        return provider.execution_quality(snapshot, **kwargs)
+
+    def macro_observation(self, symbol):
+        return self.provider_for(symbol).macro_observation(symbol)
+
+    def prepare_scan(self, refresh_policies) -> None:
+        """Batch-refresh Yahoo routes while leaving TwelveData budget/routing untouched."""
+        yahoo_policies = {
+            symbol: policy for symbol, policy in refresh_policies.items()
+            if self.provider_for(symbol) is self.yfinance
+        }
+        self.yfinance.prepare_scan(yahoo_policies)
+        self.yfinance.prepare_macro_scan(("DXY", "US10Y", "VIX"))
+
+    def reset_scan_metrics(self) -> None:
+        self.twelve_data.reset_scan_metrics()
+        self.yfinance.reset_scan_metrics()
+
+    def scan_metrics(self) -> Mapping[str, int]:
+        td = self.twelve_data.scan_metrics()
+        yf = self.yfinance.scan_metrics()
+        return {
+            **td,
+            "yfinance_downloads": yf["downloads"],
+            "yfinance_cache_hits": yf["cache_hits"],
+            "yfinance_cache_misses": yf["cache_misses"],
+        }
+
+    def budget_snapshot(self):
+        return self.twelve_data.budget_snapshot()
