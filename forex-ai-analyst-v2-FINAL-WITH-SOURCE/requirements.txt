@@ -1,0 +1,8 @@
+requests
+pandas
+numpy
+python-dotenv
+yfinance
+openai>=1.100.0
+twelvedata
+ta
