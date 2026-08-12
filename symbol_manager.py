@@ -141,7 +141,6 @@ SYMBOLS = {
     },
 
     "XAU/USD": {
-        "yf": "GC=F",
         "twelvedata": "XAU/USD",
     },
 

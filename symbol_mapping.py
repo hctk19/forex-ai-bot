@@ -33,7 +33,6 @@ SYMBOLS = {
     # EMTİALAR
     # ==========================
     "XAUUSD": {
-        "yfinance": "GC=F",
         "twelvedata": "XAU/USD",
     },
 
