@@ -1,0 +1,153 @@
+"""Production-path validation of the 52-asset TwelveData budget."""
+
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from urllib.parse import parse_qs, urlparse
+from unittest.mock import patch
+import unittest
+
+import pandas as pd
+
+from market_analyst.app import _refresh_policy, scan_once
+from market_analyst.assets import list_asset_profiles
+from market_analyst.market_data import TwelveDataV2Provider
+from market_analyst.provider_router import HybridMarketDataProvider, TWELVEDATA_ASSETS
+from market_analyst.runner import build_provider_snapshot
+from market_analyst.yfinance_provider import YFinanceProvider
+
+
+class MutableDateTime(datetime):
+    current = datetime(2026, 8, 10, tzinfo=UTC)
+
+    @classmethod
+    def now(cls, tz=None):
+        value = cls.current
+        return value.astimezone(tz) if tz else value.replace(tzinfo=None)
+
+
+class FullUniverseColdStartTests(unittest.TestCase):
+    def test_real_52_asset_cold_start_and_second_scan_cache_reuse(self):
+        with TemporaryDirectory() as directory, patch.dict("os.environ", {
+            "V2_STATE_DIR": directory, "TWELVEDATA_REQUEST_DELAY_SEC": "0",
+            "OPENAI_API_KEY": "", "V2_TELEGRAM_ENABLED": "false",
+        }):
+            twelve = TwelveDataV2Provider("mock", cache_path=Path(directory) / "td.db")
+            yahoo = YFinanceProvider(cache_path=Path(directory) / "yf.db")
+            td_calls, yf_calls = [], []
+            twelve._perform_http_request = lambda request: _td_response(request, td_calls, datetime.now(UTC))
+            yahoo._download = lambda ticker, interval, period: _yf_response(ticker, interval, period, yf_calls, datetime.now(UTC))
+            yahoo._download_batch = lambda tickers, interval, period: _yf_batch_response(tickers, interval, period, yf_calls, datetime.now(UTC))
+            router = HybridMarketDataProvider(twelve, yahoo)
+
+            first_counts = scan_once(provider=router, articles=(), calendar=())
+            first_td, first_yf = len(td_calls), len(yf_calls)
+            second_counts = scan_once(provider=router, articles=(), calendar=())
+
+        profiles = list_asset_profiles()
+        self.assertEqual(52, len(profiles))
+        self.assertEqual(8, sum(router.provider_name(item.symbol) == "twelvedata" for item in profiles))
+        self.assertEqual(44, sum(router.provider_name(item.symbol) == "yfinance" for item in profiles))
+        self.assertEqual(45, first_td)
+        self.assertEqual(6, first_yf)
+        self.assertEqual(0, len(td_calls) - first_td)
+        self.assertEqual(0, len(yf_calls) - first_yf)
+        for counts in (first_counts, second_counts):
+            evaluated = sum(counts[key] for key in ("BUY", "SELL", "WAIT", "NO_TRADE", "DATA_UNAVAILABLE"))
+            self.assertEqual(52, evaluated)
+
+
+class TwentyFourHourProductionCacheSimulationTests(unittest.TestCase):
+    def test_worst_case_quote_and_timeframe_refresh_stays_below_650(self):
+        counters = {"1week": 0, "1day": 0, "4h": 0, "1h": 0, "15min": 0, "5min": 0, "quote": 0}
+        with TemporaryDirectory() as directory, patch.dict("os.environ", {
+            "V2_STATE_DIR": directory, "TWELVEDATA_REQUEST_DELAY_SEC": "0",
+            "TWELVEDATA_DAILY_LIMIT": "800", "TWELVEDATA_DAILY_BUDGET": "650",
+            "TWELVEDATA_QUOTE_CACHE_SEC": "3600",
+        }), patch("market_analyst.market_data.datetime", MutableDateTime):
+            TwelveDataV2Provider.reset_global_state_for_tests()
+            twelve = TwelveDataV2Provider("mock", cache_path=Path(directory) / "td.db")
+            yahoo = YFinanceProvider(cache_path=Path(directory) / "yf.db")
+            router = HybridMarketDataProvider(twelve, yahoo)
+            profiles = [item for item in list_asset_profiles() if item.symbol in TWELVEDATA_ASSETS]
+
+            def http(request):
+                query = parse_qs(urlparse(request.full_url).query)
+                if "/quote?" in request.full_url:
+                    counters["quote"] += 1
+                    return {"close": "100", "previous_close": "99", "bid": "99.99", "ask": "100.01"}
+                interval = query["interval"][0]
+                counters[interval] += 1
+                outputsize = int(query.get("outputsize", ["261"])[0])
+                return {"values": _td_rows(MutableDateTime.current, outputsize)}
+
+            twelve._perform_http_request = http
+            start = datetime(2026, 8, 10, tzinfo=UTC)
+            for scan_index in range(24 * 60 // 5):
+                MutableDateTime.current = start + timedelta(minutes=scan_index * 5)
+                for profile in profiles:
+                    snapshot = build_provider_snapshot(
+                        profile.symbol, router, timeframes=profile.preferred_timeframes,
+                        refresh_seconds=_refresh_policy(profile, router, MutableDateTime.current),
+                    )
+                    # Deliberate worst case: every commodity is assumed to be a
+                    # final-signal candidate. Production quote cache still applies.
+                    router.execution_quality(snapshot, allow_http=True)
+
+            budget = twelve.budget_snapshot()
+
+        total = sum(counters.values())
+        self.assertEqual(8, counters["1week"])
+        self.assertEqual(8, counters["1day"])
+        self.assertEqual(16, counters["4h"])
+        self.assertEqual(36, counters["1h"])
+        self.assertEqual(60, counters["15min"])
+        self.assertEqual(147, counters["5min"])
+        self.assertEqual(192, counters["quote"])
+        self.assertLess(counters["5min"], 8 * 24 * 60 // 5)
+        self.assertLess(total, 650)
+        self.assertEqual(total, budget.used_operational)
+        self.assertLessEqual(budget.used_today, 800)
+
+
+def _td_response(request, calls, now):
+    calls.append(request.full_url)
+    if "/quote?" in request.full_url:
+        return {"close": "100", "previous_close": "99", "bid": "99.99", "ask": "100.01"}
+    query = parse_qs(urlparse(request.full_url).query)
+    outputsize = int(query.get("outputsize", ["261"])[0])
+    return {"values": _td_rows(now, outputsize)}
+
+
+def _td_rows(now, count):
+    return [
+        {"datetime": (now - timedelta(hours=index)).strftime("%Y-%m-%d %H:%M:%S"),
+         "open": str(100 + index * .05), "high": str(101 + index * .05),
+         "low": str(99 + index * .05), "close": str(100.5 + index * .05)}
+        for index in range(count)
+    ]
+
+
+def _yf_response(ticker, interval, period, calls, now):
+    calls.append((ticker, interval))
+    step = {"1wk": timedelta(days=7), "1d": timedelta(days=1), "1h": timedelta(hours=1), "15m": timedelta(minutes=15), "5m": timedelta(minutes=5)}[interval]
+    count = 1100 if interval == "1h" else 300
+    index = pd.DatetimeIndex([now - step * (count - item) for item in range(count)])
+    values = [100 + item * .02 for item in range(count)]
+    return pd.DataFrame({"Open": [item - .01 for item in values], "High": [item + .05 for item in values], "Low": [item - .05 for item in values], "Close": values, "Volume": [100] * count}, index=index)
+
+
+def _yf_batch_response(tickers, interval, period, calls, now):
+    calls.append((tuple(tickers), interval))
+    step = {"1wk": timedelta(days=7), "1d": timedelta(days=1), "1h": timedelta(hours=1), "15m": timedelta(minutes=15), "5m": timedelta(minutes=5)}[interval]
+    count = 1100 if interval == "1h" else 300
+    index = pd.DatetimeIndex([now - step * (count - item) for item in range(count)])
+    fields = {}
+    for ticker in tickers:
+        values = [100 + item * .02 for item in range(count)]
+        fields[("Open", ticker)] = [item - .01 for item in values]
+        fields[("High", ticker)] = [item + .05 for item in values]
+        fields[("Low", ticker)] = [item - .05 for item in values]
+        fields[("Close", ticker)] = values
+        fields[("Volume", ticker)] = [100] * count
+    return pd.DataFrame(fields, index=index)

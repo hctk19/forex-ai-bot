@@ -83,11 +83,12 @@ class MarketAnalysisContractTests(unittest.TestCase):
 
 class AssetIntelligenceTests(unittest.TestCase):
     def test_full_existing_universe_has_profiles(self) -> None:
-        self.assertEqual(38, len(list_asset_profiles()))
-        self.assertEqual(28, len(list_asset_profiles(AssetClass.FOREX)))
-        self.assertEqual(6, len(list_asset_profiles(AssetClass.INDEX)))
-        self.assertEqual(2, len(list_asset_profiles(AssetClass.METAL)))
-        self.assertEqual(2, len(list_asset_profiles(AssetClass.ENERGY)))
+        self.assertEqual(52, len(list_asset_profiles()))
+        self.assertEqual(31, len(list_asset_profiles(AssetClass.FOREX)))
+        self.assertEqual(11, len(list_asset_profiles(AssetClass.INDEX)))
+        self.assertEqual(5, len(list_asset_profiles(AssetClass.METAL)))
+        self.assertEqual(3, len(list_asset_profiles(AssetClass.ENERGY)))
+        self.assertEqual(2, len(list_asset_profiles(AssetClass.CRYPTO)))
 
     def test_usd_jpy_has_specific_bank_of_japan_risk_context(self) -> None:
         profile = get_asset_profile("USD/JPY")
