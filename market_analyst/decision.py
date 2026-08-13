@@ -15,12 +15,13 @@ from .market_regime import RegimeAssessment
 from .market_structure import LiquiditySweep, MarketStructureAnalysis, StructureBias
 from .models import (
     AnalysisReason, ConfidenceBreakdown, Decision, MarketAnalysis, MarketRegime,
-    PriceZone, SetupQuality, Timeframe, TradeIdea, WaitSeverity,
+    PriceZone, SetupQuality, Timeframe, WaitSeverity,
 )
 from .multi_timeframe import AlignmentState, MultiTimeframeTrend, TrendDirection
 from .news_macro import Direction, NewsMacroContext
 from .price_action import PriceActionAssessment
 from .technical_evidence import AdxState, EvidenceDirection, TechnicalAssessment
+from .trade_plan import build_trade_plan
 from .volatility import VolatilityAssessment
 
 
@@ -36,10 +37,21 @@ class ExecutionQuality:
     spread_is_acceptable: bool | None
     data_is_fresh: bool
     notes: Sequence[str] = ()
+    reference_price: float | None = None
+    reference_price_source: str | None = None
+    bid: float | None = None
+    ask: float | None = None
+    spread_bps: float | None = None
 
     def __post_init__(self) -> None:
         if not 0 <= self.score <= 100:
             raise ValueError("Execution score must be in the range 0..100.")
+        for name in ("reference_price", "bid", "ask"):
+            value = getattr(self, name)
+            if value is not None and (not isfinite(value) or value <= 0):
+                raise ValueError(f"Execution {name} must be finite and positive when provided.")
+        if self.spread_bps is not None and (not isfinite(self.spread_bps) or self.spread_bps < 0):
+            raise ValueError("Execution spread_bps must be finite and non-negative when provided.")
 
     @property
     def spread_state(self) -> SpreadState:
@@ -57,6 +69,10 @@ def decide(
     technical: TechnicalAssessment | None = None, price_action: PriceActionAssessment | None = None,
     volatility: VolatilityAssessment | None = None, correlation: CorrelationAssessment | None = None,
     session: SessionAssessment | None = None, profile: AssetProfile | None = None,
+    entry_zones: Sequence[PriceZone] | None = None,
+    planning_zones: Sequence[PriceZone] | None = None,
+    setup_atr: float | None = None,
+    reference_price_source: str = "H1 kapanmış mum",
 ) -> MarketAnalysis:
     # Kurulum yönü yalnızca mevcut trend + yapı yolundan gelir; ADX yön üretmez.
     direction = _direction(trend, structure)
@@ -102,9 +118,21 @@ def decide(
         return _wait(symbol, created_at, breakdown, regime, positive, negative, "Varlık kataloğundaki korelasyon kanıtları kurulumla belirgin biçimde çelişiyor.", profile, WaitSeverity.SOFT_CONFLICT)
     if _is_chase(direction, technical, price_action, structure.zones, price):
         return _wait(symbol, created_at, breakdown, regime, positive, negative, "Kurulum yönsel olarak güçlü ancak karşıt bölge yakınında fazla uzamış; fiyat kovalanmamalı.", profile, WaitSeverity.HARD_BLOCK)
-    idea = _trade_idea(direction, price, structure.zones, technical.atr if technical else 0, profile.minimum_rr if profile else 1.5)
+    idea, validation = build_trade_plan(
+        direction=direction,
+        reference_price=price,
+        reference_price_source=reference_price_source,
+        entry_zones=tuple(entry_zones) if entry_zones is not None else tuple(structure.zones),
+        target_zones=tuple(planning_zones) if planning_zones is not None else tuple(structure.zones),
+        setup_atr=setup_atr if setup_atr is not None else technical.atr if technical else 0,
+        minimum_rr=profile.minimum_rr if profile else 1.5,
+    )
     if idea is None:
-        return _wait(symbol, created_at, breakdown, regime, positive, negative, "Savunulabilir bir destek/direnç geçersizlik seviyesi bulunmuyor.", profile, WaitSeverity.HARD_BLOCK)
+        reason = validation.problems[0] if validation.problems else "Savunulabilir bir işlem planı bulunmuyor."
+        return _wait(
+            symbol, created_at, breakdown, regime, positive, negative, reason,
+            profile, WaitSeverity.HARD_BLOCK, trade_plan_validation=validation,
+        )
     quality = classify_setup_quality(
         direction=direction, trend=trend, structure=structure, regime=regime,
         execution=execution, technical=technical, price_action=price_action,
@@ -126,7 +154,7 @@ def decide(
         tuple(positive), tuple(negative),
         invalidation_conditions=("Fiyat, piyasa yapısı ve ATR ile belirlenen geçersizlik seviyesinin ötesinde kapanır.",),
         zones=tuple(structure.zones), trade_idea=idea, data_quality_notes=tuple(execution.notes),
-        setup_quality=quality,
+        setup_quality=quality, trade_plan_validation=validation,
     )
 
 
@@ -330,26 +358,6 @@ def classify_setup_quality(
     return SetupQuality.B
 
 
-def _trade_idea(direction, price, zones: Sequence[PriceZone], atr: float, minimum_rr: float):
-    supports = [zone for zone in zones if zone.kind == "support" and zone.lower < price]
-    resistances = [zone for zone in zones if zone.kind == "resistance" and zone.upper > price]
-    if direction == TrendDirection.BULLISH and supports:
-        level = max(supports, key=lambda zone: zone.upper)
-        invalidation = level.lower - max(atr * .25, price * .0005)
-        risk = max(price - invalidation, price * .001)
-        nearest = min((zone.lower for zone in resistances), default=price + risk * minimum_rr)
-        targets = (max(nearest, price + risk * minimum_rr), price + risk * max(2.2, minimum_rr + .7), price + risk * max(3.0, minimum_rr + 1.4))
-        return TradeIdea(price - atr * .08, price + atr * .04, invalidation, targets, "Yapısal geçersizlik seviyesi ATR tamponu içerir; güncel broker spreadini doğrulayın.", ("En yakın likidite/minimum RR", "ATR yapı projeksiyonu", "Uzak likidite hedefi"))
-    if direction == TrendDirection.BEARISH and resistances:
-        level = min(resistances, key=lambda zone: zone.lower)
-        invalidation = level.upper + max(atr * .25, price * .0005)
-        risk = max(invalidation - price, price * .001)
-        nearest = max((zone.upper for zone in supports), default=price - risk * minimum_rr)
-        targets = (min(nearest, price - risk * minimum_rr), price - risk * max(2.2, minimum_rr + .7), price - risk * max(3.0, minimum_rr + 1.4))
-        return TradeIdea(price - atr * .04, price + atr * .08, invalidation, targets, "Yapısal geçersizlik seviyesi ATR tamponu içerir; güncel broker spreadini doğrulayın.", ("En yakın likidite/minimum RR", "ATR yapı projeksiyonu", "Uzak likidite hedefi"))
-    return None
-
-
 def _news_macro_direction(context):
     if context is None:
         return Direction.UNKNOWN, 0
@@ -392,12 +400,14 @@ def _is_chase(direction, technical, price_action, zones, price):
 def _wait(
     symbol, created_at, breakdown, regime, positive, negative, condition,
     profile=None, severity=WaitSeverity.NOT_READY, quality=SetupQuality.B,
+    trade_plan_validation=None,
 ):
     return MarketAnalysis(
         symbol, created_at, Decision.WAIT,
         _overall_confidence(breakdown, regime.confidence, profile.confidence_weights if profile else None),
         regime.regime, breakdown, f"WAIT: {condition}", tuple(positive), tuple(negative),
         waiting_conditions=(condition,), setup_quality=quality, wait_severity=severity,
+        trade_plan_validation=trade_plan_validation,
     )
 
 

@@ -92,6 +92,7 @@ class YFinanceProvider:
         self.cache_path.parent.mkdir(parents=True, exist_ok=True)
         self._metrics = _empty_metrics()
         self._sanitize_stats: dict[tuple[str, Timeframe], YFinanceSanitizeStats] = {}
+        self._last_batch_failures: dict[str, str] = {}
         self._initialize()
 
     def get_completed_candles(
@@ -135,8 +136,8 @@ class YFinanceProvider:
     def prepare_scan(self, refresh_policies: Mapping[str, Mapping[Timeframe, int]], *, limit: int | None = None) -> None:
         """Refresh due Yahoo symbols in bounded multi-ticker downloads before analysis."""
         started = time.monotonic()
-        batch_size = max(1, int(os.getenv("YFINANCE_BATCH_SIZE", "10")))
-        max_workers = max(1, int(os.getenv("YFINANCE_MAX_WORKERS", "5")))
+        batch_size = max(1, int(os.getenv("YFINANCE_BATCH_SIZE", "8")))
+        max_workers = max(1, int(os.getenv("YFINANCE_MAX_WORKERS", "3")))
         self._metrics["batch_size"] = batch_size
         self._metrics["max_workers"] = max_workers
         for timeframe in (Timeframe.WEEKLY, Timeframe.DAILY, Timeframe.H1, Timeframe.M15, Timeframe.M5):
@@ -187,33 +188,94 @@ class YFinanceProvider:
             self._metrics["downloads"] += 1
             self._metrics["batches"] += 1
             self._metrics["max_batch_tickers"] = max(self._metrics["max_batch_tickers"], len(tickers))
+            self._last_batch_failures = {}
             frame = self._download_batch(tickers, interval, period)
         except Exception as exc:
             LOG.warning("Yahoo batch unavailable interval=%s assets=%s error=%s", interval, len(symbols), exc)
             return
         for symbol, ticker in zip(symbols, tickers):
             try:
-                selected = _select_ticker_frame(frame, ticker, len(tickers))
-                source_limit = max(H1_FOR_H4_HISTORY, REQUIRED_HISTORY[Timeframe.H1]) if timeframe == Timeframe.H1 and limit >= REQUIRED_HISTORY[Timeframe.H1] else limit
-                candles = self._normalize_frame(symbol, timeframe, selected, required_rows=source_limit)
-                minimum_valid = _minimum_valid(source_limit)
-                if len(candles) < minimum_valid:
-                    LOG.warning("Yahoo sanitized history insufficient symbol=%s timeframe=%s valid=%s required=%s", symbol, timeframe.value, len(candles), minimum_valid)
-                    continue
-                if timeframe == Timeframe.H1:
-                    hourly_limit = source_limit
-                    hourly = tuple(candles[-hourly_limit:])
-                    self._write_cache(symbol, Timeframe.H1, hourly_limit, hourly)
-                    h1_limit = limit if limit < REQUIRED_HISTORY[Timeframe.H1] else REQUIRED_HISTORY[Timeframe.H1]
-                    self._write_cache(symbol, Timeframe.H1, h1_limit, tuple(hourly[-h1_limit:]))
-                    h4_limit = limit if limit < REQUIRED_HISTORY[Timeframe.H4] else REQUIRED_HISTORY[Timeframe.H4]
-                    h4 = _aggregate(hourly, Timeframe.H4, 4)[-h4_limit:]
-                    if len(h4) >= _minimum_valid(h4_limit):
-                        self._write_cache(symbol, Timeframe.H4, h4_limit, tuple(h4))
-                else:
-                    self._write_cache(symbol, timeframe, limit, tuple(candles[-limit:]))
+                self._store_downloaded_frame(
+                    symbol, ticker, timeframe, limit, frame, ticker_count=len(tickers),
+                )
             except Exception as exc:
-                LOG.warning("Yahoo batch asset unavailable symbol=%s interval=%s error=%s", symbol, interval, exc)
+                transient = self._last_batch_failures.get(ticker.upper())
+                if transient and _is_transient_yahoo_error(transient):
+                    self._retry_failed_symbol(
+                        symbol, ticker, timeframe, limit, period, transient,
+                    )
+                else:
+                    LOG.warning("Yahoo batch asset unavailable symbol=%s interval=%s error=%s", symbol, interval, exc)
+
+    def _store_downloaded_frame(
+        self, symbol: str, ticker: str, timeframe: Timeframe, limit: int,
+        frame, *, ticker_count: int,
+    ) -> None:
+        selected = _select_ticker_frame(frame, ticker, ticker_count)
+        source_limit = (
+            max(H1_FOR_H4_HISTORY, REQUIRED_HISTORY[Timeframe.H1])
+            if timeframe == Timeframe.H1 and limit >= REQUIRED_HISTORY[Timeframe.H1]
+            else limit
+        )
+        candles = self._normalize_frame(symbol, timeframe, selected, required_rows=source_limit)
+        minimum_valid = _minimum_valid(source_limit)
+        if len(candles) < minimum_valid:
+            raise MarketDataUnavailable(
+                f"Yahoo sanitized history insufficient symbol={symbol} "
+                f"timeframe={timeframe.value} valid={len(candles)} required={minimum_valid}"
+            )
+        if timeframe == Timeframe.H1:
+            hourly = tuple(candles[-source_limit:])
+            self._write_cache(symbol, Timeframe.H1, source_limit, hourly)
+            h1_limit = limit if limit < REQUIRED_HISTORY[Timeframe.H1] else REQUIRED_HISTORY[Timeframe.H1]
+            self._write_cache(symbol, Timeframe.H1, h1_limit, tuple(hourly[-h1_limit:]))
+            h4_limit = limit if limit < REQUIRED_HISTORY[Timeframe.H4] else REQUIRED_HISTORY[Timeframe.H4]
+            h4 = _aggregate(hourly, Timeframe.H4, 4)[-h4_limit:]
+            if len(h4) >= _minimum_valid(h4_limit):
+                self._write_cache(symbol, Timeframe.H4, h4_limit, tuple(h4))
+        else:
+            self._write_cache(symbol, timeframe, limit, tuple(candles[-limit:]))
+
+    def _retry_failed_symbol(
+        self, symbol: str, ticker: str, timeframe: Timeframe, limit: int,
+        period: str, reason: str,
+    ) -> bool:
+        retries = max(0, int(os.getenv("YFINANCE_MAX_RETRIES", "1")))
+        backoff = max(0.0, float(os.getenv("YFINANCE_RETRY_BACKOFF_SEC", "3")))
+        interval = self.INTERVALS[timeframe][0]
+        for retry in range(1, retries + 1):
+            wait = backoff * (2 ** (retry - 1))
+            LOG.info(
+                "YF_RATE_LIMIT | symbol=%s | timeframe=%s | retry=%s | wait_seconds=%.2f",
+                symbol, timeframe.value, retry, wait,
+            )
+            if wait:
+                time.sleep(wait)
+            try:
+                self._metrics["downloads"] += 1
+                frame = self._download(ticker, interval, period)
+                self._store_downloaded_frame(
+                    symbol, ticker, timeframe, limit, frame, ticker_count=1,
+                )
+                return True
+            except Exception as exc:
+                reason = str(exc)
+                if not _is_transient_yahoo_error(exc):
+                    break
+        source_limit = (
+            H1_FOR_H4_HISTORY
+            if timeframe == Timeframe.H1 and limit >= REQUIRED_HISTORY[Timeframe.H1]
+            else limit
+        )
+        cached = self.cached_candles(symbol, timeframe, source_limit, allow_stale=False)
+        if cached is not None and len(cached) >= _minimum_valid(source_limit):
+            LOG.info("YF_CACHE_FALLBACK | symbol=%s | timeframe=%s", symbol, timeframe.value)
+            return True
+        LOG.warning(
+            "YF_UNAVAILABLE | symbol=%s | timeframe=%s | reason=RATE_LIMITED",
+            symbol, timeframe.value,
+        )
+        return False
 
     def yahoo_symbol(self, symbol: str) -> str:
         try:
@@ -243,12 +305,14 @@ class YFinanceProvider:
 
     def _download_batch(self, tickers: Sequence[str], interval: str, period: str):
         import yfinance as yf
-        workers = min(len(tickers), max(1, int(os.getenv("YFINANCE_MAX_WORKERS", "5"))))
+        workers = min(len(tickers), max(1, int(os.getenv("YFINANCE_MAX_WORKERS", "3"))))
         timeout = max(1.0, float(os.getenv("YFINANCE_HTTP_TIMEOUT_SEC", "20")))
-        return yf.download(
+        frame = yf.download(
             list(tickers), interval=interval, period=period, progress=False,
             auto_adjust=False, threads=workers, group_by="column", timeout=timeout,
         )
+        self._last_batch_failures = _yfinance_transient_failures(tickers)
+        return frame
 
     def _normalize_frame(
         self, symbol: str, timeframe: Timeframe, frame, *, required_rows: int | None = None,
@@ -375,7 +439,19 @@ class YFinanceProvider:
         coverage = len(snapshot.series) / 6
         score = min(100, round(45 + coverage * 40 + (15 if fresh else 0)))
         notes = ("Yahoo Finance broker spreadi sağlamaz; işleme girmeden önce güncel spread manuel olarak kontrol edilmeli.",)
-        return ExecutionQuality(min(score, 70), None, fresh, notes)
+        reference_timeframe = next(
+            (item for item in (Timeframe.M5, Timeframe.M15, Timeframe.H1) if item in snapshot.series),
+            None,
+        )
+        reference_price = snapshot.get(reference_timeframe).latest.close if reference_timeframe else None
+        reference_source = {
+            Timeframe.M5: "M5 kapanmış mum", Timeframe.M15: "M15 kapanmış mum",
+            Timeframe.H1: "H1 kapanmış mum",
+        }.get(reference_timeframe)
+        return ExecutionQuality(
+            min(score, 70), None, fresh, notes,
+            reference_price, reference_source,
+        )
 
     def macro_observation(self, symbol: str):
         from .news_macro import MacroObservation
@@ -443,8 +519,8 @@ def _minimum_valid(limit: int) -> int:
 def _empty_metrics() -> dict[str, int | float]:
     return {
         "cache_hits": 0, "cache_misses": 0, "downloads": 0, "batches": 0,
-        "batch_size": max(1, int(os.getenv("YFINANCE_BATCH_SIZE", "10"))),
-        "max_workers": max(1, int(os.getenv("YFINANCE_MAX_WORKERS", "5"))),
+        "batch_size": max(1, int(os.getenv("YFINANCE_BATCH_SIZE", "8"))),
+        "max_workers": max(1, int(os.getenv("YFINANCE_MAX_WORKERS", "3"))),
         "max_batch_tickers": 0,
         "raw_rows": 0, "market_missing_removed": 0, "invalid_dropped": 0,
         "repaired": 0, "cleaned_valid_rows": 0, "rows_cached": 0, "max_rows_cached": 0,
@@ -469,6 +545,32 @@ def _select_ticker_frame(frame, ticker: str, ticker_count: int):
     if ticker in level1:
         return frame.xs(ticker, axis=1, level=1).copy()
     raise MarketDataUnavailable(f"Yahoo batch response omitted {ticker}.")
+
+
+def _is_transient_yahoo_error(error: object) -> bool:
+    """Identify only bounded-retry Yahoo transport/rate-limit failures."""
+    text = f"{type(error).__name__} {error}".lower()
+    return any(token in text for token in (
+        "yfratelimiterror", "too many requests", "rate limit", "429",
+        "timeout", "timed out", "connection reset", "connection error",
+        "temporarily unavailable", "temporary failure",
+    ))
+
+
+def _yfinance_transient_failures(tickers: Sequence[str]) -> dict[str, str]:
+    """Read yfinance's per-ticker failure registry after one batch call."""
+    try:
+        from yfinance import shared
+        errors = getattr(shared, "_ERRORS", {}) or {}
+    except Exception:
+        return {}
+    normalized = {str(key).upper(): value for key, value in errors.items()}
+    return {
+        ticker.upper(): str(normalized[ticker.upper()])
+        for ticker in tickers
+        if ticker.upper() in normalized
+        and _is_transient_yahoo_error(normalized[ticker.upper()])
+    }
 
 
 def _scalar(value) -> float:

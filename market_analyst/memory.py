@@ -10,7 +10,7 @@ from pathlib import Path
 from contextlib import closing
 from uuid import uuid4
 
-from .models import MarketAnalysis
+from .models import MarketAnalysis, TradeAIReview
 
 
 class AnalysisMemory:
@@ -25,16 +25,53 @@ class AnalysisMemory:
         with closing(sqlite3.connect(self.database_path)) as connection, connection:
             connection.execute(
                 """INSERT INTO analyses
-                (id, created_at, symbol, decision, confidence, regime, setup_quality, payload)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (id, created_at, symbol, decision, confidence, regime, setup_quality, payload,
+                ai_verdict,ai_confidence,ai_summary,ai_levels_plausible,
+                ai_risk_acceptable,ai_model,ai_reviewed_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     analysis_id, analysis.created_at.isoformat(), analysis.asset,
                     analysis.decision.value, analysis.confidence, analysis.regime.value,
                     analysis.setup_quality.value,
                     json.dumps(asdict(analysis), default=str),
+                    analysis.ai_review.verdict.value if analysis.ai_review else None,
+                    analysis.ai_review.confidence if analysis.ai_review else None,
+                    analysis.ai_review.summary if analysis.ai_review else None,
+                    int(analysis.ai_review.levels_plausible) if analysis.ai_review else None,
+                    int(analysis.ai_review.risk_acceptable) if analysis.ai_review else None,
+                    analysis.ai_review.model if analysis.ai_review else None,
+                    analysis.ai_review.reviewed_at.isoformat() if analysis.ai_review else None,
                 ),
             )
         return analysis_id
+
+    def record_ai_review(
+        self,
+        analysis: MarketAnalysis,
+        review: TradeAIReview,
+        *,
+        analysis_id: str | None = None,
+        final_decision: str | None = None,
+    ) -> str:
+        """Persist final-AI evidence for approved and rejected candidates."""
+        review_id = str(uuid4())
+        with closing(sqlite3.connect(self.database_path)) as connection, connection:
+            connection.execute(
+                """INSERT INTO trade_ai_reviews
+                (id,analysis_id,created_at,symbol,candidate_decision,final_decision,
+                setup_quality,ai_verdict,ai_confidence,ai_summary,
+                ai_levels_plausible,ai_risk_acceptable,ai_model,ai_reviewed_at,payload)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    review_id, analysis_id, analysis.created_at.isoformat(), analysis.asset,
+                    analysis.decision.value, final_decision or analysis.decision.value,
+                    analysis.setup_quality.value, review.verdict.value, review.confidence,
+                    review.summary, int(review.levels_plausible), int(review.risk_acceptable),
+                    review.model, review.reviewed_at.isoformat(),
+                    json.dumps({"candidate": asdict(analysis), "review": asdict(review)}, default=str),
+                ),
+            )
+        return review_id
 
     def record_outcome(self, analysis_id: str, outcome: str, r_multiple: float | None = None) -> None:
         if outcome not in {"WIN", "LOSS", "BREAKEVEN", "INVALIDATED", "SKIPPED"}:
@@ -201,6 +238,15 @@ class AnalysisMemory:
             columns = {row[1] for row in connection.execute("PRAGMA table_info(analyses)").fetchall()}
             if "setup_quality" not in columns:
                 connection.execute("ALTER TABLE analyses ADD COLUMN setup_quality TEXT NOT NULL DEFAULT 'B'")
+            ai_columns = {
+                "ai_verdict": "TEXT", "ai_confidence": "INTEGER",
+                "ai_summary": "TEXT", "ai_levels_plausible": "INTEGER",
+                "ai_risk_acceptable": "INTEGER", "ai_model": "TEXT",
+                "ai_reviewed_at": "TEXT",
+            }
+            for name, column_type in ai_columns.items():
+                if name not in columns:
+                    connection.execute(f"ALTER TABLE analyses ADD COLUMN {name} {column_type}")
             connection.execute(
                 """CREATE TABLE IF NOT EXISTS signal_snapshots (
                 analysis_id TEXT NOT NULL,horizon TEXT NOT NULL,price REAL NOT NULL,max_favorable_excursion REAL NOT NULL,max_adverse_excursion REAL NOT NULL,tp1_hit INTEGER NOT NULL,tp2_hit INTEGER NOT NULL,sl_hit INTEGER NOT NULL,outcome TEXT NOT NULL,PRIMARY KEY(analysis_id,horizon),FOREIGN KEY(analysis_id) REFERENCES analyses(id))"""
@@ -210,6 +256,17 @@ class AnalysisMemory:
                 analysis_id TEXT PRIMARY KEY,symbol TEXT NOT NULL,decision TEXT NOT NULL,
                 created_at TEXT NOT NULL,entry REAL NOT NULL,invalidation REAL NOT NULL,
                 tp1 REAL NOT NULL,tp2 REAL,FOREIGN KEY(analysis_id) REFERENCES analyses(id))"""
+            )
+            connection.execute(
+                """CREATE TABLE IF NOT EXISTS trade_ai_reviews (
+                id TEXT PRIMARY KEY,analysis_id TEXT,created_at TEXT NOT NULL,
+                symbol TEXT NOT NULL,candidate_decision TEXT NOT NULL,
+                final_decision TEXT NOT NULL,setup_quality TEXT NOT NULL,
+                ai_verdict TEXT NOT NULL,ai_confidence INTEGER NOT NULL,
+                ai_summary TEXT NOT NULL,ai_levels_plausible INTEGER NOT NULL,
+                ai_risk_acceptable INTEGER NOT NULL,ai_model TEXT NOT NULL,
+                ai_reviewed_at TEXT NOT NULL,payload TEXT NOT NULL,
+                FOREIGN KEY(analysis_id) REFERENCES analyses(id))"""
             )
 
 

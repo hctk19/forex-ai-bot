@@ -1,0 +1,274 @@
+"""Final OpenAI review for deterministic A/A+ trade candidates."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import os
+import sqlite3
+from contextlib import closing
+from dataclasses import asdict, dataclass
+from datetime import UTC, datetime, timedelta
+from enum import Enum
+from pathlib import Path
+from typing import Mapping
+
+from .models import MarketAnalysis, SetupQuality, TradeAIReview, TradeAIVerdict
+
+
+LOG = logging.getLogger("market_analyst.trade_ai")
+
+
+@dataclass(frozen=True)
+class TradeReviewResult:
+    review: TradeAIReview
+    cache_hit: bool
+    api_called: bool
+
+
+class OpenAITradeReviewer:
+    """Reviews an existing trade only; it cannot create or alter a trade."""
+
+    def __init__(
+        self,
+        database_path: str | Path,
+        *,
+        api_key: str | None = None,
+        model: str | None = None,
+        client=None,
+    ) -> None:
+        self.database_path = str(database_path)
+        self.api_key = api_key if api_key is not None else os.getenv("OPENAI_API_KEY", "").strip()
+        self.model = model or os.getenv(
+            "OPENAI_TRADE_REVIEW_MODEL", os.getenv("OPENAI_NEWS_MODEL", "gpt-5"),
+        )
+        self.enabled = os.getenv("AI_TRADE_REVIEW_ENABLED", "true").lower() == "true"
+        self.cache_seconds = max(1, int(os.getenv("AI_TRADE_REVIEW_CACHE_SEC", "900")))
+        self._client_override = client
+        self._metrics = {
+            "candidates": 0, "cache_hits": 0, "openai_calls": 0,
+            "approved": 0, "rejected": 0, "no_opinion": 0, "unavailable": 0,
+        }
+        self._initialize()
+
+    def review_candidate(self, analysis: MarketAnalysis) -> TradeReviewResult:
+        if analysis.decision.value not in {"BUY", "SELL"}:
+            raise ValueError("Final trade review accepts BUY/SELL candidates only.")
+        if analysis.setup_quality not in {SetupQuality.A, SetupQuality.A_PLUS}:
+            raise ValueError("Final trade review accepts A/A+ candidates only.")
+        self._metrics["candidates"] += 1
+        snapshot = trade_review_snapshot(analysis)
+        fingerprint = _fingerprint(snapshot)
+        cached = self._read_cache(fingerprint)
+        if cached is not None:
+            self._metrics["cache_hits"] += 1
+            self._count(cached)
+            return TradeReviewResult(cached, True, False)
+        if not self.enabled:
+            review = self._unavailable("AI son kontrolü devre dışı; zorunlu değil.")
+            self._count(review)
+            return TradeReviewResult(review, False, False)
+        if not self.api_key:
+            review = self._unavailable("OpenAI anahtarı bulunmadığı için AI son kontrolü yapılamadı.")
+            self._count(review)
+            return TradeReviewResult(review, False, False)
+
+        try:
+            client = self._client_override or self._create_client()
+            self._metrics["openai_calls"] += 1
+            response = client.responses.create(
+                model=self.model,
+                input=build_trade_review_prompt(snapshot),
+                store=False,
+                text={
+                    "format": {
+                        "type": "json_schema", "name": "trade_ai_review",
+                        "strict": True, "schema": trade_review_schema(),
+                    },
+                },
+            )
+            payload = json.loads(response.output_text)
+            review = _review_from_payload(payload, self.model)
+            self._write_cache(fingerprint, review)
+        except Exception as exc:
+            LOG.warning(
+                "AI_TRADE_REVIEW_ERROR | error_type=%s | model=%s",
+                type(exc).__name__, self.model,
+            )
+            review = self._unavailable("OpenAI servisine ulaşılamadığı için AI son kontrolü tamamlanamadı.")
+        self._count(review)
+        return TradeReviewResult(review, False, review.available)
+
+    def metrics(self) -> Mapping[str, int]:
+        return dict(self._metrics)
+
+    def _create_client(self):
+        from openai import OpenAI
+        return OpenAI(api_key=self.api_key)
+
+    def _unavailable(self, summary: str) -> TradeAIReview:
+        return TradeAIReview(
+            TradeAIVerdict.NO_OPINION, 0, summary, summary,
+            "Teknik değerlendirme yapılamadı.", "Yapı değerlendirmesi yapılamadı.",
+            "Entry/SL/TP seviyeleri AI tarafından incelenemedi.",
+            "Haber ve makro değerlendirmesi yapılamadı.",
+            "Risk değerlendirmesi yapılamadı.", (summary,), False, False,
+            self.model, datetime.now(UTC), False,
+        )
+
+    def _count(self, review: TradeAIReview) -> None:
+        if not review.available:
+            self._metrics["unavailable"] += 1
+        elif review.verdict == TradeAIVerdict.APPROVE:
+            self._metrics["approved"] += 1
+        elif review.verdict == TradeAIVerdict.REJECT:
+            self._metrics["rejected"] += 1
+        else:
+            self._metrics["no_opinion"] += 1
+
+    def _initialize(self) -> None:
+        Path(self.database_path).parent.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(self.database_path)) as connection, connection:
+            connection.execute(
+                """CREATE TABLE IF NOT EXISTS trade_ai_cache (
+                fingerprint TEXT PRIMARY KEY,created_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL,payload TEXT NOT NULL)"""
+            )
+
+    def _read_cache(self, fingerprint: str) -> TradeAIReview | None:
+        now = datetime.now(UTC)
+        with closing(sqlite3.connect(self.database_path)) as connection:
+            row = connection.execute(
+                "SELECT expires_at,payload FROM trade_ai_cache WHERE fingerprint=?",
+                (fingerprint,),
+            ).fetchone()
+        if not row or datetime.fromisoformat(row[0]) <= now:
+            return None
+        try:
+            payload = json.loads(row[1])
+            return TradeAIReview(
+                verdict=TradeAIVerdict(payload["verdict"]),
+                confidence=int(payload["confidence"]),
+                summary=payload["summary"], decision_reason=payload["decision_reason"],
+                technical_assessment=payload["technical_assessment"],
+                structure_assessment=payload["structure_assessment"],
+                level_assessment=payload["level_assessment"],
+                news_macro_assessment=payload["news_macro_assessment"],
+                risk_assessment=payload["risk_assessment"],
+                warnings=tuple(payload["warnings"]),
+                levels_plausible=bool(payload["levels_plausible"]),
+                risk_acceptable=bool(payload["risk_acceptable"]),
+                model=payload["model"],
+                reviewed_at=datetime.fromisoformat(payload["reviewed_at"]),
+                available=bool(payload.get("available", True)),
+            )
+        except (KeyError, TypeError, ValueError, json.JSONDecodeError):
+            return None
+
+    def _write_cache(self, fingerprint: str, review: TradeAIReview) -> None:
+        now = datetime.now(UTC)
+        payload = json.dumps(asdict(review), default=_json_default, ensure_ascii=False)
+        with closing(sqlite3.connect(self.database_path)) as connection, connection:
+            connection.execute(
+                """INSERT INTO trade_ai_cache(fingerprint,created_at,expires_at,payload)
+                VALUES(?,?,?,?) ON CONFLICT(fingerprint) DO UPDATE SET
+                created_at=excluded.created_at,expires_at=excluded.expires_at,payload=excluded.payload""",
+                (
+                    fingerprint, now.isoformat(),
+                    (now + timedelta(seconds=self.cache_seconds)).isoformat(), payload,
+                ),
+            )
+
+
+def trade_review_schema() -> dict[str, object]:
+    fields = {
+        "verdict": {"type": "string", "enum": [item.value for item in TradeAIVerdict]},
+        "confidence": {"type": "integer", "minimum": 0, "maximum": 100},
+        "summary": {"type": "string"},
+        "decision_reason": {"type": "string"},
+        "technical_assessment": {"type": "string"},
+        "structure_assessment": {"type": "string"},
+        "level_assessment": {"type": "string"},
+        "news_macro_assessment": {"type": "string"},
+        "risk_assessment": {"type": "string"},
+        "warnings": {"type": "array", "items": {"type": "string"}},
+        "levels_plausible": {"type": "boolean"},
+        "risk_acceptable": {"type": "boolean"},
+    }
+    return {
+        "type": "object", "additionalProperties": False,
+        "required": list(fields), "properties": fields,
+    }
+
+
+def trade_review_snapshot(analysis: MarketAnalysis) -> dict[str, object]:
+    idea = analysis.trade_idea
+    validation = analysis.trade_plan_validation
+    if idea is None or validation is None or not validation.is_valid:
+        raise ValueError("AI review requires a validated deterministic trade plan.")
+    return {
+        "symbol": analysis.asset,
+        "decision": analysis.decision.value,
+        "quality": analysis.setup_quality.value,
+        "deterministic_confidence": analysis.confidence,
+        "regime": analysis.regime.value,
+        "reference_price": validation.reference_price,
+        "reference_price_source": validation.reference_price_source,
+        "entry_low": idea.entry_low,
+        "entry_high": idea.entry_high,
+        "sl": idea.invalidation,
+        "targets": [asdict(item) for item in idea.target_details],
+        "trade_plan_validation": asdict(validation),
+        "evidence": dict(analysis.review_context),
+        "reasons_for": [asdict(item) for item in analysis.reasons_for],
+        "reasons_against": [asdict(item) for item in analysis.reasons_against],
+        "data_quality_notes": list(analysis.data_quality_notes),
+        "evidence_version": "trade-plan-v1",
+    }
+
+
+def build_trade_review_prompt(snapshot: Mapping[str, object]) -> str:
+    return (
+        "Respond in Turkish. Use concise, professional trading language. "
+        "Review ONLY the supplied evidence. Never invent news, prices, indicators, "
+        "support/resistance or events. Do not alter or manufacture Entry, SL or TP levels. "
+        "Do not turn WAIT into BUY/SELL and do not change BUY to SELL or SELL to BUY. "
+        "Be skeptical about unrealistic Entry/SL/TP distances. Check that targets are "
+        "supported by supplied real zones and that SL reflects structural invalidation. "
+        "Treat missing news as missing news, not neutral news. If evidence is insufficient, "
+        "return NO_OPINION. The deterministic engine owns every hard safety gate.\n\n"
+        "Deterministic trade candidate JSON:\n"
+        + json.dumps(snapshot, default=_json_default, ensure_ascii=False, sort_keys=True)
+    )
+
+
+def _fingerprint(snapshot: Mapping[str, object]) -> str:
+    payload = json.dumps(snapshot, default=_json_default, ensure_ascii=False, sort_keys=True)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _review_from_payload(payload: Mapping[str, object], model: str) -> TradeAIReview:
+    return TradeAIReview(
+        verdict=TradeAIVerdict(str(payload["verdict"])),
+        confidence=int(payload["confidence"]),
+        summary=str(payload["summary"]),
+        decision_reason=str(payload["decision_reason"]),
+        technical_assessment=str(payload["technical_assessment"]),
+        structure_assessment=str(payload["structure_assessment"]),
+        level_assessment=str(payload["level_assessment"]),
+        news_macro_assessment=str(payload["news_macro_assessment"]),
+        risk_assessment=str(payload["risk_assessment"]),
+        warnings=tuple(str(item) for item in payload["warnings"]),
+        levels_plausible=bool(payload["levels_plausible"]),
+        risk_acceptable=bool(payload["risk_acceptable"]),
+        model=model, reviewed_at=datetime.now(UTC), available=True,
+    )
+
+
+def _json_default(value):
+    if isinstance(value, Enum):
+        return value.value
+    if isinstance(value, datetime):
+        return value.isoformat()
+    return str(value)

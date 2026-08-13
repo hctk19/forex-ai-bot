@@ -330,7 +330,7 @@ class NewsMacroIntelligence:
         macro = build_macro_evidence(symbol, observations, now)
         notes: list[str] = []
         if not articles:
-            notes.append("Kaynak makale sağlanmadı.")
+            notes.append("Haber kaynağı bulunmadı / güncel haber değerlendirmesi sınırlı.")
         elif assessments is None and not interpreter:
             notes.append("Semantik yorumlayıcı yapılandırılmadı; kaynak makaleler yön çıkarımı yapılmadan korundu.")
         elif not selected:

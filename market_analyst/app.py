@@ -16,7 +16,7 @@ from .context import CalendarEvent, MacroFactor, NewsItem, Sentiment
 from .cooldown import PersistentCooldown
 from .market_data import MarketDataUnavailable
 from .memory import AnalysisMemory
-from .models import AnalysisReason, Decision, SetupQuality, Timeframe, WaitSeverity
+from .models import AnalysisReason, Decision, SetupQuality, Timeframe, TradeAIVerdict, WaitSeverity
 from .news_macro import (
     Direction, FinancialModelingPrepCalendarSource, IntradayMarketState, MacroObservation,
     NewsMacroContext, NewsMacroIntelligence, OpenAISemanticInterpreter, RssNewsSource, SourceArticle,
@@ -26,26 +26,36 @@ from .provider_router import HybridMarketDataProvider
 from .runner import DEEP_REFRESH_SECONDS, analysis_history_limit, build_provider_snapshot
 from .semantic_news_cache import PersistentSemanticNewsCache
 from .contextual_evidence import assess_session
+from .trade_ai import OpenAITradeReviewer
 
 LOG = logging.getLogger("market_analyst")
 _DEFAULT_INTERPRETER = object()
+_DEFAULT_TRADE_REVIEWER = object()
 
 
 def main() -> None:
     _configure_logging()
     interval = int(os.getenv("SCAN_INTERVAL_SEC", "300"))
     once = os.getenv("RUN_ONCE", "false").lower() == "true"
+    _log_telegram_status()
+    _log_ai_status()
     provider = HybridMarketDataProvider()
     while True:
+        cycle_started = time.monotonic()
         scan_once(provider=provider)
+        elapsed = time.monotonic() - cycle_started
+        LOG.info("SCAN_COMPLETE | duration_seconds=%.2f", elapsed)
         if once:
             return
-        _sleep("SCAN_INTERVAL", interval)
+        wait_seconds = _next_scan_wait(interval, elapsed)
+        LOG.info("NEXT_SCAN | wait_seconds=%.2f | cadence_seconds=%s", wait_seconds, interval)
+        _sleep("SCAN_INTERVAL", wait_seconds)
 
 
 def scan_once(
     *, provider=None, articles=None, calendar=None, observations=None,
     semantic_interpreter=_DEFAULT_INTERPRETER, semantic_cache_path=None,
+    trade_reviewer=_DEFAULT_TRADE_REVIEWER,
 ) -> dict[str, int]:
     """Run provider -> technical -> semantic news/macro -> decision -> delivery."""
     full_scan_started = time.monotonic()
@@ -67,10 +77,16 @@ def scan_once(
     database_path = state_dir / "market_analyst.db"
     memory = AnalysisMemory(database_path)
     cooldown = PersistentCooldown(database_path, int(os.getenv("SYMBOL_SIGNAL_COOLDOWN_MINUTES", "60")))
-    counts = {"BUY": 0, "SELL": 0, "WAIT": 0, "NO_TRADE": 0, "DATA_UNAVAILABLE": 0, "COLD": 0, "COOLDOWN": 0, "ERROR": 0}
+    counts = {
+        "BUY": 0, "SELL": 0, "WAIT": 0, "NO_TRADE": 0,
+        "DATA_UNAVAILABLE": 0, "COLD": 0, "COOLDOWN": 0, "ERROR": 0,
+        "AI_REJECTED": 0, "AI_NO_OPINION": 0, "AI_REVIEW_UNAVAILABLE": 0,
+    }
     quality_counts = {"A+": 0, "A": 0, "B": 0}
     unavailable_causes: dict[str, str] = {}
     interpreter = OpenAISemanticInterpreter() if semantic_interpreter is _DEFAULT_INTERPRETER else semantic_interpreter
+    reviewer = OpenAITradeReviewer(database_path) if trade_reviewer is _DEFAULT_TRADE_REVIEWER else trade_reviewer
+    ai_required = os.getenv("AI_TRADE_REVIEW_REQUIRED", "true").lower() == "true"
     global_assets = tuple(profile.symbol for profile in profiles) + ("DXY", "US10Y", "VIX")
     semantic_batch = PersistentSemanticNewsCache(
         semantic_cache_path or database_path, interpreter, global_assets,
@@ -116,6 +132,31 @@ def scan_once(
                     execution=execution, news_macro=news_macro, macro_observations=observations,
                 )
                 analysis = _apply_data_freshness_gate(analysis, profile, provider, snapshot, now)
+            reviewed_candidate = None
+            review = None
+            review_persisted = False
+            if (
+                analysis.decision in {Decision.BUY, Decision.SELL}
+                and analysis.setup_quality in {SetupQuality.A, SetupQuality.A_PLUS}
+            ):
+                reviewed_candidate = analysis
+                review_result = reviewer.review_candidate(analysis)
+                review = review_result.review
+                analysis = replace(analysis, ai_review=review)
+                LOG.info(
+                    "AI_TRADE_REVIEW | symbol=%s | candidate=%s | quality=%s | "
+                    "verdict=%s | confidence=%s | reason=%s",
+                    profile.symbol, analysis.decision.value, analysis.setup_quality.value,
+                    review.verdict.value, review.confidence, review.decision_reason,
+                )
+                block_code = _required_ai_block_code(review) if ai_required else None
+                if block_code:
+                    counts[block_code] += 1
+                    memory.record_ai_review(
+                        reviewed_candidate, review, final_decision="WAIT",
+                    )
+                    review_persisted = True
+                    analysis = _ai_review_wait(analysis, block_code)
             quality_counts[analysis.setup_quality.value] += 1
             counts[analysis.decision.value] += 1
             LOG.info(json.dumps({"symbol": profile.symbol, "decision": analysis.decision.value, "confidence": analysis.confidence, "news_macro": news_macro.narrative}))
@@ -123,6 +164,10 @@ def scan_once(
                 cooldown_status = cooldown.status(profile.symbol, now=now)
                 if not cooldown_status.allowed:
                     counts["COOLDOWN"] += 1
+                    if reviewed_candidate is not None and review is not None and not review_persisted:
+                        memory.record_ai_review(
+                            reviewed_candidate, review, final_decision="COOLDOWN",
+                        )
                     LOG.info(
                         "SIGNAL_COOLDOWN | symbol=%s | candidate=%s | last_alert=%s | remaining_seconds=%s | action=BLOCK_TELEGRAM",
                         profile.symbol, analysis.decision.value, cooldown_status.last_direction,
@@ -130,9 +175,18 @@ def scan_once(
                     )
                     continue
                 analysis_id = memory.record(analysis)
+                if reviewed_candidate is not None and review is not None and not review_persisted:
+                    memory.record_ai_review(
+                        reviewed_candidate, review, analysis_id=analysis_id,
+                        final_decision=analysis.decision.value,
+                    )
                 memory.register_pending_signal(analysis_id, analysis)
-                _notify(render_telegram_analysis(analysis))
-                cooldown.mark_sent(profile.symbol, analysis.decision.value, now=now)
+                delivered = _notify(
+                    render_telegram_analysis(analysis), symbol=profile.symbol,
+                    decision=analysis.decision.value, confidence=analysis.confidence,
+                )
+                if delivered:
+                    cooldown.mark_sent(profile.symbol, analysis.decision.value, now=now)
         except MarketDataUnavailable as exc:
             counts["DATA_UNAVAILABLE"] += 1
             cause = _data_unavailable_cause(exc)
@@ -158,6 +212,15 @@ def scan_once(
         "NEWS_AI | articles=%s | unique_articles=%s | cache_hits=%s | openai_calls=%s",
         metrics.articles, metrics.unique_articles, metrics.cache_hits, metrics.openai_calls,
     )
+    trade_metrics = reviewer.metrics() if hasattr(reviewer, "metrics") else {}
+    LOG.info(
+        "TRADE_AI | candidates=%s | cache_hits=%s | openai_calls=%s | "
+        "approved=%s | rejected=%s | no_opinion=%s | unavailable=%s",
+        trade_metrics.get("candidates", 0), trade_metrics.get("cache_hits", 0),
+        trade_metrics.get("openai_calls", 0), trade_metrics.get("approved", 0),
+        trade_metrics.get("rejected", 0), trade_metrics.get("no_opinion", 0),
+        trade_metrics.get("unavailable", 0),
+    )
     LOG.info(json.dumps({"event": "scan_complete", "assets": len(profiles), **counts}))
     LOG.info(
         "SIGNAL_RATE | date=%s | BUY=%s | SELL=%s | actionable=%s | A_plus=%s | A=%s | B=%s",
@@ -177,6 +240,36 @@ def scan_once(
 def _sleep(reason: str, seconds: float) -> None:
     LOG.info("SLEEP | reason=%s | seconds=%s", reason, seconds)
     time.sleep(seconds)
+
+
+def _next_scan_wait(interval_seconds: float, elapsed_seconds: float) -> float:
+    return max(0.0, float(interval_seconds) - max(0.0, float(elapsed_seconds)))
+
+
+def _required_ai_block_code(review) -> str | None:
+    if not review.available:
+        return "AI_REVIEW_UNAVAILABLE"
+    if review.verdict == TradeAIVerdict.REJECT:
+        return "AI_REJECTED"
+    if review.verdict == TradeAIVerdict.NO_OPINION:
+        return "AI_NO_OPINION"
+    return None
+
+
+def _ai_review_wait(analysis, code: str):
+    reason = {
+        "AI_REJECTED": "AI_REJECTED: OpenAI son kontrolü deterministik işlem adayını reddetti.",
+        "AI_NO_OPINION": "AI_NO_OPINION: OpenAI son kontrolü yeterli kanıtla görüş bildiremedi.",
+        "AI_REVIEW_UNAVAILABLE": "AI_REVIEW_UNAVAILABLE: Zorunlu OpenAI son kontrolü tamamlanamadı.",
+    }[code]
+    evidence = AnalysisReason("ai_trade_review", reason, -100, "OpenAITradeReviewer")
+    return replace(
+        analysis, decision=Decision.WAIT, trade_idea=None,
+        summary=f"WAIT: {reason}",
+        reasons_against=tuple(analysis.reasons_against) + (evidence,),
+        waiting_conditions=tuple(analysis.waiting_conditions) + (reason,),
+        wait_severity=WaitSeverity.HARD_BLOCK,
+    )
 
 
 def _log_realized_winrates(memory: AnalysisMemory) -> None:
@@ -434,12 +527,50 @@ def _decision_context(context: NewsMacroContext):
     return events, news, macro
 
 
-def _notify(text: str) -> bool:
+def _notify(
+    text: str, *, symbol: str = "UNKNOWN", decision: str = "UNKNOWN", confidence: int = 0,
+) -> bool:
     if os.getenv("V2_TELEGRAM_ENABLED", "false").lower() != "true":
+        LOG.info("TELEGRAM_SKIPPED | symbol=%s | reason=DISABLED", symbol)
         return False
     from telegram_engine import send_telegram
-    send_telegram(text)
-    return True
+    delivered = send_telegram(text)
+    if delivered:
+        LOG.info(
+            "TELEGRAM_SENT | symbol=%s | decision=%s | confidence=%s",
+            symbol, decision, confidence,
+        )
+        return True
+    LOG.warning(
+        "TELEGRAM_FAILED | symbol=%s | decision=%s | reason=DELIVERY_NOT_CONFIRMED",
+        symbol, decision,
+    )
+    return False
+
+
+def _log_telegram_status() -> None:
+    enabled = os.getenv("V2_TELEGRAM_ENABLED", "false").lower() == "true"
+    token_present = bool(os.getenv("TG_BOT_TOKEN", "").strip())
+    chat_id_present = bool(os.getenv("TG_CHAT_ID", "").strip())
+    LOG.info(
+        "TELEGRAM_STATUS | enabled=%s | token_present=%s | chat_id_present=%s",
+        str(enabled).lower(), str(token_present).lower(), str(chat_id_present).lower(),
+    )
+
+
+def _log_ai_status() -> None:
+    feeds = [item.strip() for item in os.getenv("NEWS_RSS_URLS", "").split(",") if item.strip()]
+    news_model = os.getenv("OPENAI_NEWS_MODEL", "gpt-5")
+    trade_model = os.getenv("OPENAI_TRADE_REVIEW_MODEL", news_model)
+    LOG.info("NEWS_SOURCE_STATUS | configured_feeds=%s", len(feeds))
+    LOG.info(
+        "OPENAI_STATUS | key_present=%s | news_model=%s | trade_review_enabled=%s | "
+        "trade_review_required=%s | trade_review_model=%s",
+        str(bool(os.getenv("OPENAI_API_KEY", "").strip())).lower(), news_model,
+        str(os.getenv("AI_TRADE_REVIEW_ENABLED", "true").lower() == "true").lower(),
+        str(os.getenv("AI_TRADE_REVIEW_REQUIRED", "true").lower() == "true").lower(),
+        trade_model,
+    )
 
 
 def _configure_logging() -> None:

@@ -89,6 +89,7 @@ class TwelveDataV2Provider:
         self.timeout = max(1, int(timeout if timeout is not None else os.getenv("TWELVEDATA_HTTP_TIMEOUT_SEC", "20")))
         self.request_delay = max(0.0, float(os.getenv("TWELVEDATA_REQUEST_DELAY_SEC", "10")))
         self.max_retries = max(0, int(os.getenv("TWELVEDATA_MAX_RETRIES", "3")))
+        self.rate_limit_retries = max(0, int(os.getenv("TWELVEDATA_429_MAX_RETRIES", "1")))
         self.backoff_base = max(0.0, float(os.getenv("TWELVEDATA_BACKOFF_BASE_SEC", "2")))
         self.provider_cooldown = max(0.0, float(os.getenv("TWELVEDATA_PROVIDER_COOLDOWN_SEC", "60")))
         self.cache_grace = max(0, int(os.getenv("TWELVEDATA_CACHE_GRACE_SEC", "20")))
@@ -111,25 +112,34 @@ class TwelveDataV2Provider:
         key = (symbol, timeframe, limit)
         cached = self._read_cache(key, minimum_refresh_seconds=minimum_refresh_seconds)
         if cached is not None:
+            if self._cooldown_remaining() > 0:
+                LOG.info("TD_CACHE_FALLBACK | symbol=%s | timeframe=%s", symbol, timeframe.value)
             return cached
         if not self.api_key:
             raise TwelveDataUnavailable("TWELVE_KEY is required by the V2 market data provider.")
-        if timeframe == Timeframe.WEEKLY and symbol in self.DAILY_RESAMPLED_WEEKLY_SYMBOLS:
-            candles = self._daily_resampled_weekly(symbol, limit)
-            self._write_cache(key, candles)
-            return candles
-        payload = self._get("time_series", {"symbol": symbol, "interval": self.INTERVALS[timeframe], "outputsize": limit + 1, "apikey": self.api_key, "format": "JSON"})
-        values = payload.get("values")
-        if not isinstance(values, list) or len(values) < 2:
-            raise TwelveDataUnavailable(_twelvedata_payload_error(payload, symbol, self.INTERVALS[timeframe]))
-        # Twelve Data returns newest first. The newest item may still be live.
-        closed = []
-        for item in reversed(values[1:]):
-            closed.append({
-                "timestamp": _provider_timestamp(item["datetime"]), "open": item["open"], "high": item["high"],
-                "low": item["low"], "close": item["close"], "volume": item.get("volume"), "completed": True,
-            })
-        candles = tuple(normalize_candles(closed, symbol=symbol, timeframe=timeframe, provider="twelvedata-v2").candles)
+        try:
+            if timeframe == Timeframe.WEEKLY and symbol in self.DAILY_RESAMPLED_WEEKLY_SYMBOLS:
+                candles = self._daily_resampled_weekly(symbol, limit)
+            else:
+                payload = self._get("time_series", {"symbol": symbol, "interval": self.INTERVALS[timeframe], "outputsize": limit + 1, "apikey": self.api_key, "format": "JSON"})
+                values = payload.get("values")
+                if not isinstance(values, list) or len(values) < 2:
+                    raise TwelveDataUnavailable(_twelvedata_payload_error(payload, symbol, self.INTERVALS[timeframe]))
+                # Twelve Data returns newest first. The newest item may still be live.
+                closed = []
+                for item in reversed(values[1:]):
+                    closed.append({
+                        "timestamp": _provider_timestamp(item["datetime"]), "open": item["open"], "high": item["high"],
+                        "low": item["low"], "close": item["close"], "volume": item.get("volume"), "completed": True,
+                    })
+                candles = tuple(normalize_candles(closed, symbol=symbol, timeframe=timeframe, provider="twelvedata-v2").candles)
+        except TwelveDataRateLimited:
+            fallback = self._read_cache(key, minimum_refresh_seconds=minimum_refresh_seconds)
+            if fallback is not None:
+                LOG.info("TD_CACHE_FALLBACK | symbol=%s | timeframe=%s", symbol, timeframe.value)
+                return fallback
+            LOG.warning("TD_UNAVAILABLE | symbol=%s | reason=RATE_LIMITED", symbol)
+            raise
         self._write_cache(key, candles)
         return candles
 
@@ -168,6 +178,7 @@ class TwelveDataV2Provider:
         notes = [] if fresh else ["En son kapanmış mum bir saatten daha eski."]
         spread_ok = None
         spread_score = 0
+        midpoint = bid = ask = spread_bps = None
         try:
             quote = self._cached_quote(provider_symbol or snapshot.symbol, purpose="execution", allow_http=allow_http)
             bid, ask = float(quote["bid"]), float(quote["ask"])
@@ -181,7 +192,11 @@ class TwelveDataV2Provider:
         except Exception as exc:
             notes.append(f"Güncel bid/ask verisi mevcut değil: {exc}")
         score = round(30 + coverage * 35 + (15 if fresh else 0) + spread_score)
-        return ExecutionQuality(min(100, score), spread_ok, fresh, tuple(notes))
+        return ExecutionQuality(
+            min(100, score), spread_ok, fresh, tuple(notes), midpoint,
+            "Canlı bid/ask orta fiyatı" if midpoint is not None else None,
+            bid, ask, spread_bps,
+        )
 
     def macro_observation(self, symbol: str):
         from .news_macro import MacroObservation
@@ -196,6 +211,7 @@ class TwelveDataV2Provider:
         request = Request(f"{self.BASE_URL}/{endpoint}?{urlencode(params)}", headers={"User-Agent": "ForexAIAnalyst/2.0"})
         with self.__class__._request_lock:
             self._reject_during_cooldown()
+            allowed_rate_limit_retries = min(self.max_retries, self.rate_limit_retries)
             for retry in range(self.max_retries + 1):
                 self._wait_for_request_slot()
                 try:
@@ -222,15 +238,26 @@ class TwelveDataV2Provider:
                         raise
                     self._metrics["429_count"] += 1
                     wait = self._retry_wait(exc, retry)
-                    if retry < self.max_retries:
-                        LOG.warning("TwelveData rate limited | retry=%s | wait=%.2fs", retry + 1, wait)
+                    retry_after = exc.headers.get("Retry-After") if exc.headers else None
+                    if retry < allowed_rate_limit_retries:
+                        LOG.warning(
+                            "TD_RATE_LIMIT | symbol=%s | endpoint=%s | retry=%s | "
+                            "retry_after=%s | wait_seconds=%.2f | cooldown_seconds=%.2f",
+                            params.get("symbol", "unknown"), endpoint, retry + 1,
+                            retry_after or "none", wait, wait,
+                        )
                         self._set_global_cooldown(wait)
                         self._sleep("TWELVEDATA_RETRY_BACKOFF", wait)
                         self._clear_elapsed_cooldown()
                         continue
                     cooldown = max(wait, self.provider_cooldown)
                     self._set_global_cooldown(cooldown)
-                    LOG.warning("TwelveData rate limited | provider cooldown=%.2fs", cooldown)
+                    LOG.warning(
+                        "TD_RATE_LIMIT | symbol=%s | endpoint=%s | retry=%s | "
+                        "retry_after=%s | wait_seconds=%.2f | cooldown_seconds=%.2f",
+                        params.get("symbol", "unknown"), endpoint, retry + 1,
+                        retry_after or "none", wait, cooldown,
+                    )
                     raise TwelveDataRateLimited(f"TwelveData rate limit; provider cooling down for {cooldown:.2f}s") from None
         raise TwelveDataUnavailable(f"TwelveData request failed for {endpoint}.")
 
@@ -388,11 +415,28 @@ class TwelveDataV2Provider:
             row = connection.execute("SELECT expires_at,payload FROM quote_cache WHERE symbol=? AND purpose=?", (symbol, purpose)).fetchone()
         if row and datetime.fromisoformat(row[0]) > now:
             self._metrics["cache_hits"] += 1
+            if self._cooldown_remaining() > 0:
+                LOG.info("TD_CACHE_FALLBACK | symbol=%s | timeframe=quote", symbol)
             return json.loads(row[1])
         self._metrics["cache_misses"] += 1
         if not allow_http:
             raise TwelveDataUnavailable("Güncel execution quote cache kaydı mevcut değil.")
-        payload = self._get("quote", {"symbol": symbol, "apikey": self.api_key})
+        if not self.api_key:
+            raise TwelveDataUnavailable("TWELVE_KEY is required by the V2 market data provider.")
+        try:
+            payload = self._get("quote", {"symbol": symbol, "apikey": self.api_key})
+        except TwelveDataRateLimited:
+            with closing(sqlite3.connect(self.cache_path)) as connection:
+                fallback = connection.execute(
+                    "SELECT expires_at,payload FROM quote_cache WHERE symbol=? AND purpose=?",
+                    (symbol, purpose),
+                ).fetchone()
+            if fallback and datetime.fromisoformat(fallback[0]) > datetime.now(UTC):
+                self._metrics["cache_hits"] += 1
+                LOG.info("TD_CACHE_FALLBACK | symbol=%s | timeframe=quote", symbol)
+                return json.loads(fallback[1])
+            LOG.warning("TD_UNAVAILABLE | symbol=%s | reason=RATE_LIMITED", symbol)
+            raise
         expires_at = now + timedelta(seconds=max(1, int(os.getenv(ttl_name, ttl_default))))
         with closing(sqlite3.connect(self.cache_path)) as connection, connection:
             connection.execute(

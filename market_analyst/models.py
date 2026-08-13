@@ -35,6 +35,12 @@ class WaitSeverity(str, Enum):
     NOT_READY = "NOT_READY"
 
 
+class TradeAIVerdict(str, Enum):
+    APPROVE = "APPROVE"
+    REJECT = "REJECT"
+    NO_OPINION = "NO_OPINION"
+
+
 class Timeframe(str, Enum):
     WEEKLY = "1w"
     DAILY = "1d"
@@ -151,6 +157,77 @@ class AnalysisReason:
 
 
 @dataclass(frozen=True)
+class TradeTarget:
+    """One real market-zone target and its deterministic sanity metrics."""
+
+    target_price: float
+    rr: float
+    distance: float
+    atr_multiple: float
+    source_zone: str
+    rationale: str
+
+    def __post_init__(self) -> None:
+        numeric = (self.target_price, self.rr, self.distance, self.atr_multiple)
+        if not isfinite(self.target_price) or self.target_price <= 0:
+            raise ValueError("Trade target price must be finite and positive.")
+        if not all(isfinite(value) and value >= 0 for value in numeric[1:]):
+            raise ValueError("Trade target metrics must be finite and non-negative.")
+
+
+@dataclass(frozen=True)
+class TradePlanValidation:
+    """Deterministic validation; invalid structure is rejected, never clamped."""
+
+    is_valid: bool
+    reference_price: float
+    reference_price_source: str
+    setup_atr: float
+    stop_distance: float
+    stop_atr_multiple: float
+    stop_percent: float
+    minimum_rr: float
+    tp_rr_values: Sequence[float] = field(default_factory=tuple)
+    problems: Sequence[str] = field(default_factory=tuple)
+    notes: Sequence[str] = field(default_factory=tuple)
+
+    def __post_init__(self) -> None:
+        numeric = (
+            self.reference_price, self.setup_atr, self.stop_distance,
+            self.stop_atr_multiple, self.stop_percent, self.minimum_rr,
+        )
+        if not all(isfinite(value) and value >= 0 for value in numeric):
+            raise ValueError("Trade-plan validation metrics must be finite and non-negative.")
+        if not all(isfinite(value) and value >= 0 for value in self.tp_rr_values):
+            raise ValueError("Target RR values must be finite and non-negative.")
+
+
+@dataclass(frozen=True)
+class TradeAIReview:
+    """Structured final AI opinion; it cannot modify direction or price levels."""
+
+    verdict: TradeAIVerdict
+    confidence: int
+    summary: str
+    decision_reason: str
+    technical_assessment: str
+    structure_assessment: str
+    level_assessment: str
+    news_macro_assessment: str
+    risk_assessment: str
+    warnings: Sequence[str]
+    levels_plausible: bool
+    risk_acceptable: bool
+    model: str
+    reviewed_at: datetime
+    available: bool = True
+
+    def __post_init__(self) -> None:
+        if not 0 <= self.confidence <= 100:
+            raise ValueError("AI review confidence must be in the range 0..100.")
+
+
+@dataclass(frozen=True)
 class TradeIdea:
     """Human-facing price levels.  This is not an execution order."""
 
@@ -160,12 +237,23 @@ class TradeIdea:
     targets: Sequence[float]
     risk_note: str
     target_rationales: Sequence[str] = field(default_factory=tuple)
+    reference_price: float | None = None
+    reference_price_source: str = "unknown"
+    setup_atr: float | None = None
+    target_details: Sequence[TradeTarget] = field(default_factory=tuple)
 
     def __post_init__(self) -> None:
         if self.entry_low > self.entry_high:
             raise ValueError("Entry range is invalid.")
         if not self.targets:
             raise ValueError("A trade idea requires at least one target.")
+        prices = (self.entry_low, self.entry_high, self.invalidation, *self.targets)
+        if not all(isfinite(value) and value > 0 for value in prices):
+            raise ValueError("Trade idea prices must be finite and positive.")
+        if self.reference_price is not None and (not isfinite(self.reference_price) or self.reference_price <= 0):
+            raise ValueError("Reference price must be finite and positive when provided.")
+        if self.setup_atr is not None and (not isfinite(self.setup_atr) or self.setup_atr <= 0):
+            raise ValueError("Setup ATR must be finite and positive when provided.")
 
 
 @dataclass(frozen=True)
@@ -188,6 +276,9 @@ class MarketAnalysis:
     data_quality_notes: Sequence[str] = field(default_factory=tuple)
     setup_quality: SetupQuality = SetupQuality.B
     wait_severity: WaitSeverity | None = None
+    trade_plan_validation: TradePlanValidation | None = None
+    ai_review: TradeAIReview | None = None
+    review_context: Mapping[str, object] = field(default_factory=dict, compare=False)
 
     def __post_init__(self) -> None:
         if not self.asset:
