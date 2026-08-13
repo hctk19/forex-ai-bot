@@ -2,18 +2,44 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Mapping
 
-from .market_data import TwelveDataV2Provider
+from .market_data import MarketDataUnavailable, TwelveDataV2Provider
 from .yfinance_provider import YFINANCE_SYMBOLS, YFinanceProvider
 
 
-TWELVEDATA_SYMBOLS = {
-    "XAU/USD": "XAU/USD", "XAG/USD": "XAG/USD", "WTI": "WTI", "BRENT": "BRENT",
-    "NATGAS": "NATGAS", "COPPER": "XCU/USD", "PLATINUM": "XPT/USD", "PALLADIUM": "XPD/USD",
+@dataclass(frozen=True)
+class TwelveDataInstrument:
+    api_symbol: str | None
+    instrument_type: str = "commodity"
+    exchange: str = "Commodity Aggregate"
+    weekly_source: str = "native"
+    supported_intervals: tuple[str, ...] = ("1week", "1day", "4h", "1h", "15min", "5min")
+    catalogue_status: str = "available"
+
+
+_RESAMPLED_INTERVALS = ("1day→1week", "1day", "4h", "1h", "15min", "5min")
+TWELVEDATA_INSTRUMENTS = {
+    "XAU/USD": TwelveDataInstrument("XAU/USD"),
+    "XAG/USD": TwelveDataInstrument("XAG/USD"),
+    "WTI": TwelveDataInstrument("WTI"),
+    "BRENT": TwelveDataInstrument("XBR/USD", weekly_source="daily_resampled", supported_intervals=_RESAMPLED_INTERVALS),
+    # Twelve Data's daily-updated /commodities catalogue contains no Natural
+    # Gas commodity symbol. Keep the asset in the 52-asset scan, but fail it
+    # before HTTP instead of repeatedly requesting the invalid XNG/USD alias.
+    "NATGAS": TwelveDataInstrument(None, weekly_source="unavailable", supported_intervals=(), catalogue_status="not_listed"),
+    "COPPER": TwelveDataInstrument("HG1"),
+    "PLATINUM": TwelveDataInstrument("XPT/USD", weekly_source="daily_resampled", supported_intervals=_RESAMPLED_INTERVALS),
+    "PALLADIUM": TwelveDataInstrument("XPD/USD", weekly_source="daily_resampled", supported_intervals=_RESAMPLED_INTERVALS),
 }
-TWELVEDATA_ASSETS = frozenset(TWELVEDATA_SYMBOLS)
+TWELVEDATA_SYMBOLS = {
+    symbol: instrument.api_symbol
+    for symbol, instrument in TWELVEDATA_INSTRUMENTS.items()
+    if instrument.api_symbol is not None
+}
+TWELVEDATA_ASSETS = frozenset(TWELVEDATA_INSTRUMENTS)
 
 
 class HybridMarketDataProvider:
@@ -40,25 +66,35 @@ class HybridMarketDataProvider:
     def provider_name(self, symbol: str) -> str:
         return "twelvedata" if self.provider_for(symbol) is self.twelve_data else "yfinance"
 
+    @staticmethod
+    def _twelvedata_symbol(symbol: str) -> str:
+        instrument = TWELVEDATA_INSTRUMENTS[symbol]
+        if instrument.api_symbol is None:
+            raise MarketDataUnavailable(
+                f"TWELVEDATA_SYMBOL_NOT_FOUND | asset={symbol} | "
+                "validated_catalog=/commodities | no Natural Gas commodity symbol is listed"
+            )
+        return instrument.api_symbol
+
     def get_completed_candles(self, symbol, timeframe, limit, **kwargs):
         provider = self.provider_for(symbol)
-        provider_symbol = TWELVEDATA_SYMBOLS[symbol] if provider is self.twelve_data else symbol
+        provider_symbol = self._twelvedata_symbol(symbol) if provider is self.twelve_data else symbol
         return provider.get_completed_candles(provider_symbol, timeframe, limit, **kwargs)
 
     def cached_candles(self, symbol, timeframe, limit, **kwargs):
         provider = self.provider_for(symbol)
-        provider_symbol = TWELVEDATA_SYMBOLS[symbol] if provider is self.twelve_data else symbol
+        provider_symbol = self._twelvedata_symbol(symbol) if provider is self.twelve_data else symbol
         return provider.cached_candles(provider_symbol, timeframe, limit, **kwargs)
 
     def cache_fetched_at(self, symbol, timeframe, limit):
         provider = self.provider_for(symbol)
-        provider_symbol = TWELVEDATA_SYMBOLS[symbol] if provider is self.twelve_data else symbol
+        provider_symbol = self._twelvedata_symbol(symbol) if provider is self.twelve_data else symbol
         return provider.cache_fetched_at(provider_symbol, timeframe, limit)
 
     def execution_quality(self, snapshot, **kwargs):
         provider = self.provider_for(snapshot.symbol)
         if provider is self.twelve_data:
-            kwargs["provider_symbol"] = TWELVEDATA_SYMBOLS[snapshot.symbol]
+            kwargs["provider_symbol"] = self._twelvedata_symbol(snapshot.symbol)
         return provider.execution_quality(snapshot, **kwargs)
 
     def record_analyzer_rows(self, symbol: str, count: int) -> None:

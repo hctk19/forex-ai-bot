@@ -258,10 +258,17 @@ class YFinanceProvider:
         self._metrics["repaired"] += repaired
         self._metrics["cleaned_valid_rows"] += len(raw)
         invalid_ratio = invalid_dropped / max(1, len(frame.index))
-        log = LOG.warning if invalid_dropped >= 5 or invalid_ratio >= .02 else LOG.debug
+        minimum = _minimum_valid(required_rows) if required_rows else 0
+        near_minimum = bool(minimum and stats.valid_rows <= round(minimum * 1.05))
+        if invalid_dropped >= 10 and invalid_ratio >= .05 or near_minimum and invalid_dropped:
+            log = LOG.warning
+        elif repaired >= 5:
+            log = LOG.info
+        else:
+            log = LOG.debug
         if market_missing or repaired or invalid_dropped:
             log(
-                "YF_SANITIZE | symbol=%s | timeframe=%s | raw=%s | market_missing=%s | repaired=%s | invalid_dropped=%s | valid=%s",
+                "YF_SANITIZE | symbol=%s | timeframe=%s | raw=%s | market_missing=%s | repaired=%s | invalid_dropped=%s | valid_retained=%s",
                 symbol, timeframe.value, raw_rows, market_missing, repaired, invalid_dropped, stats.valid_rows,
             )
         if not raw:

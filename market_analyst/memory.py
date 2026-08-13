@@ -141,6 +141,54 @@ class AnalysisMemory:
                 result[quality] += 1
         return result
 
+    def realized_winrate_report(
+        self,
+        windows: tuple[int, ...] = (50, 100, 200),
+        *,
+        warning_threshold: float = 60.0,
+    ) -> tuple[dict[str, object], ...]:
+        """Report rolling realized 4h outcomes without affecting decisions.
+
+        The final 4h signal snapshot is the realized outcome used here. Earlier
+        15m/1h observations and unresolved signals are deliberately excluded.
+        """
+        normalized_windows = tuple(sorted({int(window) for window in windows if int(window) > 0}))
+        if not normalized_windows:
+            return ()
+        with closing(sqlite3.connect(self.database_path)) as connection:
+            rows = connection.execute(
+                """SELECT a.setup_quality,s.outcome
+                FROM signal_snapshots s
+                JOIN analyses a ON a.id=s.analysis_id
+                WHERE s.horizon='4h' AND s.outcome IN ('WIN','LOSS','BREAKEVEN')
+                ORDER BY a.created_at DESC,s.rowid DESC
+                LIMIT ?""",
+                (max(normalized_windows),),
+            ).fetchall()
+
+        reports: list[dict[str, object]] = []
+        for window in normalized_windows:
+            sample = rows[:window]
+            overall = _realized_segment(sample)
+            a_plus = _realized_segment([row for row in sample if row[0] == "A+"])
+            a_quality = _realized_segment([row for row in sample if row[0] == "A"])
+            warnings = tuple(
+                segment
+                for segment, metrics in (("A+", a_plus), ("A", a_quality))
+                if metrics["sample_size"] and metrics["win_rate"] < warning_threshold
+            )
+            reports.append({
+                "window": window,
+                "sample_size": len(sample),
+                "complete": len(sample) == window,
+                "overall": overall,
+                "A+": a_plus,
+                "A": a_quality,
+                "warning_threshold": warning_threshold,
+                "warnings": warnings,
+            })
+        return tuple(reports)
+
     def _initialize(self) -> None:
         with closing(sqlite3.connect(self.database_path)) as connection, connection:
             connection.execute(
@@ -163,3 +211,13 @@ class AnalysisMemory:
                 created_at TEXT NOT NULL,entry REAL NOT NULL,invalidation REAL NOT NULL,
                 tp1 REAL NOT NULL,tp2 REAL,FOREIGN KEY(analysis_id) REFERENCES analyses(id))"""
             )
+
+
+def _realized_segment(rows) -> dict[str, float | int | None]:
+    count = len(rows)
+    wins = sum(1 for _, outcome in rows if outcome == "WIN")
+    return {
+        "sample_size": count,
+        "wins": wins,
+        "win_rate": round(wins / count * 100, 2) if count else None,
+    }

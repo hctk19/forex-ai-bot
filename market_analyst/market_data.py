@@ -68,6 +68,7 @@ class TwelveDataV2Provider:
         Timeframe.WEEKLY: "1week", Timeframe.DAILY: "1day", Timeframe.H4: "4h",
         Timeframe.H1: "1h", Timeframe.M15: "15min", Timeframe.M5: "5min",
     }
+    DAILY_RESAMPLED_WEEKLY_SYMBOLS = frozenset({"XBR/USD", "XPT/USD", "XPD/USD"})
 
     _request_lock = threading.Lock()
     _state_lock = threading.Lock()
@@ -113,10 +114,14 @@ class TwelveDataV2Provider:
             return cached
         if not self.api_key:
             raise TwelveDataUnavailable("TWELVE_KEY is required by the V2 market data provider.")
+        if timeframe == Timeframe.WEEKLY and symbol in self.DAILY_RESAMPLED_WEEKLY_SYMBOLS:
+            candles = self._daily_resampled_weekly(symbol, limit)
+            self._write_cache(key, candles)
+            return candles
         payload = self._get("time_series", {"symbol": symbol, "interval": self.INTERVALS[timeframe], "outputsize": limit + 1, "apikey": self.api_key, "format": "JSON"})
         values = payload.get("values")
         if not isinstance(values, list) or len(values) < 2:
-            raise TwelveDataUnavailable(f"Twelve Data returned no usable candles for {symbol} {timeframe.value}: {payload.get('message', 'empty response')}")
+            raise TwelveDataUnavailable(_twelvedata_payload_error(payload, symbol, self.INTERVALS[timeframe]))
         # Twelve Data returns newest first. The newest item may still be live.
         closed = []
         for item in reversed(values[1:]):
@@ -127,6 +132,32 @@ class TwelveDataV2Provider:
         candles = tuple(normalize_candles(closed, symbol=symbol, timeframe=timeframe, provider="twelvedata-v2").candles)
         self._write_cache(key, candles)
         return candles
+
+    def _daily_resampled_weekly(self, symbol: str, limit: int) -> tuple[Candle, ...]:
+        daily_output = max(limit * 8 + 15, limit + 2)
+        payload = self._get("time_series", {
+            "symbol": symbol, "interval": self.INTERVALS[Timeframe.DAILY],
+            "outputsize": daily_output, "apikey": self.api_key, "format": "JSON",
+        })
+        values = payload.get("values")
+        if not isinstance(values, list) or len(values) < 2:
+            raise TwelveDataUnavailable(
+                _twelvedata_payload_error(payload, symbol, self.INTERVALS[Timeframe.DAILY], weekly_fallback=True)
+            )
+        daily = tuple(normalize_candles((
+            {
+                "timestamp": _provider_timestamp(item["datetime"]), "open": item["open"],
+                "high": item["high"], "low": item["low"], "close": item["close"],
+                "volume": item.get("volume"), "completed": True,
+            }
+            for item in reversed(values)
+        ), symbol=symbol, timeframe=Timeframe.DAILY, provider="twelvedata-v2").candles)
+        weekly = _resample_completed_weeks(daily, datetime.now(UTC))
+        if len(weekly) < limit:
+            raise TwelveDataUnavailable(
+                f"INSUFFICIENT_DAILY_FOR_WEEKLY_RESAMPLE | symbol={symbol} | daily={len(daily)} | weekly={len(weekly)} | required={limit}"
+            )
+        return weekly[-limit:]
 
     def execution_quality(self, snapshot: "MultiTimeframeData", *, allow_http: bool = True, provider_symbol: str | None = None):
         from .decision import ExecutionQuality
@@ -181,6 +212,10 @@ class TwelveDataV2Provider:
                     return payload
                 except HTTPError as exc:
                     self._set_next_request_time()
+                    if exc.code == 404:
+                        raise TwelveDataUnavailable(
+                            f"TWELVEDATA_SYMBOL_NOT_FOUND_OR_INTERVAL_UNSUPPORTED | endpoint={endpoint} | status=404"
+                        ) from None
                     if exc.code != 429:
                         raise
                     self._metrics["429_count"] += 1
@@ -374,6 +409,43 @@ def _provider_timestamp(value: object) -> str:
     if len(raw) == 10:
         return raw + "T00:00:00+00:00"
     return raw if ("+" in raw[-6:] or raw.endswith("Z")) else raw.replace(" ", "T") + "+00:00"
+
+
+def _resample_completed_weeks(daily: Sequence[Candle], now: datetime) -> tuple[Candle, ...]:
+    """Aggregate valid daily candles into UTC Monday weeks, excluding this week."""
+    current_week = (now - timedelta(days=now.weekday())).date()
+    buckets: dict[datetime, list[Candle]] = {}
+    for candle in daily:
+        week_date = (candle.timestamp - timedelta(days=candle.timestamp.weekday())).date()
+        if week_date >= current_week:
+            continue
+        boundary = datetime.combine(week_date, datetime.min.time(), tzinfo=UTC)
+        buckets.setdefault(boundary, []).append(candle)
+    result = []
+    for boundary in sorted(buckets):
+        group = sorted(buckets[boundary], key=lambda item: item.timestamp)
+        result.append(Candle(
+            boundary, group[0].open, max(item.high for item in group),
+            min(item.low for item in group), group[-1].close,
+            sum(item.volume or 0 for item in group),
+        ))
+    return tuple(result)
+
+
+def _twelvedata_payload_error(
+    payload: Mapping[str, object], symbol: str, interval: str, *, weekly_fallback: bool = False,
+) -> str:
+    message = str(payload.get("message", "empty response"))
+    lowered = message.lower()
+    if "symbol" in lowered and any(word in lowered for word in ("not found", "invalid", "unknown")):
+        code = "TWELVEDATA_SYMBOL_NOT_FOUND"
+    elif "interval" in lowered and any(word in lowered for word in ("not supported", "invalid", "unsupported")):
+        code = "TWELVEDATA_INTERVAL_UNSUPPORTED"
+    elif weekly_fallback:
+        code = "INSUFFICIENT_DAILY_FOR_WEEKLY_RESAMPLE"
+    else:
+        code = "TWELVEDATA_PROVIDER_DATA_UNAVAILABLE"
+    return f"{code} | symbol={symbol} | interval={interval} | detail={message}"
 
 
 @dataclass(frozen=True)

@@ -139,9 +139,35 @@ def scan_once(
     for days in (1, 3, 7):
         rate = memory.signal_rate(days, scan_started_at)
         LOG.info("SIGNAL_RATE_ROLLING | window=%sd | BUY=%s | SELL=%s | actionable=%s | A_plus=%s | A=%s", days, rate["BUY"], rate["SELL"], rate["actionable"], rate["A+"], rate["A"])
+    _log_realized_winrates(memory)
     if unavailable_causes:
         LOG.info("DATA_UNAVAILABLE_ROOT_CAUSES | %s", json.dumps(unavailable_causes, ensure_ascii=False, sort_keys=True))
     return counts
+
+
+def _log_realized_winrates(memory: AnalysisMemory) -> None:
+    for report in memory.realized_winrate_report():
+        overall = report["overall"]
+        a_plus = report["A+"]
+        a_quality = report["A"]
+        LOG.info(
+            "REALIZED_WINRATE | window=%s | sample=%s | complete=%s | overall=%s%% (%s/%s) | A_plus=%s%% (%s/%s) | A=%s%% (%s/%s)",
+            report["window"], report["sample_size"], report["complete"],
+            _rate_for_log(overall["win_rate"]), overall["wins"], overall["sample_size"],
+            _rate_for_log(a_plus["win_rate"]), a_plus["wins"], a_plus["sample_size"],
+            _rate_for_log(a_quality["win_rate"]), a_quality["wins"], a_quality["sample_size"],
+        )
+        for segment in report["warnings"]:
+            metrics = report[segment]
+            LOG.warning(
+                "REALIZED_WINRATE_WARNING | window=%s | segment=%s | winrate=%s%% | threshold=%s%% | sample=%s",
+                report["window"], segment, _rate_for_log(metrics["win_rate"]),
+                _rate_for_log(report["warning_threshold"]), metrics["sample_size"],
+            )
+
+
+def _rate_for_log(value) -> str:
+    return "N/A" if value is None else f"{float(value):.2f}"
 
 
 def _refresh_policy(profile, provider, now: datetime):
@@ -232,10 +258,9 @@ def _log_market_data_summary(provider) -> None:
     )
     if "yfinance_downloads" in metrics:
         LOG.info(
-            "YF_BATCH | downloads=%s | raw_rows=%s | market_missing_removed=%s | invalid_dropped=%s | repaired=%s | cleaned_valid=%s | rows_cached=%s | rows_passed_to_analyzer=%s | max_rows_per_series=%s | cold_start_seconds=%s",
+            "YF_BATCH | downloads=%s | raw_rows=%s | market_missing_removed=%s | repaired=%s | invalid_dropped=%s | rows_cached=%s | max_rows_per_series=%s | seconds=%s",
             metrics["yfinance_downloads"], metrics.get("yfinance_raw_rows", 0), metrics.get("yfinance_market_missing_removed", 0),
-            metrics.get("yfinance_invalid_dropped", 0), metrics.get("yfinance_repaired", 0), metrics.get("yfinance_cleaned_valid_rows", 0),
-            metrics.get("yfinance_rows_cached", 0), metrics.get("yfinance_rows_passed_to_analyzer", 0),
+            metrics.get("yfinance_repaired", 0), metrics.get("yfinance_invalid_dropped", 0), metrics.get("yfinance_rows_cached", 0),
             metrics.get("yfinance_max_rows_per_analyzer_series", 0), metrics.get("yfinance_cold_start_seconds", 0),
         )
     LOG.info(
@@ -246,6 +271,16 @@ def _log_market_data_summary(provider) -> None:
 
 def _data_unavailable_cause(exc: Exception) -> str:
     message = str(exc).lower()
+    if "symbol_not_found" in message:
+        return "TWELVEDATA_SYMBOL_NOT_FOUND"
+    if "interval_unsupported" in message:
+        return "TWELVEDATA_INTERVAL_UNSUPPORTED"
+    if "insufficient_daily_for_weekly_resample" in message:
+        return "INSUFFICIENT_DAILY_FOR_WEEKLY_RESAMPLE"
+    if "rate limit" in message or "rate_limited" in message or "cooldown" in message:
+        return "RATE_LIMITED"
+    if "cache" in message and "miss" in message:
+        return "CACHE_MISS"
     if "twelvedata" in message or "twelve data" in message or "rate limit" in message or "budget" in message:
         return "TWELVEDATA_UNAVAILABLE"
     if "incomplete snapshot" in message or "missing" in message and "timeframe" in message:
