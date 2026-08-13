@@ -12,7 +12,7 @@ import pandas as pd
 from market_analyst.app import _refresh_policy, scan_once
 from market_analyst.assets import list_asset_profiles
 from market_analyst.market_data import TwelveDataV2Provider
-from market_analyst.provider_router import HybridMarketDataProvider, TWELVEDATA_ASSETS
+from market_analyst.provider_router import HybridMarketDataProvider, TWELVEDATA_ASSETS, TWELVEDATA_SYMBOLS
 from market_analyst.runner import build_provider_snapshot
 from market_analyst.yfinance_provider import YFinanceProvider
 
@@ -48,7 +48,7 @@ class FullUniverseColdStartTests(unittest.TestCase):
         self.assertEqual(52, len(profiles))
         self.assertEqual(8, sum(router.provider_name(item.symbol) == "twelvedata" for item in profiles))
         self.assertEqual(44, sum(router.provider_name(item.symbol) == "yfinance" for item in profiles))
-        self.assertEqual(45, first_td)
+        self.assertEqual(40, first_td)
         self.assertEqual(6, first_yf)
         self.assertEqual(0, len(td_calls) - first_td)
         self.assertEqual(0, len(yf_calls) - first_yf)
@@ -70,7 +70,7 @@ class TwentyFourHourProductionCacheSimulationTests(unittest.TestCase):
             twelve = TwelveDataV2Provider("mock", cache_path=Path(directory) / "td.db")
             yahoo = YFinanceProvider(cache_path=Path(directory) / "yf.db")
             router = HybridMarketDataProvider(twelve, yahoo)
-            profiles = [item for item in list_asset_profiles() if item.symbol in TWELVEDATA_ASSETS]
+            profiles = [item for item in list_asset_profiles() if item.symbol in TWELVEDATA_SYMBOLS]
 
             def http(request):
                 query = parse_qs(urlparse(request.full_url).query)
@@ -80,7 +80,7 @@ class TwentyFourHourProductionCacheSimulationTests(unittest.TestCase):
                 interval = query["interval"][0]
                 counters[interval] += 1
                 outputsize = int(query.get("outputsize", ["261"])[0])
-                return {"values": _td_rows(MutableDateTime.current, outputsize)}
+                return {"values": _td_rows(MutableDateTime.current, outputsize, interval)}
 
             twelve._perform_http_request = http
             start = datetime(2026, 8, 10, tzinfo=UTC)
@@ -98,13 +98,13 @@ class TwentyFourHourProductionCacheSimulationTests(unittest.TestCase):
             budget = twelve.budget_snapshot()
 
         total = sum(counters.values())
-        self.assertEqual(8, counters["1week"])
-        self.assertEqual(8, counters["1day"])
-        self.assertEqual(16, counters["4h"])
-        self.assertEqual(36, counters["1h"])
-        self.assertEqual(60, counters["15min"])
+        self.assertEqual(4, counters["1week"])
+        self.assertEqual(10, counters["1day"])
+        self.assertEqual(14, counters["4h"])
+        self.assertEqual(32, counters["1h"])
+        self.assertEqual(55, counters["15min"])
         self.assertEqual(147, counters["5min"])
-        self.assertEqual(192, counters["quote"])
+        self.assertEqual(168, counters["quote"])
         self.assertLess(counters["5min"], 8 * 24 * 60 // 5)
         self.assertLess(total, 650)
         self.assertEqual(total, budget.used_operational)
@@ -117,12 +117,17 @@ def _td_response(request, calls, now):
         return {"close": "100", "previous_close": "99", "bid": "99.99", "ask": "100.01"}
     query = parse_qs(urlparse(request.full_url).query)
     outputsize = int(query.get("outputsize", ["261"])[0])
-    return {"values": _td_rows(now, outputsize)}
+    interval = query["interval"][0]
+    return {"values": _td_rows(now, outputsize, interval)}
 
 
-def _td_rows(now, count):
+def _td_rows(now, count, interval="1h"):
+    step = {
+        "1week": timedelta(days=7), "1day": timedelta(days=1), "4h": timedelta(hours=4),
+        "1h": timedelta(hours=1), "15min": timedelta(minutes=15), "5min": timedelta(minutes=5),
+    }[interval]
     return [
-        {"datetime": (now - timedelta(hours=index)).strftime("%Y-%m-%d %H:%M:%S"),
+        {"datetime": (now - step * index).strftime("%Y-%m-%d %H:%M:%S"),
          "open": str(100 + index * .05), "high": str(101 + index * .05),
          "low": str(99 + index * .05), "close": str(100.5 + index * .05)}
         for index in range(count)

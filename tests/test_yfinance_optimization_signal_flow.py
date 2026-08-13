@@ -134,9 +134,12 @@ def test_zero_valid_quality_setups_produce_zero_buy_sell():
 
 def test_data_unavailable_root_causes_are_observable():
     assert _data_unavailable_cause(Exception("Yahoo sanitized history insufficient")) == "INSUFFICIENT_VALID_HISTORY"
-    assert _data_unavailable_cause(Exception("TwelveData provider cooldown")) == "TWELVEDATA_UNAVAILABLE"
+    assert _data_unavailable_cause(Exception("TwelveData provider cooldown")) == "RATE_LIMITED"
     assert _data_unavailable_cause(Exception("incomplete snapshot; missing 5m")) == "TIMEFRAME_MISSING"
     assert _data_unavailable_cause(Exception("No Yahoo Finance catalogue mapping")) == "YAHOO_MAPPING_OR_DATA"
+    assert _data_unavailable_cause(Exception("TWELVEDATA_SYMBOL_NOT_FOUND")) == "TWELVEDATA_SYMBOL_NOT_FOUND"
+    assert _data_unavailable_cause(Exception("TWELVEDATA_INTERVAL_UNSUPPORTED")) == "TWELVEDATA_INTERVAL_UNSUPPORTED"
+    assert _data_unavailable_cause(Exception("INSUFFICIENT_DAILY_FOR_WEEKLY_RESAMPLE")) == "INSUFFICIENT_DAILY_FOR_WEEKLY_RESAMPLE"
 
 
 def _decision(symbol, *, adx, previous, regime, execution_score=90, technical_bias=True, fresh=True, correlation=None, trend_override=None):

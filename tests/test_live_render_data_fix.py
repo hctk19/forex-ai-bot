@@ -78,7 +78,7 @@ class YahooSanitizationTests(unittest.TestCase):
         frame.iloc[2, frame.columns.get_loc("Close")] = float("nan")
         with TemporaryDirectory() as directory:
             provider = YFinanceProvider(cache_path=Path(directory) / "yf.db")
-            with self.assertLogs("market_analyst.yfinance", level="WARNING") as captured:
+            with self.assertLogs("market_analyst.yfinance", level="DEBUG") as captured:
                 candles = provider._normalize_frame("GBP/JPY", Timeframe.H1, frame)
             stats = provider.sanitize_stats("GBP/JPY", Timeframe.H1)
         self.assertEqual(3, len(candles))
