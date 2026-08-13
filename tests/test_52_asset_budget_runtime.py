@@ -55,6 +55,7 @@ class FullUniverseColdStartTests(unittest.TestCase):
         for counts in (first_counts, second_counts):
             evaluated = sum(counts[key] for key in ("BUY", "SELL", "WAIT", "NO_TRADE", "DATA_UNAVAILABLE"))
             self.assertEqual(52, evaluated)
+            self.assertEqual(0, counts["ERROR"])
 
 
 class TwentyFourHourProductionCacheSimulationTests(unittest.TestCase):
