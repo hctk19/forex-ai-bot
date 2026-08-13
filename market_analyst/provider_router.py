@@ -61,6 +61,11 @@ class HybridMarketDataProvider:
             kwargs["provider_symbol"] = TWELVEDATA_SYMBOLS[snapshot.symbol]
         return provider.execution_quality(snapshot, **kwargs)
 
+    def record_analyzer_rows(self, symbol: str, count: int) -> None:
+        provider = self.provider_for(symbol)
+        if hasattr(provider, "record_analyzer_rows"):
+            provider.record_analyzer_rows(count)
+
     def macro_observation(self, symbol):
         return self.provider_for(symbol).macro_observation(symbol)
 
@@ -85,6 +90,15 @@ class HybridMarketDataProvider:
             "yfinance_downloads": yf["downloads"],
             "yfinance_cache_hits": yf["cache_hits"],
             "yfinance_cache_misses": yf["cache_misses"],
+            "yfinance_raw_rows": yf["raw_rows"],
+            "yfinance_market_missing_removed": yf["market_missing_removed"],
+            "yfinance_invalid_dropped": yf["invalid_dropped"],
+            "yfinance_repaired": yf["repaired"],
+            "yfinance_cleaned_valid_rows": yf["cleaned_valid_rows"],
+            "yfinance_rows_cached": yf["rows_cached"],
+            "yfinance_rows_passed_to_analyzer": yf["rows_passed_to_analyzer"],
+            "yfinance_max_rows_per_analyzer_series": yf["max_rows_per_analyzer_series"],
+            "yfinance_cold_start_seconds": yf["cold_start_seconds"],
         }
 
     def budget_snapshot(self):

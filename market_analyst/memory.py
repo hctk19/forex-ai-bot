@@ -25,11 +25,12 @@ class AnalysisMemory:
         with closing(sqlite3.connect(self.database_path)) as connection, connection:
             connection.execute(
                 """INSERT INTO analyses
-                (id, created_at, symbol, decision, confidence, regime, payload)
-                VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (id, created_at, symbol, decision, confidence, regime, setup_quality, payload)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     analysis_id, analysis.created_at.isoformat(), analysis.asset,
                     analysis.decision.value, analysis.confidence, analysis.regime.value,
+                    analysis.setup_quality.value,
                     json.dumps(asdict(analysis), default=str),
                 ),
             )
@@ -125,14 +126,33 @@ class AnalysisMemory:
         average_r = sum(value or 0 for _, value in resolved) / len(resolved) if resolved else 0.0
         return {"sample_size": len(resolved), "win_rate": round(wins / len(resolved) * 100, 2) if resolved else 0.0, "average_r": round(average_r, 2)}
 
+    def signal_rate(self, days: int, now: datetime) -> dict[str, int]:
+        """Observable signal counts only; never consulted by decision logic."""
+        since = now - timedelta(days=max(1, days))
+        with closing(sqlite3.connect(self.database_path)) as connection:
+            rows = connection.execute(
+                "SELECT decision,setup_quality FROM analyses WHERE created_at>=? AND decision IN ('BUY','SELL')",
+                (since.isoformat(),),
+            ).fetchall()
+        result = {"BUY": 0, "SELL": 0, "actionable": len(rows), "A+": 0, "A": 0}
+        for decision, quality in rows:
+            result[decision] += 1
+            if quality in {"A+", "A"}:
+                result[quality] += 1
+        return result
+
     def _initialize(self) -> None:
         with closing(sqlite3.connect(self.database_path)) as connection, connection:
             connection.execute(
                 """CREATE TABLE IF NOT EXISTS analyses (
                 id TEXT PRIMARY KEY, created_at TEXT NOT NULL, symbol TEXT NOT NULL,
                 decision TEXT NOT NULL, confidence INTEGER NOT NULL, regime TEXT NOT NULL,
-                payload TEXT NOT NULL, outcome TEXT, r_multiple REAL)"""
+                setup_quality TEXT NOT NULL DEFAULT 'B', payload TEXT NOT NULL,
+                outcome TEXT, r_multiple REAL)"""
             )
+            columns = {row[1] for row in connection.execute("PRAGMA table_info(analyses)").fetchall()}
+            if "setup_quality" not in columns:
+                connection.execute("ALTER TABLE analyses ADD COLUMN setup_quality TEXT NOT NULL DEFAULT 'B'")
             connection.execute(
                 """CREATE TABLE IF NOT EXISTS signal_snapshots (
                 analysis_id TEXT NOT NULL,horizon TEXT NOT NULL,price REAL NOT NULL,max_favorable_excursion REAL NOT NULL,max_adverse_excursion REAL NOT NULL,tp1_hit INTEGER NOT NULL,tp2_hit INTEGER NOT NULL,sl_hit INTEGER NOT NULL,outcome TEXT NOT NULL,PRIMARY KEY(analysis_id,horizon),FOREIGN KEY(analysis_id) REFERENCES analyses(id))"""

@@ -16,14 +16,14 @@ from .context import CalendarEvent, MacroFactor, NewsItem, Sentiment
 from .cooldown import PersistentCooldown
 from .market_data import MarketDataUnavailable
 from .memory import AnalysisMemory
-from .models import AnalysisReason, Decision, Timeframe
+from .models import AnalysisReason, Decision, SetupQuality, Timeframe, WaitSeverity
 from .news_macro import (
     Direction, FinancialModelingPrepCalendarSource, IntradayMarketState, MacroObservation,
     NewsMacroContext, NewsMacroIntelligence, OpenAISemanticInterpreter, RssNewsSource, SourceArticle,
 )
 from .reporting import render_telegram_analysis
 from .provider_router import HybridMarketDataProvider
-from .runner import DEEP_REFRESH_SECONDS, build_provider_snapshot
+from .runner import DEEP_REFRESH_SECONDS, analysis_history_limit, build_provider_snapshot
 from .semantic_news_cache import PersistentSemanticNewsCache
 from .contextual_evidence import assess_session
 
@@ -66,6 +66,8 @@ def scan_once(
     memory = AnalysisMemory(database_path)
     cooldown = PersistentCooldown(database_path, int(os.getenv("ALERT_COOLDOWN_MINUTES", "60")))
     counts = {"BUY": 0, "SELL": 0, "WAIT": 0, "NO_TRADE": 0, "DATA_UNAVAILABLE": 0, "COLD": 0, "COOLDOWN": 0, "ERROR": 0}
+    quality_counts = {"A+": 0, "A": 0, "B": 0}
+    unavailable_causes: dict[str, str] = {}
     interpreter = OpenAISemanticInterpreter() if semantic_interpreter is _DEFAULT_INTERPRETER else semantic_interpreter
     global_assets = tuple(profile.symbol for profile in profiles) + ("DXY", "US10Y", "VIX")
     semantic_batch = PersistentSemanticNewsCache(
@@ -106,6 +108,7 @@ def scan_once(
                     execution=execution, news_macro=news_macro, macro_observations=observations,
                 )
                 analysis = _apply_data_freshness_gate(analysis, profile, provider, snapshot, now)
+            quality_counts[analysis.setup_quality.value] += 1
             counts[analysis.decision.value] += 1
             LOG.info(json.dumps({"symbol": profile.symbol, "decision": analysis.decision.value, "confidence": analysis.confidence, "news_macro": news_macro.narrative}))
             if analysis.decision.value in {"BUY", "SELL"}:
@@ -113,9 +116,11 @@ def scan_once(
                 memory.register_pending_signal(analysis_id, analysis)
                 cooldown.mark_sent(profile.symbol, analysis.decision.value, now=now)
                 _notify(render_telegram_analysis(analysis))
-        except MarketDataUnavailable:
+        except MarketDataUnavailable as exc:
             counts["DATA_UNAVAILABLE"] += 1
-            LOG.warning("%s skipped | data unavailable", profile.symbol)
+            cause = _data_unavailable_cause(exc)
+            unavailable_causes[profile.symbol] = cause
+            LOG.warning("%s skipped | data unavailable | root_cause=%s | detail=%s", profile.symbol, cause, exc)
         except Exception as exc:
             counts["ERROR"] += 1
             LOG.exception("scan_error symbol=%s error=%s", profile.symbol, exc)
@@ -126,6 +131,16 @@ def scan_once(
         metrics.articles, metrics.unique_articles, metrics.cache_hits, metrics.openai_calls,
     )
     LOG.info(json.dumps({"event": "scan_complete", "assets": len(profiles), **counts}))
+    LOG.info(
+        "SIGNAL_RATE | date=%s | BUY=%s | SELL=%s | actionable=%s | A_plus=%s | A=%s | B=%s",
+        scan_started_at.date().isoformat(), counts["BUY"], counts["SELL"], counts["BUY"] + counts["SELL"],
+        quality_counts["A+"], quality_counts["A"], quality_counts["B"],
+    )
+    for days in (1, 3, 7):
+        rate = memory.signal_rate(days, scan_started_at)
+        LOG.info("SIGNAL_RATE_ROLLING | window=%sd | BUY=%s | SELL=%s | actionable=%s | A_plus=%s | A=%s", days, rate["BUY"], rate["SELL"], rate["actionable"], rate["A+"], rate["A"])
+    if unavailable_causes:
+        LOG.info("DATA_UNAVAILABLE_ROOT_CAUSES | %s", json.dumps(unavailable_causes, ensure_ascii=False, sort_keys=True))
     return counts
 
 
@@ -187,7 +202,8 @@ def _apply_data_freshness_gate(analysis, profile, provider, snapshot, now: datet
             continue
         maximum_age = policy[timeframe]
         latest = snapshot.get(timeframe).latest.timestamp
-        fetched_at = provider.cache_fetched_at(profile.symbol, timeframe, 260) if hasattr(provider, "cache_fetched_at") else snapshot.get(timeframe).fetched_at
+        history_limit = analysis_history_limit(provider, profile.symbol, timeframe)
+        fetched_at = provider.cache_fetched_at(profile.symbol, timeframe, history_limit) if hasattr(provider, "cache_fetched_at") else snapshot.get(timeframe).fetched_at
         candle_age = max(0.0, (now - latest).total_seconds() - durations[timeframe])
         fetch_age = max(0.0, (now - fetched_at).total_seconds()) if fetched_at else float("inf")
         if candle_age > maximum_age or fetch_age > maximum_age:
@@ -200,6 +216,7 @@ def _apply_data_freshness_gate(analysis, profile, provider, snapshot, now: datet
         analysis, decision=Decision.WAIT, trade_idea=None,
         summary=f"WAIT: {reason}", reasons_against=tuple(analysis.reasons_against) + (evidence,),
         waiting_conditions=tuple(analysis.waiting_conditions) + (reason,),
+        setup_quality=SetupQuality.B, wait_severity=WaitSeverity.HARD_BLOCK,
     )
 
 
@@ -215,13 +232,31 @@ def _log_market_data_summary(provider) -> None:
     )
     if "yfinance_downloads" in metrics:
         LOG.info(
-            "YFINANCE | downloads=%s | cache_hits=%s | cache_misses=%s",
-            metrics["yfinance_downloads"], metrics["yfinance_cache_hits"], metrics["yfinance_cache_misses"],
+            "YF_BATCH | downloads=%s | raw_rows=%s | market_missing_removed=%s | invalid_dropped=%s | repaired=%s | cleaned_valid=%s | rows_cached=%s | rows_passed_to_analyzer=%s | max_rows_per_series=%s | cold_start_seconds=%s",
+            metrics["yfinance_downloads"], metrics.get("yfinance_raw_rows", 0), metrics.get("yfinance_market_missing_removed", 0),
+            metrics.get("yfinance_invalid_dropped", 0), metrics.get("yfinance_repaired", 0), metrics.get("yfinance_cleaned_valid_rows", 0),
+            metrics.get("yfinance_rows_cached", 0), metrics.get("yfinance_rows_passed_to_analyzer", 0),
+            metrics.get("yfinance_max_rows_per_analyzer_series", 0), metrics.get("yfinance_cold_start_seconds", 0),
         )
     LOG.info(
         "TD_BUDGET | used=%s | remaining=%s | operational_remaining=%s",
         budget.used_today, budget.remaining_today, budget.operational_remaining,
     )
+
+
+def _data_unavailable_cause(exc: Exception) -> str:
+    message = str(exc).lower()
+    if "twelvedata" in message or "twelve data" in message or "rate limit" in message or "budget" in message:
+        return "TWELVEDATA_UNAVAILABLE"
+    if "incomplete snapshot" in message or "missing" in message and "timeframe" in message:
+        return "TIMEFRAME_MISSING"
+    if "insufficient" in message or "no completed" in message or "only live/incomplete" in message:
+        return "INSUFFICIENT_VALID_HISTORY"
+    if "stale" in message or "fresh" in message:
+        return "FRESHNESS_ISSUE"
+    if "yahoo" in message or "catalogue mapping" in message:
+        return "YAHOO_MAPPING_OR_DATA"
+    return "PROVIDER_DATA_UNAVAILABLE"
 
 
 def _calendar_events():

@@ -7,7 +7,7 @@ def render_telegram_analysis(analysis: MarketAnalysis) -> str:
     confidence = analysis.confidence_breakdown.as_dict()
     lines = [
         f"{_icon(analysis.decision)} {analysis.asset} — {analysis.decision.value}",
-        f"Güven: %{analysis.confidence} | Rejim: {_regime_label(analysis.regime.value)}",
+        f"Güven: %{analysis.confidence} | Kalite: {analysis.setup_quality.value} | Rejim: {_regime_label(analysis.regime.value)}",
         "", analysis.summary,
     ]
     if analysis.trade_idea:

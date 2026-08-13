@@ -7,6 +7,7 @@ import logging
 import math
 import os
 import sqlite3
+import time
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -26,9 +27,28 @@ class YFinanceSanitizeStats:
     symbol: str
     timeframe: Timeframe
     raw_rows: int
+    market_missing_rows: int
     repaired: int
-    dropped: int
+    invalid_dropped: int
     valid_rows: int
+
+    @property
+    def dropped(self) -> int:
+        """Backward-compatible corruption count; market closures are separate."""
+        return self.invalid_dropped
+
+
+REQUIRED_HISTORY: Mapping[Timeframe, int] = {
+    Timeframe.WEEKLY: 260,
+    Timeframe.DAILY: 320,
+    Timeframe.H4: 320,
+    Timeframe.H1: 400,
+    Timeframe.M15: 400,
+    Timeframe.M5: 400,
+}
+# Session-bound indices can yield only one complete UTC-aligned H4 bucket from
+# roughly 6-7 hourly bars.  Eight H1 rows per target safely covers that shape.
+H1_FOR_H4_HISTORY = REQUIRED_HISTORY[Timeframe.H4] * 8 + 32
 
 
 YFINANCE_SYMBOLS: Mapping[str, str] = {
@@ -68,37 +88,43 @@ class YFinanceProvider:
         state_dir = Path(os.getenv("V2_STATE_DIR", "."))
         self.cache_path = Path(cache_path) if cache_path else state_dir / "yfinance_cache.sqlite3"
         self.cache_path.parent.mkdir(parents=True, exist_ok=True)
-        self._metrics = {"cache_hits": 0, "cache_misses": 0, "downloads": 0}
+        self._metrics = _empty_metrics()
         self._sanitize_stats: dict[tuple[str, Timeframe], YFinanceSanitizeStats] = {}
         self._initialize()
 
     def get_completed_candles(
         self, symbol: str, timeframe: Timeframe, limit: int, *, minimum_refresh_seconds: int | None = None,
     ) -> Sequence[Candle]:
-        minimum_valid = 200 if limit >= 200 else max(1, min(limit, 2))
+        minimum_valid = _minimum_valid(limit)
         cached = self.cached_candles(symbol, timeframe, limit, allow_stale=False, minimum_refresh_seconds=minimum_refresh_seconds)
         if cached is not None and len(cached) >= minimum_valid:
             return cached
         if timeframe == Timeframe.H4:
-            hourly = self.get_completed_candles(symbol, Timeframe.H1, max(limit * 4 + 8, limit), minimum_refresh_seconds=minimum_refresh_seconds)
-            self._write_cache(symbol, Timeframe.H1, limit, tuple(hourly[-limit:]))
+            source_limit = max(limit * 8 + 32, limit) if limit >= 200 else max(limit * 4 + 8, limit)
+            hourly = self.get_completed_candles(symbol, Timeframe.H1, source_limit, minimum_refresh_seconds=minimum_refresh_seconds)
+            self._write_cache(symbol, Timeframe.H1, REQUIRED_HISTORY[Timeframe.H1], tuple(hourly[-REQUIRED_HISTORY[Timeframe.H1]:]))
+            if limit != REQUIRED_HISTORY[Timeframe.H1]:
+                self._write_cache(symbol, Timeframe.H1, limit, tuple(hourly[-limit:]))
             candles = _aggregate(hourly, timeframe, 4)[-limit:]
         else:
             ticker = self.yahoo_symbol(symbol)
             interval, period = self.INTERVALS[timeframe]
+            self._metrics["downloads"] += 1
             frame = self._download(ticker, interval, period)
-            candles = self._normalize_frame(symbol, timeframe, frame)[-limit:]
+            candles = self._normalize_frame(symbol, timeframe, frame, required_rows=limit)[-limit:]
         if len(candles) < minimum_valid:
             raise MarketDataUnavailable(f"{symbol} {timeframe.value} has no completed Yahoo Finance candles.")
         self._write_cache(symbol, timeframe, limit, tuple(candles))
         return tuple(candles)
 
-    def prepare_scan(self, refresh_policies: Mapping[str, Mapping[Timeframe, int]], *, limit: int = 260) -> None:
+    def prepare_scan(self, refresh_policies: Mapping[str, Mapping[Timeframe, int]], *, limit: int | None = None) -> None:
         """Refresh due Yahoo symbols in bounded multi-ticker downloads before analysis."""
+        started = time.monotonic()
         batch_size = max(1, int(os.getenv("YFINANCE_BATCH_SIZE", "50")))
         for timeframe in (Timeframe.WEEKLY, Timeframe.DAILY, Timeframe.H1, Timeframe.M15, Timeframe.M5):
             due = []
-            cache_limit = max(limit * 4 + 8, limit) if timeframe == Timeframe.H1 else limit
+            target_limit = (limit or REQUIRED_HISTORY[timeframe])
+            cache_limit = max(H1_FOR_H4_HISTORY, REQUIRED_HISTORY[Timeframe.H1]) if timeframe == Timeframe.H1 and limit is None else target_limit
             for symbol, policy in refresh_policies.items():
                 if self.cached_candles(
                     symbol, timeframe, cache_limit, allow_stale=False,
@@ -106,7 +132,8 @@ class YFinanceProvider:
                 ) is None:
                     due.append(symbol)
             for offset in range(0, len(due), batch_size):
-                self._refresh_batch(due[offset:offset + batch_size], timeframe, limit)
+                self._refresh_batch(due[offset:offset + batch_size], timeframe, target_limit)
+        self._metrics["cold_start_seconds"] = round(time.monotonic() - started, 4)
 
     def prepare_macro_scan(self, symbols: Sequence[str]) -> None:
         refresh_seconds = int(os.getenv("YFINANCE_MACRO_CACHE_SEC", "7200"))
@@ -126,6 +153,7 @@ class YFinanceProvider:
         tickers = tuple(self.yahoo_symbol(symbol) for symbol in symbols)
         interval, period = self.INTERVALS[timeframe]
         try:
+            self._metrics["downloads"] += 1
             frame = self._download_batch(tickers, interval, period)
         except Exception as exc:
             LOG.warning("Yahoo batch unavailable interval=%s assets=%s error=%s", interval, len(symbols), exc)
@@ -133,19 +161,22 @@ class YFinanceProvider:
         for symbol, ticker in zip(symbols, tickers):
             try:
                 selected = _select_ticker_frame(frame, ticker, len(tickers))
-                candles = self._normalize_frame(symbol, timeframe, selected)
-                minimum_valid = 200 if limit >= 200 else max(1, min(limit, 2))
+                source_limit = max(H1_FOR_H4_HISTORY, REQUIRED_HISTORY[Timeframe.H1]) if timeframe == Timeframe.H1 and limit >= REQUIRED_HISTORY[Timeframe.H1] else limit
+                candles = self._normalize_frame(symbol, timeframe, selected, required_rows=source_limit)
+                minimum_valid = _minimum_valid(source_limit)
                 if len(candles) < minimum_valid:
                     LOG.warning("Yahoo sanitized history insufficient symbol=%s timeframe=%s valid=%s required=%s", symbol, timeframe.value, len(candles), minimum_valid)
                     continue
                 if timeframe == Timeframe.H1:
-                    hourly_limit = max(limit * 4 + 8, limit)
+                    hourly_limit = source_limit
                     hourly = tuple(candles[-hourly_limit:])
                     self._write_cache(symbol, Timeframe.H1, hourly_limit, hourly)
-                    self._write_cache(symbol, Timeframe.H1, limit, tuple(hourly[-limit:]))
-                    h4 = _aggregate(hourly, Timeframe.H4, 4)[-limit:]
-                    if h4:
-                        self._write_cache(symbol, Timeframe.H4, limit, tuple(h4))
+                    h1_limit = limit if limit < REQUIRED_HISTORY[Timeframe.H1] else REQUIRED_HISTORY[Timeframe.H1]
+                    self._write_cache(symbol, Timeframe.H1, h1_limit, tuple(hourly[-h1_limit:]))
+                    h4_limit = limit if limit < REQUIRED_HISTORY[Timeframe.H4] else REQUIRED_HISTORY[Timeframe.H4]
+                    h4 = _aggregate(hourly, Timeframe.H4, 4)[-h4_limit:]
+                    if len(h4) >= _minimum_valid(h4_limit):
+                        self._write_cache(symbol, Timeframe.H4, h4_limit, tuple(h4))
                 else:
                     self._write_cache(symbol, timeframe, limit, tuple(candles[-limit:]))
             except Exception as exc:
@@ -159,25 +190,38 @@ class YFinanceProvider:
 
     def _download(self, ticker: str, interval: str, period: str):
         import yfinance as yf
-        self._metrics["downloads"] += 1
         return yf.download(ticker, interval=interval, period=period, progress=False, auto_adjust=False, threads=False)
 
     def _download_batch(self, tickers: Sequence[str], interval: str, period: str):
         import yfinance as yf
-        self._metrics["downloads"] += 1
         return yf.download(
             list(tickers), interval=interval, period=period, progress=False,
             auto_adjust=False, threads=False, group_by="column",
         )
 
-    def _normalize_frame(self, symbol: str, timeframe: Timeframe, frame) -> tuple[Candle, ...]:
+    def _normalize_frame(
+        self, symbol: str, timeframe: Timeframe, frame, *, required_rows: int | None = None,
+    ) -> tuple[Candle, ...]:
         if frame is None or getattr(frame, "empty", True):
             raise MarketDataUnavailable(f"Yahoo Finance returned no data for {symbol} {timeframe.value}.")
         if hasattr(frame.columns, "levels"):
             frame.columns = frame.columns.get_level_values(0)
+        raw_rows = len(frame.index)
+        ohlc_columns = tuple(column for column in ("Open", "High", "Low", "Close") if column in frame.columns)
+        if len(ohlc_columns) != 4:
+            raise MarketDataUnavailable(f"Yahoo Finance response omitted OHLC columns for {symbol} {timeframe.value}.")
+        market_missing_mask = frame.loc[:, ohlc_columns].isna().all(axis=1)
+        market_missing = int(market_missing_mask.sum())
+        frame = frame.loc[~market_missing_mask].sort_index(kind="stable")
+        duplicate_rows = int(frame.index.duplicated(keep="last").sum())
+        frame = frame.loc[~frame.index.duplicated(keep="last")]
+        if required_rows:
+            # Yahoo's shared batch index can be enormous.  Keep a generous
+            # safety window, then retain only the requested completed history.
+            frame = frame.tail(max(required_rows * 2 + 32, required_rows + 128))
         now = datetime.now(UTC)
         raw = []
-        repaired = dropped = 0
+        repaired, invalid_dropped = 0, duplicate_rows
         seen_timestamps = set()
         duration = timedelta(seconds=self.SECONDS[timeframe])
         for index, row in frame.iterrows():
@@ -189,27 +233,36 @@ class YFinanceProvider:
                     timestamp = timestamp.replace(tzinfo=UTC)
                 timestamp = timestamp.astimezone(UTC)
             except (AttributeError, OverflowError, TypeError, ValueError):
-                dropped += 1
+                invalid_dropped += 1
                 continue
             if timestamp + duration > now:
                 continue
             if timestamp in seen_timestamps:
-                dropped += 1
+                invalid_dropped += 1
                 continue
             sanitized = _sanitize_yahoo_row(row)
             if sanitized is None:
-                dropped += 1
+                invalid_dropped += 1
                 continue
             open_price, high, low, close, volume, was_repaired = sanitized
             repaired += int(was_repaired)
             seen_timestamps.add(timestamp)
             raw.append({"timestamp": timestamp, "open": open_price, "high": high, "low": low, "close": close, "volume": volume, "completed": True})
-        stats = YFinanceSanitizeStats(symbol, timeframe, len(frame.index), repaired, dropped, len(raw))
+        if required_rows:
+            raw = raw[-required_rows:]
+        stats = YFinanceSanitizeStats(symbol, timeframe, raw_rows, market_missing, repaired, invalid_dropped, len(raw))
         self._sanitize_stats[(symbol, timeframe)] = stats
-        if repaired or dropped:
-            LOG.warning(
-                "YF_SANITIZE | symbol=%s | timeframe=%s | raw_rows=%s | repaired=%s | dropped=%s | valid_rows=%s",
-                symbol, timeframe.value, stats.raw_rows, repaired, dropped, stats.valid_rows,
+        self._metrics["raw_rows"] += raw_rows
+        self._metrics["market_missing_removed"] += market_missing
+        self._metrics["invalid_dropped"] += invalid_dropped
+        self._metrics["repaired"] += repaired
+        self._metrics["cleaned_valid_rows"] += len(raw)
+        invalid_ratio = invalid_dropped / max(1, len(frame.index))
+        log = LOG.warning if invalid_dropped >= 5 or invalid_ratio >= .02 else LOG.debug
+        if market_missing or repaired or invalid_dropped:
+            log(
+                "YF_SANITIZE | symbol=%s | timeframe=%s | raw=%s | market_missing=%s | repaired=%s | invalid_dropped=%s | valid=%s",
+                symbol, timeframe.value, raw_rows, market_missing, repaired, invalid_dropped, stats.valid_rows,
             )
         if not raw:
             raise MarketDataUnavailable(f"Yahoo Finance returned only live/incomplete candles for {symbol} {timeframe.value}.")
@@ -271,10 +324,17 @@ class YFinanceProvider:
         return MacroObservation(symbol, latest.close, change, datetime.now(UTC), "Yahoo Finance kapanmış günlük mumları")
 
     def reset_scan_metrics(self) -> None:
-        self._metrics = {"cache_hits": 0, "cache_misses": 0, "downloads": 0}
+        self._metrics = _empty_metrics()
 
-    def scan_metrics(self) -> Mapping[str, int]:
+    def scan_metrics(self) -> Mapping[str, int | float]:
         return dict(self._metrics)
+
+    def record_analyzer_rows(self, count_or_symbol, count: int | None = None) -> None:
+        effective = count_or_symbol if count is None else count
+        self._metrics["rows_passed_to_analyzer"] += max(0, int(effective))
+        self._metrics["max_rows_per_analyzer_series"] = max(
+            self._metrics["max_rows_per_analyzer_series"], max(0, int(effective)),
+        )
 
     def _write_cache(self, symbol: str, timeframe: Timeframe, limit: int, candles: tuple[Candle, ...]) -> None:
         now = datetime.now(UTC)
@@ -286,6 +346,7 @@ class YFinanceProvider:
                 "INSERT INTO yfinance_cache(symbol,timeframe,candle_limit,fetched_at,expires_at,payload) VALUES(?,?,?,?,?,?) ON CONFLICT(symbol,timeframe,candle_limit) DO UPDATE SET fetched_at=excluded.fetched_at,expires_at=excluded.expires_at,payload=excluded.payload",
                 (symbol, timeframe.value, limit, now.isoformat(), next_boundary.isoformat(), payload),
             )
+        self._metrics["rows_cached"] += len(candles)
 
     def _initialize(self) -> None:
         with closing(sqlite3.connect(self.cache_path)) as connection, connection:
@@ -309,6 +370,20 @@ def _aggregate(candles: Sequence[Candle], timeframe: Timeframe, size: int) -> tu
             continue
         result.append(Candle(boundary, group[0].open, max(item.high for item in group), min(item.low for item in group), group[-1].close, sum(item.volume or 0 for item in group)))
     return tuple(result)
+
+
+def _minimum_valid(limit: int) -> int:
+    return min(limit, 260) if limit >= 200 else max(1, min(limit, 2))
+
+
+def _empty_metrics() -> dict[str, int | float]:
+    return {
+        "cache_hits": 0, "cache_misses": 0, "downloads": 0,
+        "raw_rows": 0, "market_missing_removed": 0, "invalid_dropped": 0,
+        "repaired": 0, "cleaned_valid_rows": 0, "rows_cached": 0,
+        "rows_passed_to_analyzer": 0, "max_rows_per_analyzer_series": 0,
+        "cold_start_seconds": 0.0,
+    }
 
 
 def _select_ticker_frame(frame, ticker: str, ticker_count: int):

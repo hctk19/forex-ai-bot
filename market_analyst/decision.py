@@ -13,7 +13,10 @@ from .context import ContextAssessment
 from .contextual_evidence import CorrelationAssessment, SessionAssessment
 from .market_regime import RegimeAssessment
 from .market_structure import LiquiditySweep, MarketStructureAnalysis, StructureBias
-from .models import AnalysisReason, ConfidenceBreakdown, Decision, MarketAnalysis, MarketRegime, PriceZone, TradeIdea
+from .models import (
+    AnalysisReason, ConfidenceBreakdown, Decision, MarketAnalysis, MarketRegime,
+    PriceZone, SetupQuality, Timeframe, TradeIdea, WaitSeverity,
+)
 from .multi_timeframe import AlignmentState, MultiTimeframeTrend, TrendDirection
 from .news_macro import Direction, NewsMacroContext
 from .price_action import PriceActionAssessment
@@ -67,36 +70,52 @@ def decide(
     if execution.spread_state == SpreadState.UNACCEPTABLE or not execution.data_is_fresh or execution.score < 35:
         return _no_trade(symbol, created_at, breakdown, regime, negative, "Güvenilir bir manuel giriş için uygulama kalitesi yetersiz.", profile)
     if technical and technical.quality_score < 40:
-        return _wait(symbol, created_at, breakdown, regime, positive, negative, "Teknik kanıt kalitesi yetersiz.", profile)
+        return _wait(symbol, created_at, breakdown, regime, positive, negative, "Teknik kanıt kalitesi yetersiz.", profile, WaitSeverity.NOT_READY)
     if adx.serious_contradiction and breakdown.technical < 55:
-        return _wait(symbol, created_at, breakdown, regime, positive, negative, adx.rationale, profile)
-    if trend.state in {AlignmentState.MIXED, AlignmentState.INSUFFICIENT_DATA}:
-        return _wait(symbol, created_at, breakdown, regime, positive, negative, "Çoklu zaman dilimi trend uyumunun oluşması beklenmeli.", profile)
-    if regime.regime.value in {"compression", "manipulation", "unknown"}:
-        return _wait(symbol, created_at, breakdown, regime, positive, negative, "Teyitli kapanış ve yapı doğrulaması beklenmeli.", profile)
+        return _wait(symbol, created_at, breakdown, regime, positive, negative, adx.rationale, profile, WaitSeverity.HARD_BLOCK)
+    if trend.state == AlignmentState.INSUFFICIENT_DATA:
+        return _wait(symbol, created_at, breakdown, regime, positive, negative, "Çoklu zaman dilimi trend uyumunun oluşması beklenmeli.", profile, WaitSeverity.NOT_READY)
+    if trend.state == AlignmentState.MIXED and not _intraday_aligned(trend, direction):
+        return _wait(symbol, created_at, breakdown, regime, positive, negative, "Çoklu zaman dilimi trend uyumunun oluşması beklenmeli.", profile, WaitSeverity.SOFT_CONFLICT)
+    if regime.regime == MarketRegime.MANIPULATION:
+        return _no_trade(symbol, created_at, breakdown, regime, negative, "Manipülasyon rejiminde yeni giriş için risk kabul edilemez.", profile)
+    if regime.regime.value in {"compression", "unknown"}:
+        return _wait(symbol, created_at, breakdown, regime, positive, negative, "Teyitli kapanış ve yapı doğrulaması beklenmeli.", profile, WaitSeverity.NOT_READY)
     if direction is None:
-        return _wait(symbol, created_at, breakdown, regime, positive, negative, "Trend ve piyasa yapısı yönsel bir avantaj sunmuyor.", profile)
+        severity = WaitSeverity.HARD_BLOCK if _strong_structure_contradiction(trend, structure) else WaitSeverity.NOT_READY
+        return _wait(symbol, created_at, breakdown, regime, positive, negative, "Trend ve piyasa yapısı yönsel bir avantaj sunmuyor.", profile, severity)
     evidence_direction = EvidenceDirection.BULLISH if direction == TrendDirection.BULLISH else EvidenceDirection.BEARISH
     if technical and technical.dominant_direction not in {EvidenceDirection.NEUTRAL, evidence_direction} and technical.quality_score >= 55:
-        return _wait(symbol, created_at, breakdown, regime, positive, negative, "Teknik göstergeler trend ve piyasa yapısıyla belirgin biçimde çelişiyor.", profile)
+        return _wait(symbol, created_at, breakdown, regime, positive, negative, "Teknik göstergeler trend ve piyasa yapısıyla belirgin biçimde çelişiyor.", profile, WaitSeverity.HARD_BLOCK)
     if price_action:
         supporting = price_action.bullish_score if direction == TrendDirection.BULLISH else price_action.bearish_score
         opposing = price_action.bearish_score if direction == TrendDirection.BULLISH else price_action.bullish_score
         if opposing > supporting + 15:
-            return _wait(symbol, created_at, breakdown, regime, positive, negative, "Fiyat hareketi kanıtları önerilen yönle çelişiyor.", profile)
+            return _wait(symbol, created_at, breakdown, regime, positive, negative, "Fiyat hareketi kanıtları önerilen yönle çelişiyor.", profile, WaitSeverity.HARD_BLOCK)
     news_direction, news_strength = _news_macro_direction(news_macro)
     news_expected = Direction.BULLISH if direction == TrendDirection.BULLISH else Direction.BEARISH
     if news_direction not in {Direction.NEUTRAL, Direction.UNKNOWN, news_expected} and news_strength >= 35:
-        return _wait(symbol, created_at, breakdown, regime, positive, negative, "Haber ve makro kanıtlar teknik yönle belirgin biçimde çelişiyor.", profile)
+        return _wait(symbol, created_at, breakdown, regime, positive, negative, "Haber ve makro kanıtlar teknik yönle belirgin biçimde çelişiyor.", profile, WaitSeverity.SOFT_CONFLICT)
     if news_macro and "beklemek" in news_macro.narrative.lower():
-        return _wait(symbol, created_at, breakdown, regime, positive, negative, news_macro.narrative, profile)
+        return _wait(symbol, created_at, breakdown, regime, positive, negative, news_macro.narrative, profile, WaitSeverity.NOT_READY)
     if correlation and correlation.direction not in {EvidenceDirection.NEUTRAL, evidence_direction} and correlation.score >= 70:
-        return _wait(symbol, created_at, breakdown, regime, positive, negative, "Varlık kataloğundaki korelasyon kanıtları kurulumla belirgin biçimde çelişiyor.", profile)
+        return _wait(symbol, created_at, breakdown, regime, positive, negative, "Varlık kataloğundaki korelasyon kanıtları kurulumla belirgin biçimde çelişiyor.", profile, WaitSeverity.SOFT_CONFLICT)
     if _is_chase(direction, technical, price_action, structure.zones, price):
-        return _wait(symbol, created_at, breakdown, regime, positive, negative, "Kurulum yönsel olarak güçlü ancak karşıt bölge yakınında fazla uzamış; fiyat kovalanmamalı.", profile)
+        return _wait(symbol, created_at, breakdown, regime, positive, negative, "Kurulum yönsel olarak güçlü ancak karşıt bölge yakınında fazla uzamış; fiyat kovalanmamalı.", profile, WaitSeverity.HARD_BLOCK)
     idea = _trade_idea(direction, price, structure.zones, technical.atr if technical else 0, profile.minimum_rr if profile else 1.5)
     if idea is None:
-        return _wait(symbol, created_at, breakdown, regime, positive, negative, "Savunulabilir bir destek/direnç geçersizlik seviyesi bulunmuyor.", profile)
+        return _wait(symbol, created_at, breakdown, regime, positive, negative, "Savunulabilir bir destek/direnç geçersizlik seviyesi bulunmuyor.", profile, WaitSeverity.HARD_BLOCK)
+    quality = classify_setup_quality(
+        direction=direction, trend=trend, structure=structure, regime=regime,
+        execution=execution, technical=technical, price_action=price_action,
+        correlation=correlation, adx=adx,
+    )
+    if quality == SetupQuality.B:
+        return _wait(
+            symbol, created_at, breakdown, regime, positive, negative,
+            "Kurulum oluşuyor ancak A/A+ işlem kalitesi için ek teyit gerekiyor.",
+            profile, WaitSeverity.NOT_READY, quality,
+        )
     decision = Decision.BUY if direction == TrendDirection.BULLISH else Decision.SELL
     confidence = _overall_confidence(breakdown, regime.confidence, profile.confidence_weights if profile else None)
     if news_direction == news_expected and news_strength:
@@ -107,6 +126,7 @@ def decide(
         tuple(positive), tuple(negative),
         invalidation_conditions=("Fiyat, piyasa yapısı ve ATR ile belirlenen geçersizlik seviyesinin ötesinde kapanır.",),
         zones=tuple(structure.zones), trade_idea=idea, data_quality_notes=tuple(execution.notes),
+        setup_quality=quality,
     )
 
 
@@ -236,11 +256,78 @@ def _reasons(trend, structure, regime, context, execution, technical=None, price
 
 
 def _direction(trend, structure):
-    if trend.direction == TrendDirection.BULLISH and structure.bias == StructureBias.BULLISH:
+    intraday = _intraday_setup_direction(trend)
+    candidate = intraday or trend.direction
+    if candidate == TrendDirection.BULLISH and structure.bias == StructureBias.BULLISH:
         return TrendDirection.BULLISH
-    if trend.direction == TrendDirection.BEARISH and structure.bias == StructureBias.BEARISH:
+    if candidate == TrendDirection.BEARISH and structure.bias == StructureBias.BEARISH:
         return TrendDirection.BEARISH
     return None
+
+
+def _intraday_setup_direction(trend) -> TrendDirection | None:
+    assessments = trend.assessments
+    primary = assessments.get(Timeframe.H1)
+    if primary is None or primary.direction not in {TrendDirection.BULLISH, TrendDirection.BEARISH}:
+        return None
+    secondary = [assessments.get(item) for item in (Timeframe.M15, Timeframe.M5)]
+    matching = sum(item is not None and item.direction == primary.direction for item in secondary)
+    opposing = sum(
+        item is not None and item.direction in {TrendDirection.BULLISH, TrendDirection.BEARISH}
+        and item.direction != primary.direction for item in secondary
+    )
+    return primary.direction if matching >= 1 and opposing <= 1 else None
+
+
+def _intraday_aligned(trend, direction) -> bool:
+    return direction is not None and _intraday_setup_direction(trend) == direction
+
+
+def _strong_structure_contradiction(trend, structure) -> bool:
+    return (
+        trend.direction == TrendDirection.BULLISH and structure.bias == StructureBias.BEARISH
+    ) or (
+        trend.direction == TrendDirection.BEARISH and structure.bias == StructureBias.BULLISH
+    )
+
+
+def classify_setup_quality(
+    *, direction, trend, structure, regime, execution, technical=None,
+    price_action=None, correlation=None, adx=None,
+) -> SetupQuality:
+    """Classify confluence without a daily quota or a single confidence cutoff."""
+    if direction not in {TrendDirection.BULLISH, TrendDirection.BEARISH}:
+        return SetupQuality.B
+    expected = EvidenceDirection.BULLISH if direction == TrendDirection.BULLISH else EvidenceDirection.BEARISH
+    confirmations = 1  # Directional structure is required before this function.
+    contradictions = 0
+    if trend.state in {AlignmentState.ALIGNED_BULLISH, AlignmentState.ALIGNED_BEARISH} or _intraday_aligned(trend, direction):
+        confirmations += 1
+    if technical:
+        if technical.dominant_direction == expected and technical.quality_score >= 55:
+            confirmations += 1
+        elif technical.dominant_direction not in {EvidenceDirection.NEUTRAL, expected}:
+            contradictions += 1
+    if price_action:
+        supporting = price_action.bullish_score if direction == TrendDirection.BULLISH else price_action.bearish_score
+        opposing = price_action.bearish_score if direction == TrendDirection.BULLISH else price_action.bullish_score
+        if supporting >= opposing and supporting >= 25:
+            confirmations += 1
+        elif opposing > supporting + 10:
+            contradictions += 1
+    if adx and adx.confirmation:
+        confirmations += 1
+    if regime.regime in {MarketRegime.STRONG_TREND, MarketRegime.BREAKOUT, MarketRegime.EXPANSION}:
+        confirmations += 1
+    if execution.data_is_fresh and execution.score >= 55 and execution.spread_state != SpreadState.UNACCEPTABLE:
+        confirmations += 1
+    if correlation and correlation.direction not in {EvidenceDirection.NEUTRAL, expected}:
+        contradictions += 1
+    if confirmations >= 6 and contradictions == 0:
+        return SetupQuality.A_PLUS
+    if confirmations >= 4 and contradictions <= 1:
+        return SetupQuality.A
+    return SetupQuality.B
 
 
 def _trade_idea(direction, price, zones: Sequence[PriceZone], atr: float, minimum_rr: float):
@@ -302,9 +389,23 @@ def _is_chase(direction, technical, price_action, zones, price):
     return (rsi <= 28 and near) or bool(price_action and price_action.premium_discount == "discount" and rsi <= 25)
 
 
-def _wait(symbol, created_at, breakdown, regime, positive, negative, condition, profile=None):
-    return MarketAnalysis(symbol, created_at, Decision.WAIT, _overall_confidence(breakdown, regime.confidence, profile.confidence_weights if profile else None), regime.regime, breakdown, f"WAIT: {condition}", tuple(positive), tuple(negative), waiting_conditions=(condition,))
+def _wait(
+    symbol, created_at, breakdown, regime, positive, negative, condition,
+    profile=None, severity=WaitSeverity.NOT_READY, quality=SetupQuality.B,
+):
+    return MarketAnalysis(
+        symbol, created_at, Decision.WAIT,
+        _overall_confidence(breakdown, regime.confidence, profile.confidence_weights if profile else None),
+        regime.regime, breakdown, f"WAIT: {condition}", tuple(positive), tuple(negative),
+        waiting_conditions=(condition,), setup_quality=quality, wait_severity=severity,
+    )
 
 
 def _no_trade(symbol, created_at, breakdown, regime, negative, condition, profile=None):
-    return MarketAnalysis(symbol, created_at, Decision.NO_TRADE, _overall_confidence(breakdown, regime.confidence, profile.confidence_weights if profile else None), regime.regime, breakdown, f"NO TRADE: {condition}", reasons_against=tuple(negative), invalidation_conditions=(condition,))
+    return MarketAnalysis(
+        symbol, created_at, Decision.NO_TRADE,
+        _overall_confidence(breakdown, regime.confidence, profile.confidence_weights if profile else None),
+        regime.regime, breakdown, f"NO TRADE: {condition}", reasons_against=tuple(negative),
+        invalidation_conditions=(condition,), setup_quality=SetupQuality.B,
+        wait_severity=WaitSeverity.HARD_BLOCK,
+    )

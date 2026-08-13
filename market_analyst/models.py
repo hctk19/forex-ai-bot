@@ -23,6 +23,18 @@ class Decision(str, Enum):
     NO_TRADE = "NO_TRADE"
 
 
+class SetupQuality(str, Enum):
+    A_PLUS = "A+"
+    A = "A"
+    B = "B"
+
+
+class WaitSeverity(str, Enum):
+    HARD_BLOCK = "HARD_BLOCK"
+    SOFT_CONFLICT = "SOFT_CONFLICT"
+    NOT_READY = "NOT_READY"
+
+
 class Timeframe(str, Enum):
     WEEKLY = "1w"
     DAILY = "1d"
@@ -174,6 +186,8 @@ class MarketAnalysis:
     zones: Sequence[PriceZone] = field(default_factory=tuple)
     trade_idea: TradeIdea | None = None
     data_quality_notes: Sequence[str] = field(default_factory=tuple)
+    setup_quality: SetupQuality = SetupQuality.B
+    wait_severity: WaitSeverity | None = None
 
     def __post_init__(self) -> None:
         if not self.asset:

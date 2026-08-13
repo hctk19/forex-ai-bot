@@ -15,6 +15,7 @@ from .decision import ExecutionQuality
 from .market_data import CandleSeries, MarketDataUnavailable, MultiTimeframeData, normalize_candles
 from .models import MarketAnalysis, Timeframe
 from .reporting import render_telegram_analysis
+from .yfinance_provider import REQUIRED_HISTORY, YFinanceProvider
 
 
 TIMEFRAME_INTERVALS: Mapping[Timeframe, str] = {
@@ -89,18 +90,34 @@ def build_provider_snapshot(
     series = {}
     for timeframe in timeframes:
         try:
+            requested_limit = analysis_history_limit(provider, symbol, timeframe, limit)
             kwargs = {"minimum_refresh_seconds": refresh_seconds[timeframe]} if refresh_seconds and timeframe in refresh_seconds else {}
-            candles = tuple(provider.get_completed_candles(symbol, timeframe, limit, **kwargs))
+            candles = tuple(provider.get_completed_candles(symbol, timeframe, requested_limit, **kwargs))[-requested_limit:]
         except MarketDataUnavailable:
             raise
         except Exception as exc:
             raise MarketDataUnavailable(f"{symbol} {timeframe.value} data unavailable: {exc}") from exc
         if candles:
+            if len(candles) > requested_limit:
+                raise AssertionError(f"Analyzer candle bound exceeded for {symbol} {timeframe.value}.")
+            if hasattr(provider, "record_analyzer_rows"):
+                provider.record_analyzer_rows(symbol, len(candles))
             series[timeframe] = CandleSeries(symbol, timeframe, candles, provider.__class__.__name__, fetched_at)
     missing = [timeframe.value for timeframe in timeframes if timeframe not in series]
     if missing:
         raise MarketDataUnavailable(f"{symbol} incomplete snapshot; missing {', '.join(missing)}")
     return MultiTimeframeData(symbol, series, fetched_at)
+
+
+def analysis_history_limit(provider, symbol: str, timeframe: Timeframe, default: int = 260) -> int:
+    """Bound Yahoo analyzer history while preserving explicit test/custom limits."""
+    if default != 260:
+        return default
+    if isinstance(provider, YFinanceProvider):
+        return REQUIRED_HISTORY[timeframe]
+    if hasattr(provider, "provider_name") and provider.provider_name(symbol) == "yfinance":
+        return REQUIRED_HISTORY[timeframe]
+    return default
 
 
 def rank_cached_candidates(symbols: Sequence[str], provider, *, limit: int = 260) -> tuple[PrescanCandidate, ...]:
