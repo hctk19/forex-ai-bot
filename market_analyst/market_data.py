@@ -68,7 +68,7 @@ class TwelveDataV2Provider:
         Timeframe.WEEKLY: "1week", Timeframe.DAILY: "1day", Timeframe.H4: "4h",
         Timeframe.H1: "1h", Timeframe.M15: "15min", Timeframe.M5: "5min",
     }
-    DAILY_RESAMPLED_WEEKLY_SYMBOLS = frozenset({"XBR/USD", "XPT/USD", "XPD/USD"})
+    DAILY_RESAMPLED_WEEKLY_SYMBOLS = frozenset({"XAG/USD", "XBR/USD", "XPT/USD", "XPD/USD"})
 
     _request_lock = threading.Lock()
     _state_lock = threading.Lock()
@@ -84,9 +84,9 @@ class TwelveDataV2Provider:
         Timeframe.M5: ("TWELVEDATA_CACHE_TTL_5M_SEC", 300),
     }
 
-    def __init__(self, api_key: str | None = None, *, timeout: int = 20, cache_path: str | Path | None = None) -> None:
+    def __init__(self, api_key: str | None = None, *, timeout: int | None = None, cache_path: str | Path | None = None) -> None:
         self.api_key = api_key or os.getenv("TWELVE_KEY", "").strip()
-        self.timeout = timeout
+        self.timeout = max(1, int(timeout if timeout is not None else os.getenv("TWELVEDATA_HTTP_TIMEOUT_SEC", "20")))
         self.request_delay = max(0.0, float(os.getenv("TWELVEDATA_REQUEST_DELAY_SEC", "10")))
         self.max_retries = max(0, int(os.getenv("TWELVEDATA_MAX_RETRIES", "3")))
         self.backoff_base = max(0.0, float(os.getenv("TWELVEDATA_BACKOFF_BASE_SEC", "2")))
@@ -214,7 +214,9 @@ class TwelveDataV2Provider:
                     self._set_next_request_time()
                     if exc.code == 404:
                         raise TwelveDataUnavailable(
-                            f"TWELVEDATA_SYMBOL_NOT_FOUND_OR_INTERVAL_UNSUPPORTED | endpoint={endpoint} | status=404"
+                            "TWELVEDATA_SYMBOL_NOT_FOUND_OR_INTERVAL_UNSUPPORTED | "
+                            f"endpoint={endpoint} | symbol={params.get('symbol', 'unknown')} | "
+                            f"interval={params.get('interval', 'n/a')} | status=404"
                         ) from None
                     if exc.code != 429:
                         raise
@@ -223,7 +225,7 @@ class TwelveDataV2Provider:
                     if retry < self.max_retries:
                         LOG.warning("TwelveData rate limited | retry=%s | wait=%.2fs", retry + 1, wait)
                         self._set_global_cooldown(wait)
-                        time.sleep(wait)
+                        self._sleep("TWELVEDATA_RETRY_BACKOFF", wait)
                         self._clear_elapsed_cooldown()
                         continue
                     cooldown = max(wait, self.provider_cooldown)
@@ -245,7 +247,12 @@ class TwelveDataV2Provider:
         with self.__class__._state_lock:
             wait = max(0.0, self.__class__._next_request_at - time.monotonic())
         if wait:
-            time.sleep(wait)
+            self._sleep("TWELVEDATA_REQUEST_PACING", wait)
+
+    @staticmethod
+    def _sleep(reason: str, seconds: float) -> None:
+        LOG.info("SLEEP | reason=%s | seconds=%.2f", reason, seconds)
+        time.sleep(seconds)
 
     def _set_next_request_time(self) -> None:
         with self.__class__._state_lock:

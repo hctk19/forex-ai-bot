@@ -40,7 +40,7 @@ def main() -> None:
         scan_once(provider=provider)
         if once:
             return
-        time.sleep(interval)
+        _sleep("SCAN_INTERVAL", interval)
 
 
 def scan_once(
@@ -48,6 +48,7 @@ def scan_once(
     semantic_interpreter=_DEFAULT_INTERPRETER, semantic_cache_path=None,
 ) -> dict[str, int]:
     """Run provider -> technical -> semantic news/macro -> decision -> delivery."""
+    full_scan_started = time.monotonic()
     provider = provider or HybridMarketDataProvider()
     if hasattr(provider, "reset_scan_metrics"):
         provider.reset_scan_metrics()
@@ -56,6 +57,7 @@ def scan_once(
     if isinstance(provider, HybridMarketDataProvider):
         refresh_policies = {profile.symbol: _refresh_policy(profile, provider, scan_started_at) for profile in profiles}
         provider.prepare_scan(refresh_policies)
+    news_macro_started = time.monotonic()
     calendar = tuple(calendar) if calendar is not None else _calendar_events()
     articles = tuple(articles) if articles is not None else _source_articles()
     observations = tuple(observations) if observations is not None else _macro_observations(provider)
@@ -64,7 +66,7 @@ def scan_once(
     state_dir.mkdir(parents=True, exist_ok=True)
     database_path = state_dir / "market_analyst.db"
     memory = AnalysisMemory(database_path)
-    cooldown = PersistentCooldown(database_path, int(os.getenv("ALERT_COOLDOWN_MINUTES", "60")))
+    cooldown = PersistentCooldown(database_path, int(os.getenv("SYMBOL_SIGNAL_COOLDOWN_MINUTES", "60")))
     counts = {"BUY": 0, "SELL": 0, "WAIT": 0, "NO_TRADE": 0, "DATA_UNAVAILABLE": 0, "COLD": 0, "COOLDOWN": 0, "ERROR": 0}
     quality_counts = {"A+": 0, "A": 0, "B": 0}
     unavailable_causes: dict[str, str] = {}
@@ -73,7 +75,13 @@ def scan_once(
     semantic_batch = PersistentSemanticNewsCache(
         semantic_cache_path or database_path, interpreter, global_assets,
     ).interpret(articles)
+    LOG.info("SCAN_STAGE | stage=news_macro | seconds=%.4f", time.monotonic() - news_macro_started)
+    twelvedata_seconds = 0.0
+    analysis_seconds = 0.0
     for profile in profiles:
+        data_started = time.monotonic()
+        data_finished = False
+        analysis_started = None
         try:
             now = datetime.now(UTC)
             refresh_seconds = _refresh_policy(profile, provider, now)
@@ -81,6 +89,11 @@ def scan_once(
                 profile.symbol, provider, timeframes=getattr(profile, "preferred_timeframes", tuple(DEEP_REFRESH_SECONDS["WARM"])),
                 refresh_seconds=refresh_seconds,
             )
+            data_elapsed = time.monotonic() - data_started
+            data_finished = True
+            if hasattr(provider, "provider_name") and provider.provider_name(profile.symbol) == "twelvedata":
+                twelvedata_seconds += data_elapsed
+            analysis_started = time.monotonic()
             _update_pending_signals(memory, profile.symbol, snapshot, now)
             market_state = _market_state(snapshot)
             news_macro = intelligence.build(
@@ -97,11 +110,6 @@ def scan_once(
             )
             analysis = _apply_data_freshness_gate(analysis, profile, provider, snapshot, now)
             if analysis.decision.value in {"BUY", "SELL"}:
-                if not cooldown.allows(profile.symbol, analysis.decision.value, now=now):
-                    counts[analysis.decision.value] += 1
-                    counts["COOLDOWN"] += 1
-                    LOG.info("cooldown_active symbol=%s decision=%s", profile.symbol, analysis.decision.value)
-                    continue
                 execution = provider.execution_quality(snapshot, allow_http=True)
                 analysis = analyze_market(
                     snapshot, created_at=now, events=events, news=news, macro_factors=macro,
@@ -112,10 +120,19 @@ def scan_once(
             counts[analysis.decision.value] += 1
             LOG.info(json.dumps({"symbol": profile.symbol, "decision": analysis.decision.value, "confidence": analysis.confidence, "news_macro": news_macro.narrative}))
             if analysis.decision.value in {"BUY", "SELL"}:
+                cooldown_status = cooldown.status(profile.symbol, now=now)
+                if not cooldown_status.allowed:
+                    counts["COOLDOWN"] += 1
+                    LOG.info(
+                        "SIGNAL_COOLDOWN | symbol=%s | candidate=%s | last_alert=%s | remaining_seconds=%s | action=BLOCK_TELEGRAM",
+                        profile.symbol, analysis.decision.value, cooldown_status.last_direction,
+                        cooldown_status.remaining_seconds,
+                    )
+                    continue
                 analysis_id = memory.record(analysis)
                 memory.register_pending_signal(analysis_id, analysis)
-                cooldown.mark_sent(profile.symbol, analysis.decision.value, now=now)
                 _notify(render_telegram_analysis(analysis))
+                cooldown.mark_sent(profile.symbol, analysis.decision.value, now=now)
         except MarketDataUnavailable as exc:
             counts["DATA_UNAVAILABLE"] += 1
             cause = _data_unavailable_cause(exc)
@@ -124,6 +141,17 @@ def scan_once(
         except Exception as exc:
             counts["ERROR"] += 1
             LOG.exception("scan_error symbol=%s error=%s", profile.symbol, exc)
+        finally:
+            if not data_finished and hasattr(provider, "provider_name"):
+                try:
+                    if provider.provider_name(profile.symbol) == "twelvedata":
+                        twelvedata_seconds += time.monotonic() - data_started
+                except Exception:
+                    pass
+            if analysis_started is not None:
+                analysis_seconds += time.monotonic() - analysis_started
+    LOG.info("SCAN_STAGE | stage=twelvedata | seconds=%.4f", twelvedata_seconds)
+    LOG.info("SCAN_STAGE | stage=analysis | seconds=%.4f", analysis_seconds)
     _log_market_data_summary(provider)
     metrics = semantic_batch.metrics
     LOG.info(
@@ -142,7 +170,13 @@ def scan_once(
     _log_realized_winrates(memory)
     if unavailable_causes:
         LOG.info("DATA_UNAVAILABLE_ROOT_CAUSES | %s", json.dumps(unavailable_causes, ensure_ascii=False, sort_keys=True))
+    LOG.info("SCAN_STAGE | stage=full_scan | seconds=%.4f", time.monotonic() - full_scan_started)
     return counts
+
+
+def _sleep(reason: str, seconds: float) -> None:
+    LOG.info("SLEEP | reason=%s | seconds=%s", reason, seconds)
+    time.sleep(seconds)
 
 
 def _log_realized_winrates(memory: AnalysisMemory) -> None:
@@ -258,10 +292,12 @@ def _log_market_data_summary(provider) -> None:
     )
     if "yfinance_downloads" in metrics:
         LOG.info(
-            "YF_BATCH | downloads=%s | raw_rows=%s | market_missing_removed=%s | repaired=%s | invalid_dropped=%s | rows_cached=%s | max_rows_per_series=%s | seconds=%s",
-            metrics["yfinance_downloads"], metrics.get("yfinance_raw_rows", 0), metrics.get("yfinance_market_missing_removed", 0),
-            metrics.get("yfinance_repaired", 0), metrics.get("yfinance_invalid_dropped", 0), metrics.get("yfinance_rows_cached", 0),
-            metrics.get("yfinance_max_rows_per_analyzer_series", 0), metrics.get("yfinance_cold_start_seconds", 0),
+            "YF_BATCH | downloads=%s | batches=%s | batch_size=%s | workers=%s | raw_rows=%s | market_missing_removed=%s | repaired=%s | invalid_dropped=%s | max_rows_cached=%s | max_rows_to_analyzer=%s | seconds=%s",
+            metrics["yfinance_downloads"], metrics.get("yfinance_batches", 0), metrics.get("yfinance_batch_size", 0),
+            metrics.get("yfinance_max_workers", 0), metrics.get("yfinance_raw_rows", 0), metrics.get("yfinance_market_missing_removed", 0),
+            metrics.get("yfinance_repaired", 0), metrics.get("yfinance_invalid_dropped", 0),
+            metrics.get("yfinance_max_rows_cached", 0), metrics.get("yfinance_max_rows_per_analyzer_series", 0),
+            metrics.get("yfinance_cold_start_seconds", 0),
         )
     LOG.info(
         "TD_BUDGET | used=%s | remaining=%s | operational_remaining=%s",

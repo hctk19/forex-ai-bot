@@ -20,10 +20,13 @@ class TwelveDataInstrument:
     catalogue_status: str = "available"
 
 
-_RESAMPLED_INTERVALS = ("1day→1week", "1day", "4h", "1h", "15min", "5min")
+_RESAMPLED_INTERVALS = ("1day->1week", "1day", "4h", "1h", "15min", "5min")
 TWELVEDATA_INSTRUMENTS = {
     "XAU/USD": TwelveDataInstrument("XAU/USD"),
-    "XAG/USD": TwelveDataInstrument("XAG/USD"),
+    # The catalogue symbol is valid. Production's first native 1week request
+    # returned 404, so Weekly is deterministically built from supported daily
+    # candles while all requested intraday intervals remain native.
+    "XAG/USD": TwelveDataInstrument("XAG/USD", weekly_source="daily_resampled", supported_intervals=_RESAMPLED_INTERVALS),
     "WTI": TwelveDataInstrument("WTI"),
     "BRENT": TwelveDataInstrument("XBR/USD", weekly_source="daily_resampled", supported_intervals=_RESAMPLED_INTERVALS),
     # Twelve Data's daily-updated /commodities catalogue contains no Natural
@@ -124,6 +127,10 @@ class HybridMarketDataProvider:
         return {
             **td,
             "yfinance_downloads": yf["downloads"],
+            "yfinance_batches": yf["batches"],
+            "yfinance_batch_size": yf["batch_size"],
+            "yfinance_max_workers": yf["max_workers"],
+            "yfinance_max_batch_tickers": yf["max_batch_tickers"],
             "yfinance_cache_hits": yf["cache_hits"],
             "yfinance_cache_misses": yf["cache_misses"],
             "yfinance_raw_rows": yf["raw_rows"],
@@ -132,9 +139,15 @@ class HybridMarketDataProvider:
             "yfinance_repaired": yf["repaired"],
             "yfinance_cleaned_valid_rows": yf["cleaned_valid_rows"],
             "yfinance_rows_cached": yf["rows_cached"],
+            "yfinance_max_rows_cached": yf["max_rows_cached"],
             "yfinance_rows_passed_to_analyzer": yf["rows_passed_to_analyzer"],
             "yfinance_max_rows_per_analyzer_series": yf["max_rows_per_analyzer_series"],
             "yfinance_cold_start_seconds": yf["cold_start_seconds"],
+            "yfinance_weekly_seconds": yf["yfinance_weekly_seconds"],
+            "yfinance_daily_seconds": yf["yfinance_daily_seconds"],
+            "yfinance_h1_seconds": yf["yfinance_h1_seconds"],
+            "yfinance_m15_seconds": yf["yfinance_m15_seconds"],
+            "yfinance_m5_seconds": yf["yfinance_m5_seconds"],
         }
 
     def budget_snapshot(self):
