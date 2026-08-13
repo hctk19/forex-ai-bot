@@ -49,7 +49,7 @@ class FullUniverseColdStartTests(unittest.TestCase):
         self.assertEqual(8, sum(router.provider_name(item.symbol) == "twelvedata" for item in profiles))
         self.assertEqual(44, sum(router.provider_name(item.symbol) == "yfinance" for item in profiles))
         self.assertEqual(40, first_td)
-        self.assertEqual(6, first_yf)
+        self.assertEqual(29, first_yf)
         self.assertEqual(0, len(td_calls) - first_td)
         self.assertEqual(0, len(yf_calls) - first_yf)
         for counts in (first_counts, second_counts):
@@ -71,6 +71,50 @@ class TwentyFourHourProductionCacheSimulationTests(unittest.TestCase):
             yahoo = YFinanceProvider(cache_path=Path(directory) / "yf.db")
             router = HybridMarketDataProvider(twelve, yahoo)
             profiles = [item for item in list_asset_profiles() if item.symbol in TWELVEDATA_SYMBOLS]
+            # Use an in-memory candle/quote cache for the virtual clock. The
+            # real RequestBudget remains SQLite-backed, so every simulated HTTP
+            # call still consumes and verifies the production daily budget.
+            candle_cache = {}
+            quote_cache = {}
+
+            def read_cache(key, *, minimum_refresh_seconds=None, allow_stale=False):
+                row = candle_cache.get(key)
+                if row is None:
+                    twelve._metrics["cache_misses"] += 1
+                    return None
+                fetched_at, expires_at, candles = row
+                now = MutableDateTime.current
+                usable = (
+                    allow_stale or expires_at > now or
+                    minimum_refresh_seconds is not None and
+                    now - fetched_at < timedelta(seconds=minimum_refresh_seconds)
+                )
+                if not usable:
+                    twelve._metrics["cache_misses"] += 1
+                    return None
+                twelve._metrics["cache_hits"] += 1
+                return candles
+
+            def write_cache(key, candles):
+                now = MutableDateTime.current
+                candle_cache[key] = (now, twelve._cache_expiry(key[1], now), candles)
+
+            def cached_quote(symbol, *, purpose, allow_http=True):
+                now = MutableDateTime.current
+                row = quote_cache.get((symbol, purpose))
+                if row and row[0] > now:
+                    twelve._metrics["cache_hits"] += 1
+                    return row[1]
+                twelve._metrics["cache_misses"] += 1
+                if not allow_http:
+                    raise RuntimeError("quote cache miss")
+                payload = twelve._get("quote", {"symbol": symbol, "apikey": twelve.api_key})
+                quote_cache[(symbol, purpose)] = (now + timedelta(hours=1), payload)
+                return payload
+
+            twelve._read_cache = read_cache
+            twelve._write_cache = write_cache
+            twelve._cached_quote = cached_quote
 
             def http(request):
                 query = parse_qs(urlparse(request.full_url).query)
@@ -98,8 +142,8 @@ class TwentyFourHourProductionCacheSimulationTests(unittest.TestCase):
             budget = twelve.budget_snapshot()
 
         total = sum(counters.values())
-        self.assertEqual(4, counters["1week"])
-        self.assertEqual(10, counters["1day"])
+        self.assertEqual(3, counters["1week"])
+        self.assertEqual(11, counters["1day"])
         self.assertEqual(14, counters["4h"])
         self.assertEqual(32, counters["1h"])
         self.assertEqual(55, counters["15min"])

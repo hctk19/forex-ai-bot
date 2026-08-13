@@ -50,6 +50,37 @@ def test_excessive_invalid_ratio_can_emit_warning(caplog):
     assert "invalid_dropped=30" in warnings[0]
 
 
+def test_weekly_minor_invalid_row_with_large_usable_history_is_not_warning(caplog):
+    count = 523
+    end = datetime.now(UTC) - timedelta(days=2)
+    index = pd.DatetimeIndex([end - timedelta(weeks=count - 1 - item) for item in range(count)])
+    values = [100 + item * .01 for item in range(count)]
+    frame = pd.DataFrame({
+        "Open": values, "High": [item + .1 for item in values],
+        "Low": [item - .1 for item in values], "Close": values,
+        "Volume": [0] * count,
+    }, index=index)
+    frame.iloc[100, frame.columns.get_loc("Close")] = float("inf")
+
+    with TemporaryDirectory(dir=Path.cwd()) as directory:
+        provider = YFinanceProvider(cache_path=Path(directory) / "yf.db")
+        with caplog.at_level("DEBUG", logger="market_analyst.yfinance"):
+            candles = provider._normalize_frame(
+                "EUR/USD", Timeframe.WEEKLY, frame, required_rows=260,
+            )
+        stats = provider.sanitize_stats("EUR/USD", Timeframe.WEEKLY)
+
+    assert len(candles) == 260
+    assert stats.raw_rows == 523
+    assert stats.valid_before_tail == 521
+    assert stats.valid_rows == 260
+    assert stats.invalid_dropped == 1
+    assert not [record for record in caplog.records if record.levelno >= 30]
+    message = next(record.message for record in caplog.records if "YF_SANITIZE" in record.message)
+    assert "valid_before_tail=521" in message
+    assert "valid_retained=260" in message
+
+
 def test_yfinance_scan_emits_one_aggregate_info_log(caplog):
     metrics = {
         "http_requests": 0, "cache_hits": 0, "cache_misses": 0, "429_count": 0,
@@ -69,7 +100,7 @@ def test_yfinance_scan_emits_one_aggregate_info_log(caplog):
         _log_market_data_summary(provider)
     logs = [record.message for record in caplog.records if record.message.startswith("YF_BATCH")]
     assert len(logs) == 1
-    assert "max_rows_per_series=400" in logs[0]
+    assert "max_rows_to_analyzer=400" in logs[0]
 
 
 @pytest.mark.parametrize("internal,api_symbol", (
@@ -99,6 +130,40 @@ def test_copper_uses_validated_hg1_native_symbol():
     assert TWELVEDATA_SYMBOLS["COPPER"] == "HG1"
     assert TWELVEDATA_INSTRUMENTS["COPPER"].weekly_source == "native"
     assert "XCU/USD" not in TWELVEDATA_SYMBOLS.values()
+
+
+def test_xag_exact_requests_use_daily_weekly_fallback_and_native_lower_timeframes():
+    with TemporaryDirectory(dir=Path.cwd()) as directory:
+        TwelveDataV2Provider.reset_global_state_for_tests()
+        with patch.dict("os.environ", {"TWELVEDATA_REQUEST_DELAY_SEC": "0"}):
+            provider = TwelveDataV2Provider("mock", cache_path=Path(directory) / "xag.db")
+        calls = []
+
+        def http(request):
+            query = parse_qs(urlparse(request.full_url).query)
+            symbol, interval = query["symbol"][0], query["interval"][0]
+            outputsize = int(query["outputsize"][0])
+            calls.append((symbol, interval, outputsize))
+            return {"values": _interval_rows(outputsize, interval)}
+
+        provider._perform_http_request = http
+        for timeframe in (
+            Timeframe.WEEKLY, Timeframe.DAILY, Timeframe.H4,
+            Timeframe.H1, Timeframe.M15, Timeframe.M5,
+        ):
+            candles = provider.get_completed_candles("XAG/USD", timeframe, 2)
+            assert len(candles) == 2
+
+    assert TWELVEDATA_SYMBOLS["XAG/USD"] == "XAG/USD"
+    assert TWELVEDATA_INSTRUMENTS["XAG/USD"].weekly_source == "daily_resampled"
+    assert calls == [
+        ("XAG/USD", "1day", 31),
+        ("XAG/USD", "1day", 3),
+        ("XAG/USD", "4h", 3),
+        ("XAG/USD", "1h", 3),
+        ("XAG/USD", "15min", 3),
+        ("XAG/USD", "5min", 3),
+    ]
 
 
 def test_natgas_absence_is_controlled_before_twelvedata_http():
@@ -172,3 +237,20 @@ def _daily_rows(count):
             "low": str(price - 1), "close": str(price + .5), "volume": "0",
         })
     return values
+
+
+def _interval_rows(count, interval):
+    now = datetime.now(UTC).replace(second=0, microsecond=0)
+    step = {
+        "1day": timedelta(days=1), "4h": timedelta(hours=4),
+        "1h": timedelta(hours=1), "15min": timedelta(minutes=15),
+        "5min": timedelta(minutes=5),
+    }[interval]
+    return [
+        {
+            "datetime": (now - step * index).strftime("%Y-%m-%d %H:%M:%S"),
+            "open": str(100 + index), "high": str(101 + index),
+            "low": str(99 + index), "close": str(100.5 + index), "volume": "0",
+        }
+        for index in range(count)
+    ]

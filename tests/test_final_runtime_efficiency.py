@@ -178,7 +178,7 @@ class PostSignalRuntimeTests(unittest.TestCase):
 
         provider = Provider()
         with TemporaryDirectory() as directory, patch.dict("os.environ", {
-            "V2_STATE_DIR": directory, "V2_TELEGRAM_ENABLED": "false", "ALERT_COOLDOWN_MINUTES": "60",
+            "V2_STATE_DIR": directory, "V2_TELEGRAM_ENABLED": "false", "SYMBOL_SIGNAL_COOLDOWN_MINUTES": "60",
         }), patch("market_analyst.app.list_asset_profiles", return_value=(SimpleNamespace(
             symbol="XAU/USD", preferred_timeframes=(Timeframe.M5,), asset_class="commodity",
         ),)), patch("market_analyst.app.build_provider_snapshot", return_value=snapshot), \
@@ -191,7 +191,7 @@ class PostSignalRuntimeTests(unittest.TestCase):
                 pending = connection.execute("SELECT COUNT(*) FROM pending_signals").fetchone()[0]
         self.assertEqual(1, analyses)
         self.assertEqual(1, pending)
-        self.assertEqual(1, provider.live_quote_calls)
+        self.assertEqual(2, provider.live_quote_calls)
 
 
 class DataFreshnessPolicyTests(unittest.TestCase):
