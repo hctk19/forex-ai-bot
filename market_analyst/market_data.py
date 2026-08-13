@@ -86,7 +86,7 @@ class TwelveDataV2Provider:
     def __init__(self, api_key: str | None = None, *, timeout: int = 20, cache_path: str | Path | None = None) -> None:
         self.api_key = api_key or os.getenv("TWELVE_KEY", "").strip()
         self.timeout = timeout
-        self.request_delay = max(0.0, float(os.getenv("TWELVEDATA_REQUEST_DELAY_SEC", "8")))
+        self.request_delay = max(0.0, float(os.getenv("TWELVEDATA_REQUEST_DELAY_SEC", "10")))
         self.max_retries = max(0, int(os.getenv("TWELVEDATA_MAX_RETRIES", "3")))
         self.backoff_base = max(0.0, float(os.getenv("TWELVEDATA_BACKOFF_BASE_SEC", "2")))
         self.provider_cooldown = max(0.0, float(os.getenv("TWELVEDATA_PROVIDER_COOLDOWN_SEC", "60")))

@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
+from math import isfinite
 from typing import Mapping, Sequence
 
 from .assets import AssetProfile
@@ -184,17 +185,27 @@ def _adx_state_name(state: AdxState) -> str:
 
 
 def _confidence(trend, structure, context, execution, technical=None, price_action=None, volatility=None, correlation=None, session=None, adx=None):
-    technical_score = technical.quality_score if technical else (80 if structure.bias != StructureBias.NEUTRAL else 45)
+    technical_score = _finite_score(technical.quality_score if technical else (80 if structure.bias != StructureBias.NEUTRAL else 45))
     if adx:
         technical_score = min(100, max(0, technical_score + adx.adjustment))
     liquidity = 85 if structure.liquidity_sweep != LiquiditySweep.NONE else 55
-    trend_score = trend.alignment_score if trend.state not in {AlignmentState.MIXED, AlignmentState.INSUFFICIENT_DATA} else 35
-    structure_score = price_action.confirmation_score if price_action else (75 if structure.bias not in {StructureBias.NEUTRAL, StructureBias.INSUFFICIENT_DATA} else 40)
+    trend_score = _finite_score(trend.alignment_score) if trend.state not in {AlignmentState.MIXED, AlignmentState.INSUFFICIENT_DATA} else 35
+    structure_score = _finite_score(price_action.confirmation_score) if price_action else (75 if structure.bias not in {StructureBias.NEUTRAL, StructureBias.INSUFFICIENT_DATA} else 40)
     return ConfidenceBreakdown(
-        technical_score, context.macro_score, context.news_score, liquidity, trend_score, execution.score,
-        structure_score, volatility.quality_score if volatility else 50,
-        correlation.score if correlation else 50, session.liquidity_quality if session else 50,
+        technical_score, _finite_score(context.macro_score), _finite_score(context.news_score), liquidity, trend_score, _finite_score(execution.score),
+        structure_score, _finite_score(volatility.quality_score) if volatility else 50,
+        _finite_score(correlation.score) if correlation else 50, _finite_score(session.liquidity_quality) if session else 50,
     )
+
+
+def _finite_score(value, fallback: int = 0) -> int:
+    try:
+        numeric = float(value)
+    except (OverflowError, TypeError, ValueError):
+        return fallback
+    if not isfinite(numeric):
+        return fallback
+    return max(0, min(100, round(numeric)))
 
 
 def _reasons(trend, structure, regime, context, execution, technical=None, price_action=None, volatility=None, correlation=None, session=None, adx=None):
@@ -265,8 +276,18 @@ def _news_macro_direction(context):
 
 def _overall_confidence(breakdown, regime_score, weights: Mapping[str, float] | None = None):
     values, weights = breakdown.as_dict(), weights or {}
-    numerator = sum(value * float(weights.get(name, 1.0)) for name, value in values.items()) + regime_score
-    denominator = sum(float(weights.get(name, 1.0)) for name in values) + 1
+    safe = {
+        name: float(value) for name, value in values.items()
+        if isinstance(value, (int, float)) and isfinite(float(value))
+    }
+    safe_regime = float(regime_score) if isinstance(regime_score, (int, float)) and isfinite(float(regime_score)) else 0.0
+    safe_weights = {
+        name: float(weights.get(name, 1.0))
+        for name in safe
+        if isfinite(float(weights.get(name, 1.0))) and float(weights.get(name, 1.0)) > 0
+    }
+    numerator = sum(safe[name] * safe_weights.get(name, 1.0) for name in safe) + safe_regime
+    denominator = sum(safe_weights.get(name, 1.0) for name in safe) + 1
     return max(0, min(100, round(numerator / denominator)))
 
 

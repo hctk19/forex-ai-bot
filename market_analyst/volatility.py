@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from math import isfinite
 from statistics import mean, median
 from typing import Sequence
 
@@ -27,12 +28,16 @@ class VolatilityAssessment:
 def analyze_volatility(candles: Sequence[Candle], *, high_impact_news: bool = False, sensitive_asset: bool = False) -> VolatilityAssessment:
     if len(candles) < 60:
         return VolatilityAssessment(0, 0, "unknown", False, False, False, False, False, False, 0, ("Volatilite analizi için en az 60 kapanmış mum gerekir.",))
+    if not all(_finite_candle(candle) for candle in candles):
+        return VolatilityAssessment(0, 0, "unknown", False, False, False, False, False, True, 0, ("Geçersiz veya sonlu olmayan OHLC verisi nedeniyle volatilite hesaplanamadı.",))
     true_ranges = _true_ranges(candles)
     atr_series = [mean(true_ranges[index - 13:index + 1]) for index in range(13, len(true_ranges))]
     atr = atr_series[-1]
     percentile = round(sum(value <= atr for value in atr_series[-100:]) / len(atr_series[-100:]) * 100)
     recent, baseline = mean(true_ranges[-5:]), median(true_ranges[-60:-5])
     ratio = recent / baseline if baseline else 1
+    if not all(isfinite(value) for value in (*true_ranges, *atr_series, atr, recent, baseline, ratio)):
+        return VolatilityAssessment(0, 0, "unknown", False, False, False, False, False, True, 0, ("Volatilite hesaplaması sonlu bir sonuç üretmedi.",))
     compression = ratio < .65
     expansion = ratio > 1.6
     squeeze = mean(atr_series[-5:]) < mean(atr_series[-30:-5]) * .7
@@ -61,3 +66,10 @@ def _true_ranges(candles: Sequence[Candle]) -> list[float]:
     for prior, current in zip(candles, candles[1:]):
         result.append(max(current.high - current.low, abs(current.high - prior.close), abs(current.low - prior.close)))
     return result
+
+
+def _finite_candle(candle: Candle) -> bool:
+    try:
+        return all(isfinite(float(value)) and 0 < float(value) < 1e100 for value in (candle.open, candle.high, candle.low, candle.close))
+    except (AttributeError, OverflowError, TypeError, ValueError):
+        return False

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from math import isfinite
 from typing import Sequence
 
 from .market_structure import LiquiditySweep, MarketStructureAnalysis, StructureBias
@@ -42,6 +43,18 @@ def classify_market_regime(
             regime=MarketRegime.UNKNOWN,
             confidence=0,
             rationale=("Volatilite rejimi analizi için en az 30 kapanmış mum gerekir.",),
+        )
+    try:
+        finite_prices = all(
+            isfinite(float(value)) and 0 < float(value) < 1e100
+            for candle in candles for value in (candle.open, candle.high, candle.low, candle.close)
+        )
+    except (AttributeError, OverflowError, TypeError, ValueError):
+        finite_prices = False
+    if not finite_prices:
+        return RegimeAssessment(
+            MarketRegime.UNKNOWN, 0,
+            ("Yeterli ve geçerli teknik veri bulunamadığı için piyasa rejimi sınıflandırılamadı.",),
         )
 
     ranges = [candle.high - candle.low for candle in candles]

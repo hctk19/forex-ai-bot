@@ -10,6 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
+from math import isfinite
 from typing import Mapping, Sequence
 
 
@@ -58,11 +59,14 @@ class Candle:
     volume: float | None = None
 
     def __post_init__(self) -> None:
+        prices = (self.open, self.high, self.low, self.close)
+        if not all(isfinite(value) and value > 0 for value in prices):
+            raise ValueError("Candle OHLC values must be finite and positive.")
         if self.high < max(self.open, self.close, self.low):
             raise ValueError("Candle high cannot be below open, close, or low.")
         if self.low > min(self.open, self.close, self.high):
             raise ValueError("Candle low cannot be above open, close, or high.")
-        if self.volume is not None and self.volume < 0:
+        if self.volume is not None and (not isfinite(self.volume) or self.volume < 0):
             raise ValueError("Candle volume cannot be negative.")
 
 

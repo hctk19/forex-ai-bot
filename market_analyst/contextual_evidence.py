@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
+from math import isfinite
 from typing import Sequence
 
 from .assets import AssetProfile
@@ -30,7 +31,10 @@ class SessionAssessment:
 
 
 def assess_correlations(profile: AssetProfile, observations: Sequence[MacroObservation]) -> CorrelationAssessment:
-    latest = {item.symbol.upper(): item for item in observations}
+    latest = {
+        item.symbol.upper(): item for item in observations
+        if isfinite(item.value) and isfinite(item.change_percent)
+    }
     bullish = bearish = 0
     confirmations, contradictions = [], []
     for rule in profile.correlation_rules:

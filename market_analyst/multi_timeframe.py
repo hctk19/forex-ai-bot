@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
+from math import isfinite
 from typing import Mapping, Sequence
 
 from .market_data import MultiTimeframeData
@@ -115,7 +116,12 @@ def analyze_multi_timeframe(data: MultiTimeframeData) -> MultiTimeframeTrend:
 
 
 def _analyze_timeframe(timeframe: Timeframe, candles: Sequence[object]) -> TimeframeTrend:
-    closes = [candle.close for candle in candles]
+    try:
+        closes = [float(candle.close) for candle in candles]
+    except (AttributeError, OverflowError, TypeError, ValueError):
+        closes = []
+    if closes and not all(isfinite(value) and value > 0 for value in closes):
+        return _invalid_timeframe(timeframe, closes[-1] if isfinite(closes[-1]) else None)
     if len(closes) < _SLOW_PERIOD:
         return TimeframeTrend(
             timeframe=timeframe,
@@ -131,6 +137,8 @@ def _analyze_timeframe(timeframe: Timeframe, candles: Sequence[object]) -> Timef
     slow_ema = _ema(closes, _SLOW_PERIOD)
     close = closes[-1]
     spread = abs(fast_ema - slow_ema) / close if close else 0
+    if not all(isfinite(value) for value in (fast_ema, slow_ema, spread)):
+        return _invalid_timeframe(timeframe, close)
     strength = min(100, round(spread * 10_000))
 
     if fast_ema > slow_ema and close >= fast_ema:
@@ -151,6 +159,13 @@ def _analyze_timeframe(timeframe: Timeframe, candles: Sequence[object]) -> Timef
         fast_ema=fast_ema,
         slow_ema=slow_ema,
         rationale=rationale,
+    )
+
+
+def _invalid_timeframe(timeframe: Timeframe, close: float | None) -> TimeframeTrend:
+    return TimeframeTrend(
+        timeframe, TrendDirection.INSUFFICIENT_DATA, 0, close, None, None,
+        "Yeterli ve geçerli teknik veri bulunamadı.",
     )
 
 

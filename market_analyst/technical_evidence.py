@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
-from math import sqrt
+from math import isfinite, sqrt
 from statistics import mean
 from typing import Sequence
 
@@ -59,7 +59,9 @@ class TechnicalAssessment:
 
 def analyze_technical(candles: Sequence[Candle]) -> TechnicalAssessment:
     if len(candles) < 200:
-        return TechnicalAssessment((), 0, 0, 0, 0, 0, 0, 0, 0, AdxState.WEAK_FLAT, (f"EMA200 için 200 kapanmış mum gerekir; mevcut mum sayısı {len(candles)}.",))
+        return _unavailable_assessment(f"EMA200 için 200 kapanmış mum gerekir; mevcut mum sayısı {len(candles)}.")
+    if not all(_finite_candle(candle) for candle in candles):
+        return _unavailable_assessment("Yeterli ve geçerli teknik veri bulunamadı.")
     closes = [item.close for item in candles]
     highs = [item.high for item in candles]
     lows = [item.low for item in candles]
@@ -89,6 +91,15 @@ def analyze_technical(candles: Sequence[Candle]) -> TechnicalAssessment:
     baseline_atr = mean(_true_ranges(candles)[-60:-10])
     volatility_ratio = recent_atr / baseline_atr if baseline_atr else 1
 
+    calculated = (
+        ema20, ema50, ema200, rsi, macd_line, macd_signal, prior_histogram, histogram,
+        bb_mid, deviation, bb_upper, bb_lower, atr, atr_percent, adx, adx_previous,
+        adx_slope, momentum, body_ratio, upper_wick, lower_wick, recent_atr,
+        baseline_atr, volatility_ratio,
+    )
+    if not all(isfinite(value) for value in calculated):
+        return _unavailable_assessment("Teknik göstergeler sonlu değerlerle hesaplanamadı; veri yetersiz kabul edildi.")
+
     evidence = [
         _ema_evidence("EMA20", closes[-1], ema20),
         _ema_evidence("EMA50", closes[-1], ema50),
@@ -113,6 +124,17 @@ def analyze_technical(candles: Sequence[Candle]) -> TechnicalAssessment:
     quality = min(100, round(55 + agreement * 35))
     rationale = tuple(item.rationale for item in evidence if item.strength >= 35 and item.name != "ADX14")
     return TechnicalAssessment(tuple(evidence), bullish_score, bearish_score, quality, atr, atr_percent, adx, adx_previous, adx_slope, adx_state, rationale)
+
+
+def _unavailable_assessment(reason: str) -> TechnicalAssessment:
+    return TechnicalAssessment((), 0, 0, 0, 0, 0, 0, 0, 0, AdxState.WEAK_FLAT, (reason,))
+
+
+def _finite_candle(candle: Candle) -> bool:
+    try:
+        return all(isfinite(float(value)) and 0 < float(value) < 1e100 for value in (candle.open, candle.high, candle.low, candle.close))
+    except (AttributeError, OverflowError, TypeError, ValueError):
+        return False
 
 
 def _ema(values: Sequence[float], period: int) -> float:

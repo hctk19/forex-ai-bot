@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import sqlite3
 from contextlib import closing
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Mapping, Sequence
@@ -17,6 +19,16 @@ from .models import Candle, Timeframe
 
 
 LOG = logging.getLogger("market_analyst.yfinance")
+
+
+@dataclass(frozen=True)
+class YFinanceSanitizeStats:
+    symbol: str
+    timeframe: Timeframe
+    raw_rows: int
+    repaired: int
+    dropped: int
+    valid_rows: int
 
 
 YFINANCE_SYMBOLS: Mapping[str, str] = {
@@ -57,13 +69,15 @@ class YFinanceProvider:
         self.cache_path = Path(cache_path) if cache_path else state_dir / "yfinance_cache.sqlite3"
         self.cache_path.parent.mkdir(parents=True, exist_ok=True)
         self._metrics = {"cache_hits": 0, "cache_misses": 0, "downloads": 0}
+        self._sanitize_stats: dict[tuple[str, Timeframe], YFinanceSanitizeStats] = {}
         self._initialize()
 
     def get_completed_candles(
         self, symbol: str, timeframe: Timeframe, limit: int, *, minimum_refresh_seconds: int | None = None,
     ) -> Sequence[Candle]:
+        minimum_valid = 200 if limit >= 200 else max(1, min(limit, 2))
         cached = self.cached_candles(symbol, timeframe, limit, allow_stale=False, minimum_refresh_seconds=minimum_refresh_seconds)
-        if cached is not None:
+        if cached is not None and len(cached) >= minimum_valid:
             return cached
         if timeframe == Timeframe.H4:
             hourly = self.get_completed_candles(symbol, Timeframe.H1, max(limit * 4 + 8, limit), minimum_refresh_seconds=minimum_refresh_seconds)
@@ -74,7 +88,7 @@ class YFinanceProvider:
             interval, period = self.INTERVALS[timeframe]
             frame = self._download(ticker, interval, period)
             candles = self._normalize_frame(symbol, timeframe, frame)[-limit:]
-        if not candles:
+        if len(candles) < minimum_valid:
             raise MarketDataUnavailable(f"{symbol} {timeframe.value} has no completed Yahoo Finance candles.")
         self._write_cache(symbol, timeframe, limit, tuple(candles))
         return tuple(candles)
@@ -120,6 +134,10 @@ class YFinanceProvider:
             try:
                 selected = _select_ticker_frame(frame, ticker, len(tickers))
                 candles = self._normalize_frame(symbol, timeframe, selected)
+                minimum_valid = 200 if limit >= 200 else max(1, min(limit, 2))
+                if len(candles) < minimum_valid:
+                    LOG.warning("Yahoo sanitized history insufficient symbol=%s timeframe=%s valid=%s required=%s", symbol, timeframe.value, len(candles), minimum_valid)
+                    continue
                 if timeframe == Timeframe.H1:
                     hourly_limit = max(limit * 4 + 8, limit)
                     hourly = tuple(candles[-hourly_limit:])
@@ -159,22 +177,46 @@ class YFinanceProvider:
             frame.columns = frame.columns.get_level_values(0)
         now = datetime.now(UTC)
         raw = []
+        repaired = dropped = 0
+        seen_timestamps = set()
         duration = timedelta(seconds=self.SECONDS[timeframe])
         for index, row in frame.iterrows():
-            timestamp = index.to_pydatetime() if hasattr(index, "to_pydatetime") else index
-            if timestamp.tzinfo is None:
-                timestamp = timestamp.replace(tzinfo=UTC)
-            timestamp = timestamp.astimezone(UTC)
+            try:
+                timestamp = index.to_pydatetime() if hasattr(index, "to_pydatetime") else index
+                if not isinstance(timestamp, datetime) or timestamp != timestamp:
+                    raise ValueError("invalid timestamp")
+                if timestamp.tzinfo is None:
+                    timestamp = timestamp.replace(tzinfo=UTC)
+                timestamp = timestamp.astimezone(UTC)
+            except (AttributeError, OverflowError, TypeError, ValueError):
+                dropped += 1
+                continue
             if timestamp + duration > now:
                 continue
-            raw.append({
-                "timestamp": timestamp, "open": _scalar(row["Open"]), "high": _scalar(row["High"]),
-                "low": _scalar(row["Low"]), "close": _scalar(row["Close"]),
-                "volume": _optional_scalar(row.get("Volume")), "completed": True,
-            })
+            if timestamp in seen_timestamps:
+                dropped += 1
+                continue
+            sanitized = _sanitize_yahoo_row(row)
+            if sanitized is None:
+                dropped += 1
+                continue
+            open_price, high, low, close, volume, was_repaired = sanitized
+            repaired += int(was_repaired)
+            seen_timestamps.add(timestamp)
+            raw.append({"timestamp": timestamp, "open": open_price, "high": high, "low": low, "close": close, "volume": volume, "completed": True})
+        stats = YFinanceSanitizeStats(symbol, timeframe, len(frame.index), repaired, dropped, len(raw))
+        self._sanitize_stats[(symbol, timeframe)] = stats
+        if repaired or dropped:
+            LOG.warning(
+                "YF_SANITIZE | symbol=%s | timeframe=%s | raw_rows=%s | repaired=%s | dropped=%s | valid_rows=%s",
+                symbol, timeframe.value, stats.raw_rows, repaired, dropped, stats.valid_rows,
+            )
         if not raw:
             raise MarketDataUnavailable(f"Yahoo Finance returned only live/incomplete candles for {symbol} {timeframe.value}.")
         return tuple(normalize_candles(raw, symbol=symbol, timeframe=timeframe, provider="yfinance").candles)
+
+    def sanitize_stats(self, symbol: str, timeframe: Timeframe) -> YFinanceSanitizeStats | None:
+        return self._sanitize_stats.get((symbol, timeframe))
 
     def cached_candles(
         self, symbol: str, timeframe: Timeframe, limit: int, *, allow_stale: bool = True,
@@ -297,3 +339,41 @@ def _optional_scalar(value) -> float | None:
         return _scalar(value)
     except (TypeError, ValueError):
         return None
+
+
+def _sanitize_yahoo_row(row):
+    """Return repaired finite OHLCV or None for an unsafe Yahoo row."""
+    try:
+        open_price = _scalar(row["Open"])
+        high = _scalar(row["High"])
+        low = _scalar(row["Low"])
+        close = _scalar(row["Close"])
+    except (KeyError, OverflowError, TypeError, ValueError):
+        return None
+    values = (open_price, high, low, close)
+    if not all(math.isfinite(value) and value > 0 for value in values):
+        return None
+    minimum, maximum = min(values), max(values)
+    max_ratio = max(1.01, float(os.getenv("YFINANCE_MAX_OHLC_RATIO", "10")))
+    if maximum / minimum > max_ratio:
+        return None
+    tolerance = max(0.0, float(os.getenv("YFINANCE_OHLC_REPAIR_TOLERANCE_RATIO", "0.001")))
+    expected_high = max(open_price, close)
+    expected_low = min(open_price, close)
+    repaired = False
+    if high < expected_high:
+        if (expected_high - high) / expected_high > tolerance:
+            return None
+        high = expected_high
+        repaired = True
+    if low > expected_low:
+        if (low - expected_low) / expected_low > tolerance:
+            return None
+        low = expected_low
+        repaired = True
+    if high < low or not all(math.isfinite(value) and value > 0 for value in (open_price, high, low, close)):
+        return None
+    volume = _optional_scalar(row.get("Volume"))
+    if volume is not None and (not math.isfinite(volume) or volume < 0):
+        volume = None
+    return open_price, high, low, close, volume, repaired
