@@ -14,7 +14,10 @@ from enum import Enum
 from pathlib import Path
 from typing import Mapping
 
-from .models import MarketAnalysis, SetupQuality, TradeAIReview, TradeAIVerdict
+from .models import (
+    MarketAnalysis, SetupQuality, TradeAIReview, TradeAIVerdict, TradeWebBias,
+    TradeWebResearch, TradeWebResearchStatus, TradeWebSourceItem, TradeWebStance,
+)
 
 
 LOG = logging.getLogger("market_analyst.trade_ai")
@@ -89,7 +92,7 @@ class OpenAITradeReviewer:
                 },
             )
             payload = json.loads(response.output_text)
-            review = _review_from_payload(payload, self.model)
+            review = _review_from_payload(payload, self.model, analysis.web_research)
             self._write_cache(fingerprint, review)
         except Exception as exc:
             LOG.warning(
@@ -162,6 +165,7 @@ class OpenAITradeReviewer:
                 model=payload["model"],
                 reviewed_at=datetime.fromisoformat(payload["reviewed_at"]),
                 available=bool(payload.get("available", True)),
+                web_research=_web_research_from_payload(payload.get("web_research")),
             )
         except (KeyError, TypeError, ValueError, json.JSONDecodeError):
             return None
@@ -224,6 +228,7 @@ def trade_review_snapshot(analysis: MarketAnalysis) -> dict[str, object]:
         "reasons_for": [asdict(item) for item in analysis.reasons_for],
         "reasons_against": [asdict(item) for item in analysis.reasons_against],
         "data_quality_notes": list(analysis.data_quality_notes),
+        "web_research": asdict(analysis.web_research) if analysis.web_research else None,
         "evidence_version": "trade-plan-v1",
     }
 
@@ -237,7 +242,11 @@ def build_trade_review_prompt(snapshot: Mapping[str, object]) -> str:
         "Be skeptical about unrealistic Entry/SL/TP distances. Check that targets are "
         "supported by supplied real zones and that SL reflects structural invalidation. "
         "Treat missing news as missing news, not neutral news. If evidence is insufficient, "
-        "return NO_OPINION. The deterministic engine owns every hard safety gate.\n\n"
+        "return NO_OPINION. Keep deterministic, RSS/calendar and web-research provenance separate. "
+        "Fresh, directly relevant, high-quality contradictory web evidence may justify REJECT, but a "
+        "single weak headline must not automatically override technicals. APPROVE is logically valid "
+        "only when levels_plausible and risk_acceptable are both true. The deterministic engine owns "
+        "every hard safety gate.\n\n"
         "Deterministic trade candidate JSON:\n"
         + json.dumps(snapshot, default=_json_default, ensure_ascii=False, sort_keys=True)
     )
@@ -248,7 +257,10 @@ def _fingerprint(snapshot: Mapping[str, object]) -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
-def _review_from_payload(payload: Mapping[str, object], model: str) -> TradeAIReview:
+def _review_from_payload(
+    payload: Mapping[str, object], model: str,
+    web_research: TradeWebResearch | None = None,
+) -> TradeAIReview:
     return TradeAIReview(
         verdict=TradeAIVerdict(str(payload["verdict"])),
         confidence=int(payload["confidence"]),
@@ -263,7 +275,30 @@ def _review_from_payload(payload: Mapping[str, object], model: str) -> TradeAIRe
         levels_plausible=bool(payload["levels_plausible"]),
         risk_acceptable=bool(payload["risk_acceptable"]),
         model=model, reviewed_at=datetime.now(UTC), available=True,
+        web_research=web_research,
     )
+
+
+def _web_research_from_payload(payload: object) -> TradeWebResearch | None:
+    if not isinstance(payload, Mapping):
+        return None
+    try:
+        sources = tuple(TradeWebSourceItem(
+            str(item["title"]), str(item["publisher"]), str(item["url"]),
+            datetime.fromisoformat(str(item["published_at"])) if item.get("published_at") else None,
+            str(item["relevance"]), TradeWebStance(str(item["stance"])),
+        ) for item in payload["source_items"])
+        return TradeWebResearch(
+            TradeWebResearchStatus(str(payload["status"])), str(payload["summary"]),
+            tuple(str(item) for item in payload["supports_trade"]),
+            tuple(str(item) for item in payload["contradicts_trade"]),
+            tuple(str(item) for item in payload["critical_risks"]),
+            tuple(str(item) for item in payload["upcoming_events"]), sources,
+            str(payload["freshness_assessment"]), TradeWebBias(str(payload["overall_web_bias"])),
+            int(payload["confidence"]), datetime.fromisoformat(str(payload["researched_at"])),
+        )
+    except (KeyError, TypeError, ValueError):
+        return None
 
 
 def _json_default(value):

@@ -41,6 +41,26 @@ class TradeAIVerdict(str, Enum):
     NO_OPINION = "NO_OPINION"
 
 
+class TradeWebResearchStatus(str, Enum):
+    RESEARCHED = "RESEARCHED"
+    NO_RELEVANT_CURRENT_INFO = "NO_RELEVANT_CURRENT_INFO"
+    UNAVAILABLE = "UNAVAILABLE"
+
+
+class TradeWebBias(str, Enum):
+    SUPPORTS = "SUPPORTS"
+    CONTRADICTS = "CONTRADICTS"
+    MIXED = "MIXED"
+    NEUTRAL = "NEUTRAL"
+    INSUFFICIENT = "INSUFFICIENT"
+
+
+class TradeWebStance(str, Enum):
+    SUPPORTS = "SUPPORTS"
+    CONTRADICTS = "CONTRADICTS"
+    NEUTRAL = "NEUTRAL"
+
+
 class Timeframe(str, Enum):
     WEEKLY = "1w"
     DAILY = "1d"
@@ -203,6 +223,43 @@ class TradePlanValidation:
 
 
 @dataclass(frozen=True)
+class TradeWebSourceItem:
+    title: str
+    publisher: str
+    url: str
+    published_at: datetime | None
+    relevance: str
+    stance: TradeWebStance
+
+    def __post_init__(self) -> None:
+        if not self.title.strip() or not self.publisher.strip() or not self.url.strip():
+            raise ValueError("Web research source requires title, publisher, and URL.")
+        if self.published_at is not None and self.published_at.tzinfo is None:
+            raise ValueError("Web research source timestamp must include a timezone when provided.")
+
+
+@dataclass(frozen=True)
+class TradeWebResearch:
+    status: TradeWebResearchStatus
+    summary: str
+    supports_trade: Sequence[str]
+    contradicts_trade: Sequence[str]
+    critical_risks: Sequence[str]
+    upcoming_events: Sequence[str]
+    source_items: Sequence[TradeWebSourceItem]
+    freshness_assessment: str
+    overall_web_bias: TradeWebBias
+    confidence: int
+    researched_at: datetime
+
+    def __post_init__(self) -> None:
+        if not 0 <= self.confidence <= 100:
+            raise ValueError("Web research confidence must be in the range 0..100.")
+        if self.researched_at.tzinfo is None:
+            raise ValueError("Web research timestamp must include a timezone.")
+
+
+@dataclass(frozen=True)
 class TradeAIReview:
     """Structured final AI opinion; it cannot modify direction or price levels."""
 
@@ -221,6 +278,7 @@ class TradeAIReview:
     model: str
     reviewed_at: datetime
     available: bool = True
+    web_research: TradeWebResearch | None = None
 
     def __post_init__(self) -> None:
         if not 0 <= self.confidence <= 100:
@@ -279,6 +337,7 @@ class MarketAnalysis:
     trade_plan_validation: TradePlanValidation | None = None
     ai_review: TradeAIReview | None = None
     review_context: Mapping[str, object] = field(default_factory=dict, compare=False)
+    web_research: TradeWebResearch | None = None
 
     def __post_init__(self) -> None:
         if not self.asset:

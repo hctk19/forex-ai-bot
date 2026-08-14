@@ -66,10 +66,18 @@ YFINANCE_SYMBOLS: Mapping[str, str] = {
     "CAD/CHF": "CADCHF=X",
     "GER40": "^GDAXI", "US30": "^DJI", "NAS100": "^NDX", "SPX500": "^GSPC",
     "UK100": "^FTSE", "JPN225": "^N225",
-    "FRA40": "^FCHI", "EU50": "^STOXX50E", "AUS200": "^AXJO", "HK50": "^HSI", "RUS2000": "^RUT",
+    "FRA40": "^FCHI", "EU50": "^STOXX50E", "AUS200": "^AXJO", "HK50": "^HSI",
     "USD/NOK": "NOK=X", "USD/SEK": "SEK=X", "EUR/SEK": "EURSEK=X",
     "BTC/USD": "BTC-USD", "ETH/USD": "ETH-USD",
     "DXY": "DX-Y.NYB", "US10Y": "^TNX", "VIX": "^VIX",
+}
+
+# Explicit final fallbacks for the five IG commodity routes.  These are
+# exchange-traded futures proxies and must never be presented as IG spot/CFD
+# pricing.
+YFINANCE_COMMODITY_PROXIES: Mapping[str, str] = {
+    "XAU/USD": "GC=F", "XAG/USD": "SI=F", "WTI": "CL=F",
+    "BRENT": "BZ=F", "NATGAS": "NG=F",
 }
 
 
@@ -279,7 +287,7 @@ class YFinanceProvider:
 
     def yahoo_symbol(self, symbol: str) -> str:
         try:
-            return YFINANCE_SYMBOLS[symbol]
+            return YFINANCE_SYMBOLS.get(symbol) or YFINANCE_COMMODITY_PROXIES[symbol]
         except KeyError as exc:
             raise MarketDataUnavailable(f"No Yahoo Finance catalogue mapping for {symbol}.") from exc
 
@@ -451,6 +459,8 @@ class YFinanceProvider:
         return ExecutionQuality(
             min(score, 70), None, fresh, notes,
             reference_price, reference_source,
+            provider="yfinance",
+            proxy_type="futures" if snapshot.symbol in YFINANCE_COMMODITY_PROXIES else None,
         )
 
     def macro_observation(self, symbol: str):

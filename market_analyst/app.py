@@ -16,10 +16,14 @@ from .context import CalendarEvent, MacroFactor, NewsItem, Sentiment
 from .cooldown import PersistentCooldown
 from .market_data import MarketDataUnavailable
 from .memory import AnalysisMemory
-from .models import AnalysisReason, Decision, SetupQuality, Timeframe, TradeAIVerdict, WaitSeverity
+from .models import (
+    AnalysisReason, Decision, SetupQuality, Timeframe, TradeAIVerdict,
+    TradeWebBias, TradeWebResearchStatus, WaitSeverity,
+)
 from .news_macro import (
     Direction, FinancialModelingPrepCalendarSource, IntradayMarketState, MacroObservation,
-    NewsMacroContext, NewsMacroIntelligence, OpenAISemanticInterpreter, RssNewsSource, SourceArticle,
+    NewsFetchMetrics, NewsHealthState, NewsMacroContext, NewsMacroIntelligence, NewsSourceBatch,
+    OpenAISemanticInterpreter, RssNewsSource, SourceArticle, configured_news_feeds,
 )
 from .reporting import render_telegram_analysis
 from .provider_router import HybridMarketDataProvider
@@ -27,10 +31,12 @@ from .runner import DEEP_REFRESH_SECONDS, analysis_history_limit, build_provider
 from .semantic_news_cache import PersistentSemanticNewsCache
 from .contextual_evidence import assess_session
 from .trade_ai import OpenAITradeReviewer
+from .web_research import OpenAITradeWebResearcher
 
 LOG = logging.getLogger("market_analyst")
 _DEFAULT_INTERPRETER = object()
 _DEFAULT_TRADE_REVIEWER = object()
+_DEFAULT_WEB_RESEARCHER = object()
 
 
 def main() -> None:
@@ -40,6 +46,8 @@ def main() -> None:
     _log_telegram_status()
     _log_ai_status()
     provider = HybridMarketDataProvider()
+    if hasattr(provider, "startup"):
+        provider.startup()
     while True:
         cycle_started = time.monotonic()
         scan_once(provider=provider)
@@ -56,6 +64,7 @@ def scan_once(
     *, provider=None, articles=None, calendar=None, observations=None,
     semantic_interpreter=_DEFAULT_INTERPRETER, semantic_cache_path=None,
     trade_reviewer=_DEFAULT_TRADE_REVIEWER,
+    web_researcher=_DEFAULT_WEB_RESEARCHER,
 ) -> dict[str, int]:
     """Run provider -> technical -> semantic news/macro -> decision -> delivery."""
     full_scan_started = time.monotonic()
@@ -69,7 +78,19 @@ def scan_once(
         provider.prepare_scan(refresh_policies)
     news_macro_started = time.monotonic()
     calendar = tuple(calendar) if calendar is not None else _calendar_events()
-    articles = tuple(articles) if articles is not None else _source_articles()
+    if articles is None:
+        news_batch = _source_articles_with_health(scan_started_at)
+        articles = tuple(news_batch.articles)
+    else:
+        articles = tuple(articles)
+        news_batch = NewsSourceBatch(
+            articles,
+            NewsHealthState.CURRENT_NEWS_FOUND if articles else NewsHealthState.NO_RELEVANT_NEWS,
+            NewsFetchMetrics(
+                articles_fetched=len(articles), articles_fresh=len(articles),
+                sources_total=1, sources_succeeded=1,
+            ),
+        )
     observations = tuple(observations) if observations is not None else _macro_observations(provider)
     intelligence = NewsMacroIntelligence()
     state_dir = Path(os.getenv("V2_STATE_DIR", "."))
@@ -81,12 +102,19 @@ def scan_once(
         "BUY": 0, "SELL": 0, "WAIT": 0, "NO_TRADE": 0,
         "DATA_UNAVAILABLE": 0, "COLD": 0, "COOLDOWN": 0, "ERROR": 0,
         "AI_REJECTED": 0, "AI_NO_OPINION": 0, "AI_REVIEW_UNAVAILABLE": 0,
+        "WEB_RESEARCH_UNAVAILABLE": 0,
     }
     quality_counts = {"A+": 0, "A": 0, "B": 0}
     unavailable_causes: dict[str, str] = {}
     interpreter = OpenAISemanticInterpreter() if semantic_interpreter is _DEFAULT_INTERPRETER else semantic_interpreter
     reviewer = OpenAITradeReviewer(database_path) if trade_reviewer is _DEFAULT_TRADE_REVIEWER else trade_reviewer
+    researcher = (
+        OpenAITradeWebResearcher(database_path)
+        if web_researcher is _DEFAULT_WEB_RESEARCHER and trade_reviewer is _DEFAULT_TRADE_REVIEWER
+        else None if web_researcher is _DEFAULT_WEB_RESEARCHER else web_researcher
+    )
     ai_required = os.getenv("AI_TRADE_REVIEW_REQUIRED", "true").lower() == "true"
+    web_required = os.getenv("AI_WEB_RESEARCH_REQUIRED", "true").lower() == "true"
     global_assets = tuple(profile.symbol for profile in profiles) + ("DXY", "US10Y", "VIX")
     semantic_batch = PersistentSemanticNewsCache(
         semantic_cache_path or database_path, interpreter, global_assets,
@@ -115,6 +143,7 @@ def scan_once(
             news_macro = intelligence.build(
                 profile.symbol, articles, calendar, observations, None,
                 now=now, market_state=market_state, assessments=semantic_batch.assessments,
+                source_health=news_batch.health, source_metrics=news_batch.metrics,
             )
             events, news, macro = _decision_context(news_macro)
             # The first pass is cache-only. A TwelveData quote is fetched only
@@ -139,6 +168,11 @@ def scan_once(
                 analysis.decision in {Decision.BUY, Decision.SELL}
                 and analysis.setup_quality in {SetupQuality.A, SetupQuality.A_PLUS}
             ):
+                web_research = None
+                if researcher is not None and researcher.should_research(analysis):
+                    web_result = researcher.research_candidate(analysis)
+                    web_research = web_result.research
+                    analysis = replace(analysis, web_research=web_research)
                 reviewed_candidate = analysis
                 review_result = reviewer.review_candidate(analysis)
                 review = review_result.review
@@ -147,9 +181,14 @@ def scan_once(
                     "AI_TRADE_REVIEW | symbol=%s | candidate=%s | quality=%s | "
                     "verdict=%s | confidence=%s | reason=%s",
                     profile.symbol, analysis.decision.value, analysis.setup_quality.value,
-                    review.verdict.value, review.confidence, review.decision_reason,
+                    review.verdict.value, review.confidence, _trade_review_log_reason(review, web_research),
                 )
-                block_code = _required_ai_block_code(review) if ai_required else None
+                block_code = (
+                    "WEB_RESEARCH_UNAVAILABLE"
+                    if web_required and web_research is not None
+                    and web_research.status == TradeWebResearchStatus.UNAVAILABLE
+                    else _ai_block_code(review, required=ai_required)
+                )
                 if block_code:
                     counts[block_code] += 1
                     memory.record_ai_review(
@@ -221,6 +260,15 @@ def scan_once(
         trade_metrics.get("rejected", 0), trade_metrics.get("no_opinion", 0),
         trade_metrics.get("unavailable", 0),
     )
+    web_metrics = researcher.metrics() if researcher is not None and hasattr(researcher, "metrics") else {}
+    LOG.info(
+        "WEB_RESEARCH | candidates=%s | cache_hits=%s | search_calls=%s | supportive=%s | "
+        "contradictory=%s | mixed=%s | no_relevant_info=%s | unavailable=%s",
+        web_metrics.get("candidates", 0), web_metrics.get("cache_hits", 0),
+        web_metrics.get("search_calls", 0), web_metrics.get("supportive", 0),
+        web_metrics.get("contradictory", 0), web_metrics.get("mixed", 0),
+        web_metrics.get("no_relevant_info", 0), web_metrics.get("unavailable", 0),
+    )
     LOG.info(json.dumps({"event": "scan_complete", "assets": len(profiles), **counts}))
     LOG.info(
         "SIGNAL_RATE | date=%s | BUY=%s | SELL=%s | actionable=%s | A_plus=%s | A=%s | B=%s",
@@ -246,14 +294,32 @@ def _next_scan_wait(interval_seconds: float, elapsed_seconds: float) -> float:
     return max(0.0, float(interval_seconds) - max(0.0, float(elapsed_seconds)))
 
 
-def _required_ai_block_code(review) -> str | None:
-    if not review.available:
-        return "AI_REVIEW_UNAVAILABLE"
+def _ai_block_code(review, *, required: bool) -> str | None:
     if review.verdict == TradeAIVerdict.REJECT:
         return "AI_REJECTED"
-    if review.verdict == TradeAIVerdict.NO_OPINION:
+    if review.verdict == TradeAIVerdict.APPROVE and (
+        not review.levels_plausible or not review.risk_acceptable
+    ):
+        return "AI_REJECTED"
+    if required and not review.available:
+        return "AI_REVIEW_UNAVAILABLE"
+    if required and review.verdict == TradeAIVerdict.NO_OPINION:
         return "AI_NO_OPINION"
     return None
+
+
+def _required_ai_block_code(review) -> str | None:
+    """Backward-compatible required-AI helper used by existing callers/tests."""
+    return _ai_block_code(review, required=True)
+
+
+def _trade_review_log_reason(review, web_research) -> str:
+    if (
+        review.verdict == TradeAIVerdict.REJECT and web_research is not None
+        and web_research.overall_web_bias == TradeWebBias.CONTRADICTS
+    ):
+        return "FRESH_WEB_EVIDENCE_CONTRADICTS"
+    return review.decision_reason
 
 
 def _ai_review_wait(analysis, code: str):
@@ -261,6 +327,7 @@ def _ai_review_wait(analysis, code: str):
         "AI_REJECTED": "AI_REJECTED: OpenAI son kontrolü deterministik işlem adayını reddetti.",
         "AI_NO_OPINION": "AI_NO_OPINION: OpenAI son kontrolü yeterli kanıtla görüş bildiremedi.",
         "AI_REVIEW_UNAVAILABLE": "AI_REVIEW_UNAVAILABLE: Zorunlu OpenAI son kontrolü tamamlanamadı.",
+        "WEB_RESEARCH_UNAVAILABLE": "WEB_RESEARCH_UNAVAILABLE: Zorunlu güncel web araştırması tamamlanamadı.",
     }[code]
     evidence = AnalysisReason("ai_trade_review", reason, -100, "OpenAITradeReviewer")
     return replace(
@@ -429,17 +496,43 @@ def _calendar_events():
 
 
 def _source_articles() -> tuple[SourceArticle, ...]:
-    feeds = [item.strip() for item in os.getenv("NEWS_RSS_URLS", "").split(",") if item.strip()]
-    articles = []
-    for configured in feeds:
-        name, separator, url = configured.partition("|")
-        if not separator:
-            name, url = configured, configured
+    return tuple(_source_articles_with_health().articles)
+
+
+def _source_articles_with_health(now: datetime | None = None) -> NewsSourceBatch:
+    now = now or datetime.now(UTC)
+    feeds = configured_news_feeds()
+    maximum_age = timedelta(hours=max(1, int(os.getenv("NEWS_MAX_AGE_HOURS", "24"))))
+    fresh: list[SourceArticle] = []
+    fetched = expired = parse_failed = succeeded = failed = 0
+    for name, url in feeds:
         try:
-            articles.extend(RssNewsSource(name, url).fetch())
+            articles, source_parse_failed = RssNewsSource(name, url).fetch_with_metrics()
+            succeeded += 1
+            parse_failed += source_parse_failed
+            fetched += len(articles)
+            for article in articles:
+                if now - article.published_at <= maximum_age:
+                    fresh.append(article)
+                else:
+                    expired += 1
         except Exception as exc:
+            failed += 1
             LOG.warning("news_source_unavailable source=%s error=%s", url, exc)
-    return tuple(articles)
+    health = (
+        NewsHealthState.SOURCES_UNAVAILABLE if feeds and failed == len(feeds) else
+        NewsHealthState.CURRENT_NEWS_FOUND if fresh else
+        NewsHealthState.NO_RELEVANT_NEWS
+    )
+    metrics = NewsFetchMetrics(
+        fetched, len(fresh), expired, parse_failed, len(feeds), succeeded, failed,
+    )
+    LOG.info(
+        "NEWS_SOURCES | status=%s | articles_fetched=%s | articles_fresh=%s | "
+        "articles_expired=%s | articles_parse_failed=%s | sources_failed=%s/%s",
+        health.value, fetched, len(fresh), expired, parse_failed, failed, len(feeds),
+    )
+    return NewsSourceBatch(tuple(fresh), health, metrics)
 
 
 def _macro_observations(provider) -> tuple[MacroObservation, ...]:
@@ -559,10 +652,10 @@ def _log_telegram_status() -> None:
 
 
 def _log_ai_status() -> None:
-    feeds = [item.strip() for item in os.getenv("NEWS_RSS_URLS", "").split(",") if item.strip()]
+    feeds = configured_news_feeds()
     news_model = os.getenv("OPENAI_NEWS_MODEL", "gpt-5")
     trade_model = os.getenv("OPENAI_TRADE_REVIEW_MODEL", news_model)
-    LOG.info("NEWS_SOURCE_STATUS | configured_feeds=%s", len(feeds))
+    LOG.info("NEWS_SOURCE_STATUS | configured_feeds=%s | defaults_active=%s", len(feeds), str(bool(feeds)).lower())
     LOG.info(
         "OPENAI_STATUS | key_present=%s | news_model=%s | trade_review_enabled=%s | "
         "trade_review_required=%s | trade_review_model=%s",
@@ -570,6 +663,14 @@ def _log_ai_status() -> None:
         str(os.getenv("AI_TRADE_REVIEW_ENABLED", "true").lower() == "true").lower(),
         str(os.getenv("AI_TRADE_REVIEW_REQUIRED", "true").lower() == "true").lower(),
         trade_model,
+    )
+    LOG.info(
+        "WEB_RESEARCH_STATUS | enabled=%s | required=%s | for_a=%s | for_a_plus=%s | cache_seconds=%s",
+        os.getenv("AI_WEB_RESEARCH_ENABLED", "true").lower(),
+        os.getenv("AI_WEB_RESEARCH_REQUIRED", "true").lower(),
+        os.getenv("AI_WEB_RESEARCH_FOR_A", "true").lower(),
+        os.getenv("AI_WEB_RESEARCH_FOR_A_PLUS", "true").lower(),
+        os.getenv("AI_WEB_RESEARCH_CACHE_SEC", "600"),
     )
 
 

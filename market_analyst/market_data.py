@@ -68,7 +68,7 @@ class TwelveDataV2Provider:
         Timeframe.WEEKLY: "1week", Timeframe.DAILY: "1day", Timeframe.H4: "4h",
         Timeframe.H1: "1h", Timeframe.M15: "15min", Timeframe.M5: "5min",
     }
-    DAILY_RESAMPLED_WEEKLY_SYMBOLS = frozenset({"XAG/USD", "XBR/USD", "XPT/USD", "XPD/USD"})
+    DAILY_RESAMPLED_WEEKLY_SYMBOLS = frozenset({"XAG/USD", "XBR/USD"})
 
     _request_lock = threading.Lock()
     _state_lock = threading.Lock()
@@ -100,6 +100,7 @@ class TwelveDataV2Provider:
         self.budget = RequestBudget(self.cache_path)
         self._metrics = {"cache_hits": 0, "cache_misses": 0, "http_requests": 0, "429_count": 0}
         self._initialize_cache()
+        self._unusable_routes = self._load_unusable_routes()
 
     def get_completed_candles(
         self,
@@ -117,6 +118,11 @@ class TwelveDataV2Provider:
             return cached
         if not self.api_key:
             raise TwelveDataUnavailable("TWELVE_KEY is required by the V2 market data provider.")
+        route = (symbol, timeframe.value)
+        if route in self._unusable_routes:
+            raise TwelveDataUnavailable(
+                f"TWELVEDATA_ROUTE_CONFIRMED_UNUSABLE | symbol={symbol} | timeframe={timeframe.value}"
+            )
         try:
             if timeframe == Timeframe.WEEKLY and symbol in self.DAILY_RESAMPLED_WEEKLY_SYMBOLS:
                 candles = self._daily_resampled_weekly(symbol, limit)
@@ -139,6 +145,10 @@ class TwelveDataV2Provider:
                 LOG.info("TD_CACHE_FALLBACK | symbol=%s | timeframe=%s", symbol, timeframe.value)
                 return fallback
             LOG.warning("TD_UNAVAILABLE | symbol=%s | reason=RATE_LIMITED", symbol)
+            raise
+        except TwelveDataUnavailable as exc:
+            if _permanent_twelvedata_failure(str(exc)):
+                self._mark_unusable_route(symbol, timeframe, str(exc))
             raise
         self._write_cache(key, candles)
         return candles
@@ -229,10 +239,11 @@ class TwelveDataV2Provider:
                 except HTTPError as exc:
                     self._set_next_request_time()
                     if exc.code == 404:
+                        detail = _http_error_message(exc)
                         raise TwelveDataUnavailable(
-                            "TWELVEDATA_SYMBOL_NOT_FOUND_OR_INTERVAL_UNSUPPORTED | "
+                            f"{_classify_twelvedata_error(detail, status=404)} | "
                             f"endpoint={endpoint} | symbol={params.get('symbol', 'unknown')} | "
-                            f"interval={params.get('interval', 'n/a')} | status=404"
+                            f"interval={params.get('interval', 'n/a')} | status=404 | detail={detail}"
                         ) from None
                     if exc.code != 429:
                         raise
@@ -330,6 +341,27 @@ class TwelveDataV2Provider:
                 """CREATE TABLE IF NOT EXISTS quote_cache (
                 symbol TEXT NOT NULL, purpose TEXT NOT NULL, expires_at TEXT NOT NULL,
                 payload TEXT NOT NULL, PRIMARY KEY(symbol,purpose))"""
+            )
+            connection.execute(
+                """CREATE TABLE IF NOT EXISTS unusable_routes (
+                symbol TEXT NOT NULL,timeframe TEXT NOT NULL,reason TEXT NOT NULL,
+                confirmed_at TEXT NOT NULL,PRIMARY KEY(symbol,timeframe))"""
+            )
+
+    def _load_unusable_routes(self) -> set[tuple[str, str]]:
+        with closing(sqlite3.connect(self.cache_path)) as connection:
+            return {(row[0], row[1]) for row in connection.execute(
+                "SELECT symbol,timeframe FROM unusable_routes"
+            ).fetchall()}
+
+    def _mark_unusable_route(self, symbol: str, timeframe: Timeframe, reason: str) -> None:
+        self._unusable_routes.add((symbol, timeframe.value))
+        with closing(sqlite3.connect(self.cache_path)) as connection, connection:
+            connection.execute(
+                """INSERT INTO unusable_routes(symbol,timeframe,reason,confirmed_at)
+                VALUES(?,?,?,?) ON CONFLICT(symbol,timeframe) DO UPDATE SET
+                reason=excluded.reason,confirmed_at=excluded.confirmed_at""",
+                (symbol, timeframe.value, reason, datetime.now(UTC).isoformat()),
             )
 
     def _read_cache(self, key: tuple[str, Timeframe, int], *, minimum_refresh_seconds: int | None = None, allow_stale: bool = False) -> tuple[Candle, ...] | None:
@@ -487,16 +519,43 @@ def _twelvedata_payload_error(
     payload: Mapping[str, object], symbol: str, interval: str, *, weekly_fallback: bool = False,
 ) -> str:
     message = str(payload.get("message", "empty response"))
-    lowered = message.lower()
-    if "symbol" in lowered and any(word in lowered for word in ("not found", "invalid", "unknown")):
-        code = "TWELVEDATA_SYMBOL_NOT_FOUND"
-    elif "interval" in lowered and any(word in lowered for word in ("not supported", "invalid", "unsupported")):
-        code = "TWELVEDATA_INTERVAL_UNSUPPORTED"
-    elif weekly_fallback:
+    code = _classify_twelvedata_error(message)
+    if code == "TWELVEDATA_EMPTY_DATA" and weekly_fallback:
         code = "INSUFFICIENT_DAILY_FOR_WEEKLY_RESAMPLE"
-    else:
-        code = "TWELVEDATA_PROVIDER_DATA_UNAVAILABLE"
     return f"{code} | symbol={symbol} | interval={interval} | detail={message}"
+
+
+def _classify_twelvedata_error(message: str, *, status: int | None = None) -> str:
+    lowered = message.casefold()
+    if "symbol" in lowered and any(word in lowered for word in ("not found", "invalid", "unknown")):
+        return "TWELVEDATA_SYMBOL_NOT_FOUND"
+    if "interval" in lowered and any(word in lowered for word in ("not supported", "invalid", "unsupported")):
+        return "TWELVEDATA_INTERVAL_UNSUPPORTED"
+    if any(word in lowered for word in ("not available", "access is not available", "no access")):
+        return "TWELVEDATA_ACCESS_NOT_AVAILABLE"
+    if any(word in lowered for word in ("plan", "subscription", "premium")):
+        return "TWELVEDATA_PLAN_RESTRICTION"
+    if any(word in lowered for word in ("empty", "no data", "values")):
+        return "TWELVEDATA_EMPTY_DATA"
+    return "TWELVEDATA_UNKNOWN_PROVIDER_ERROR"
+
+
+def _http_error_message(exc: HTTPError) -> str:
+    try:
+        raw = exc.read()
+        payload = json.loads(raw) if raw else {}
+        if isinstance(payload, Mapping):
+            return str(payload.get("message") or payload.get("code") or payload)
+        return str(payload)
+    except Exception:
+        return str(exc.reason or "unknown provider error")
+
+
+def _permanent_twelvedata_failure(message: str) -> bool:
+    return any(code in message for code in (
+        "TWELVEDATA_SYMBOL_NOT_FOUND", "TWELVEDATA_INTERVAL_UNSUPPORTED",
+        "TWELVEDATA_ACCESS_NOT_AVAILABLE", "TWELVEDATA_PLAN_RESTRICTION",
+    ))
 
 
 @dataclass(frozen=True)

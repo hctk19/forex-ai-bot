@@ -213,9 +213,8 @@ _INDEX_DETAILS: Mapping[str, tuple[str, str, tuple[str, ...], tuple[str, ...], i
     "JPN225": ("Japan 225", "JPY, Bank of Japan, export demand, global risk sentiment", ("BoJ", "Japan CPI", "US equity session"), ("USD/JPY", "NAS100"), 1),
     "FRA40": ("France 40", "Eurozone growth, ECB, luxury and industrial sectors", ("ECB", "France CPI", "Eurozone PMI"), ("EUR/USD", "EU50"), 1),
     "EU50": ("Euro Stoxx 50", "ECB, Eurozone growth and risk sentiment", ("ECB", "Eurozone CPI", "PMI"), ("EUR/USD", "GER40"), 1),
-    "AUS200": ("Australia 200", "China demand, commodities and RBA policy", ("RBA", "Australia CPI", "China PMI"), ("AUD/USD", "COPPER"), 1),
+    "AUS200": ("Australia 200", "China demand, commodities and RBA policy", ("RBA", "Australia CPI", "China PMI"), ("AUD/USD",), 1),
     "HK50": ("Hong Kong 50", "China growth, liquidity and geopolitical risk", ("China PMI", "PBoC", "Hong Kong session"), ("AUD/USD", "AUS200"), 1),
-    "RUS2000": ("Russell 2000", "US yields, domestic growth and risk appetite", ("FOMC", "CPI", "NFP"), ("SPX500", "US10Y"), 1),
 }
 
 
@@ -225,7 +224,7 @@ def _commodity_profile(symbol: str, display: str, asset_class: AssetClass, relat
         active_sessions=("London", "New York"), primary_drivers=tuple(drivers),
         event_drivers=("Fed", "USD", "global supply/demand", "geopolitics"), related_assets=tuple(related),
         preferred_timeframes=ALL_TIMEFRAMES[:-1] if asset_class == AssetClass.ENERGY else ALL_TIMEFRAMES,
-        precision=3 if symbol in {"COPPER", "NATGAS"} else 2, news_sensitivity="high",
+        precision=3 if symbol == "NATGAS" else 2, news_sensitivity="high",
         analysis_priorities=("higher-timeframe structure", "USD context", "supply/demand", "volatility anomaly gate"),
         risk_flags=("Rollover and isolated data spikes require anomaly validation.",),
         notes="Selected commodity uses TwelveData and closed-candle anomaly screening.",
@@ -255,7 +254,7 @@ def _index_profile(symbol: str) -> AssetProfile:
     display_name, drivers, events, related, precision = _INDEX_DETAILS[symbol]
     is_japan = symbol == "JPN225"
     rules = []
-    if symbol in {"NAS100", "US30", "SPX500", "RUS2000"}:
+    if symbol in {"NAS100", "US30", "SPX500"}:
         rules.append(CorrelationRule("VIX", "inverse", 25, "Higher VIX contradicts long equity-index setups."))
     if symbol == "NAS100":
         rules.extend((CorrelationRule("US10Y", "inverse", 25, "Higher yields can pressure duration-sensitive technology shares."), CorrelationRule("SPX500", "positive", 15, "Broad US equity direction can confirm Nasdaq.")))
@@ -284,9 +283,6 @@ PROFILES: Mapping[str, AssetProfile] = {
     **_SPECIAL_PROFILES,
     **{symbol: _index_profile(symbol) for symbol in _INDEX_DETAILS},
     "NATGAS": _commodity_profile("NATGAS", "Natural Gas", AssetClass.ENERGY, ("WTI",), ("weather", "storage", "supply")),
-    "COPPER": _commodity_profile("COPPER", "Copper", AssetClass.METAL, ("AUD/USD", "AUS200"), ("China demand", "industrial cycle", "USD")),
-    "PLATINUM": _commodity_profile("PLATINUM", "Platinum", AssetClass.METAL, ("XAU/USD", "XAG/USD"), ("USD", "auto demand", "South African supply")),
-    "PALLADIUM": _commodity_profile("PALLADIUM", "Palladium", AssetClass.METAL, ("PLATINUM",), ("USD", "auto demand", "Russian supply")),
     "BTC/USD": _crypto_profile("BTC/USD", "Bitcoin"),
     "ETH/USD": _crypto_profile("ETH/USD", "Ethereum"),
 }

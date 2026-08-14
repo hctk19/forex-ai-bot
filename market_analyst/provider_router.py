@@ -6,8 +6,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Mapping
 
+from .ig_provider import IGMarketDataProvider, IGUnavailable
 from .market_data import MarketDataUnavailable, TwelveDataV2Provider
-from .yfinance_provider import YFINANCE_SYMBOLS, YFinanceProvider
+from .yfinance_provider import YFINANCE_COMMODITY_PROXIES, YFINANCE_SYMBOLS, YFinanceProvider
 
 
 @dataclass(frozen=True)
@@ -29,13 +30,6 @@ TWELVEDATA_INSTRUMENTS = {
     "XAG/USD": TwelveDataInstrument("XAG/USD", weekly_source="daily_resampled", supported_intervals=_RESAMPLED_INTERVALS),
     "WTI": TwelveDataInstrument("WTI"),
     "BRENT": TwelveDataInstrument("XBR/USD", weekly_source="daily_resampled", supported_intervals=_RESAMPLED_INTERVALS),
-    # Twelve Data's daily-updated /commodities catalogue contains no Natural
-    # Gas commodity symbol. Keep the asset in the 52-asset scan, but fail it
-    # before HTTP instead of repeatedly requesting the invalid XNG/USD alias.
-    "NATGAS": TwelveDataInstrument(None, weekly_source="unavailable", supported_intervals=(), catalogue_status="not_listed"),
-    "COPPER": TwelveDataInstrument("HG1"),
-    "PLATINUM": TwelveDataInstrument("XPT/USD", weekly_source="daily_resampled", supported_intervals=_RESAMPLED_INTERVALS),
-    "PALLADIUM": TwelveDataInstrument("XPD/USD", weekly_source="daily_resampled", supported_intervals=_RESAMPLED_INTERVALS),
 }
 TWELVEDATA_SYMBOLS = {
     symbol: instrument.api_symbol
@@ -43,6 +37,7 @@ TWELVEDATA_SYMBOLS = {
     if instrument.api_symbol is not None
 }
 TWELVEDATA_ASSETS = frozenset(TWELVEDATA_INSTRUMENTS)
+IG_COMMODITY_ASSETS = frozenset(YFINANCE_COMMODITY_PROXIES)
 
 
 class HybridMarketDataProvider:
@@ -52,22 +47,40 @@ class HybridMarketDataProvider:
         self,
         twelve_data: TwelveDataV2Provider | None = None,
         yfinance: YFinanceProvider | None = None,
+        ig: IGMarketDataProvider | None = None,
         *,
         state_dir: str | Path | None = None,
     ) -> None:
         root = Path(state_dir) if state_dir is not None else None
         self.twelve_data = twelve_data or TwelveDataV2Provider(cache_path=(root / "twelvedata_cache.sqlite3") if root else None)
         self.yfinance = yfinance or YFinanceProvider(cache_path=(root / "yfinance_cache.sqlite3") if root else None)
+        self.ig = ig or IGMarketDataProvider(cache_path=(root / "ig_market_data.sqlite3") if root else None)
+        self._routes: dict[str, object] = {}
+
+    def startup(self) -> None:
+        self.ig.startup()
 
     def provider_for(self, symbol: str):
+        if symbol in self._routes:
+            return self._routes[symbol]
+        if symbol in IG_COMMODITY_ASSETS and self.ig.configured:
+            try:
+                if self.ig.discover_market(symbol) is not None:
+                    self._routes[symbol] = self.ig
+                    return self.ig
+            except IGUnavailable:
+                pass
         if symbol in TWELVEDATA_ASSETS:
+            self._routes[symbol] = self.twelve_data
             return self.twelve_data
-        if symbol in YFINANCE_SYMBOLS:
+        if symbol in YFINANCE_SYMBOLS or symbol in YFINANCE_COMMODITY_PROXIES:
+            self._routes[symbol] = self.yfinance
             return self.yfinance
         raise ValueError(f"No market-data provider route exists for {symbol!r}.")
 
     def provider_name(self, symbol: str) -> str:
-        return "twelvedata" if self.provider_for(symbol) is self.twelve_data else "yfinance"
+        provider = self.provider_for(symbol)
+        return "ig" if provider is self.ig else "twelvedata" if provider is self.twelve_data else "yfinance"
 
     @staticmethod
     def _twelvedata_symbol(symbol: str) -> str:
@@ -82,23 +95,55 @@ class HybridMarketDataProvider:
     def get_completed_candles(self, symbol, timeframe, limit, **kwargs):
         provider = self.provider_for(symbol)
         provider_symbol = self._twelvedata_symbol(symbol) if provider is self.twelve_data else symbol
-        return provider.get_completed_candles(provider_symbol, timeframe, limit, **kwargs)
+        try:
+            return provider.get_completed_candles(provider_symbol, timeframe, limit, **kwargs)
+        except MarketDataUnavailable:
+            if provider is not self.ig:
+                raise
+            return self._fallback_candles(symbol, timeframe, limit, **kwargs)
 
     def cached_candles(self, symbol, timeframe, limit, **kwargs):
         provider = self.provider_for(symbol)
         provider_symbol = self._twelvedata_symbol(symbol) if provider is self.twelve_data else symbol
-        return provider.cached_candles(provider_symbol, timeframe, limit, **kwargs)
+        candles = provider.cached_candles(provider_symbol, timeframe, limit, **kwargs)
+        if candles is not None or provider is not self.ig:
+            return candles
+        for fallback, fallback_symbol in self._fallbacks(symbol):
+            candles = fallback.cached_candles(fallback_symbol, timeframe, limit, **kwargs)
+            if candles is not None:
+                return candles
+        return None
 
     def cache_fetched_at(self, symbol, timeframe, limit):
         provider = self.provider_for(symbol)
         provider_symbol = self._twelvedata_symbol(symbol) if provider is self.twelve_data else symbol
-        return provider.cache_fetched_at(provider_symbol, timeframe, limit)
+        fetched_at = provider.cache_fetched_at(provider_symbol, timeframe, limit)
+        if fetched_at is not None or provider is not self.ig:
+            return fetched_at
+        for fallback, fallback_symbol in self._fallbacks(symbol):
+            fetched_at = fallback.cache_fetched_at(fallback_symbol, timeframe, limit)
+            if fetched_at is not None:
+                return fetched_at
+        return None
 
     def execution_quality(self, snapshot, **kwargs):
         provider = self.provider_for(snapshot.symbol)
         if provider is self.twelve_data:
             kwargs["provider_symbol"] = self._twelvedata_symbol(snapshot.symbol)
-        return provider.execution_quality(snapshot, **kwargs)
+        try:
+            return provider.execution_quality(snapshot, **kwargs)
+        except MarketDataUnavailable:
+            if provider is not self.ig:
+                raise
+            for fallback, _ in self._fallbacks(snapshot.symbol):
+                try:
+                    fallback_kwargs = dict(kwargs)
+                    if fallback is self.twelve_data:
+                        fallback_kwargs["provider_symbol"] = self._twelvedata_symbol(snapshot.symbol)
+                    return fallback.execution_quality(snapshot, **fallback_kwargs)
+                except MarketDataUnavailable:
+                    continue
+            raise
 
     def record_analyzer_rows(self, symbol: str, count: int) -> None:
         provider = self.provider_for(symbol)
@@ -120,12 +165,18 @@ class HybridMarketDataProvider:
     def reset_scan_metrics(self) -> None:
         self.twelve_data.reset_scan_metrics()
         self.yfinance.reset_scan_metrics()
+        self.ig.reset_scan_metrics()
 
     def scan_metrics(self) -> Mapping[str, int]:
         td = self.twelve_data.scan_metrics()
         yf = self.yfinance.scan_metrics()
+        ig = self.ig.scan_metrics()
         return {
             **td,
+            "ig_http_requests": ig["http_requests"],
+            "ig_cache_hits": ig["cache_hits"],
+            "ig_cache_misses": ig["cache_misses"],
+            "ig_reauth": ig["reauth"],
             "yfinance_downloads": yf["downloads"],
             "yfinance_batches": yf["batches"],
             "yfinance_batch_size": yf["batch_size"],
@@ -152,3 +203,22 @@ class HybridMarketDataProvider:
 
     def budget_snapshot(self):
         return self.twelve_data.budget_snapshot()
+
+    def _fallbacks(self, symbol: str):
+        fallbacks = []
+        if symbol in TWELVEDATA_ASSETS:
+            fallbacks.append((self.twelve_data, self._twelvedata_symbol(symbol)))
+        if symbol in YFINANCE_COMMODITY_PROXIES:
+            fallbacks.append((self.yfinance, symbol))
+        return tuple(fallbacks)
+
+    def _fallback_candles(self, symbol, timeframe, limit, **kwargs):
+        failures = []
+        for provider, provider_symbol in self._fallbacks(symbol):
+            try:
+                return provider.get_completed_candles(provider_symbol, timeframe, limit, **kwargs)
+            except MarketDataUnavailable as exc:
+                failures.append(str(exc))
+        raise MarketDataUnavailable(
+            f"ALL_MARKET_DATA_PROVIDERS_UNAVAILABLE | symbol={symbol} | detail={' || '.join(failures)}"
+        )

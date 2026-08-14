@@ -42,6 +42,10 @@ class ExecutionQuality:
     bid: float | None = None
     ask: float | None = None
     spread_bps: float | None = None
+    provider: str | None = None
+    spread: float | None = None
+    quote_timestamp: datetime | None = None
+    proxy_type: str | None = None
 
     def __post_init__(self) -> None:
         if not 0 <= self.score <= 100:
@@ -52,6 +56,10 @@ class ExecutionQuality:
                 raise ValueError(f"Execution {name} must be finite and positive when provided.")
         if self.spread_bps is not None and (not isfinite(self.spread_bps) or self.spread_bps < 0):
             raise ValueError("Execution spread_bps must be finite and non-negative when provided.")
+        if self.spread is not None and (not isfinite(self.spread) or self.spread < 0):
+            raise ValueError("Execution spread must be finite and non-negative when provided.")
+        if self.quote_timestamp is not None and self.quote_timestamp.tzinfo is None:
+            raise ValueError("Execution quote_timestamp must include a timezone when provided.")
 
     @property
     def spread_state(self) -> SpreadState:

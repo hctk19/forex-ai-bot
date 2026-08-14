@@ -1,0 +1,535 @@
+"""IG REST market-data-only provider.
+
+Only session, market discovery, market snapshot and historical-price
+endpoints are implemented.  This module deliberately has no dealing methods.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import sqlite3
+from contextlib import closing
+from dataclasses import asdict, dataclass
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Mapping, Sequence
+from urllib.error import HTTPError, URLError
+from urllib.parse import quote, urlencode
+from urllib.request import Request, urlopen
+
+from .decision import ExecutionQuality
+from .market_data import MarketDataUnavailable
+from .models import Candle, Timeframe
+
+
+LOG = logging.getLogger("market_analyst.ig")
+
+IG_BASE_URLS: Mapping[str, str] = {
+    "DEMO": "https://demo-api.ig.com/gateway/deal",
+    "LIVE": "https://api.ig.com/gateway/deal",
+}
+
+IG_MT5_SYMBOLS: Mapping[str, str] = {
+    "XAU/USD": "XAUUSD", "XAG/USD": "XAGUSD", "WTI": "USOIL",
+    "BRENT": "UKOIL", "NATGAS": "NATGAS",
+}
+
+IG_SEARCH_ALIASES: Mapping[str, tuple[str, ...]] = {
+    "XAU/USD": ("Spot Gold", "Gold"),
+    "XAG/USD": ("Spot Silver", "Silver"),
+    "WTI": ("US Oil", "Oil - US Crude", "US Crude"),
+    "BRENT": ("Brent", "Oil - Brent Crude", "UK Oil"),
+    "NATGAS": ("Natural Gas",),
+}
+
+
+class IGUnavailable(MarketDataUnavailable):
+    """Controlled IG authentication, discovery or market-data failure."""
+
+
+class IGRateLimited(IGUnavailable):
+    """IG rejected a market-data request because its allowance was exceeded."""
+
+
+@dataclass(frozen=True)
+class IGMarket:
+    canonical_symbol: str
+    ig_market_name: str
+    ig_epic: str
+    mt5_symbol: str
+
+
+class IGMarketDataProvider:
+    """Authenticated, persistent and closed-candle IG market-data adapter."""
+
+    _SOURCE = {
+        Timeframe.WEEKLY: ("DAY", 86400),
+        Timeframe.DAILY: ("DAY", 86400),
+        Timeframe.H4: ("HOUR", 3600),
+        Timeframe.H1: ("HOUR", 3600),
+        Timeframe.M15: ("MINUTE_15", 900),
+        Timeframe.M5: ("MINUTE_5", 300),
+    }
+    _TTL = {
+        Timeframe.WEEKLY: 604800, Timeframe.DAILY: 86400,
+        Timeframe.H4: 14400, Timeframe.H1: 3600,
+        Timeframe.M15: 900, Timeframe.M5: 300,
+    }
+
+    def __init__(
+        self, *, cache_path: str | Path | None = None, transport=None,
+        environment: str | None = None,
+    ) -> None:
+        requested_environment = (environment or os.getenv("IG_ENVIRONMENT", "DEMO")).strip().upper()
+        self.environment = requested_environment if requested_environment in IG_BASE_URLS else "DEMO"
+        self.base_url = IG_BASE_URLS[self.environment]
+        self.api_key = os.getenv("IG_API_KEY", "").strip()
+        self.identifier = os.getenv("IG_IDENTIFIER", "").strip()
+        self.password = os.getenv("IG_PASSWORD", "")
+        self.timeout = max(1.0, float(os.getenv("IG_HTTP_TIMEOUT_SEC", "15")))
+        state_dir = Path(os.getenv("V2_STATE_DIR", "."))
+        self.cache_path = Path(cache_path) if cache_path else state_dir / "ig_market_data.sqlite3"
+        self.cache_path.parent.mkdir(parents=True, exist_ok=True)
+        self._transport = transport or urlopen
+        self._cst = ""
+        self._security_token = ""
+        self._authenticated = False
+        self._markets: dict[str, IGMarket | None] = {}
+        self._metrics = {"http_requests": 0, "cache_hits": 0, "cache_misses": 0, "reauth": 0}
+        self._initialize()
+
+    @property
+    def configured(self) -> bool:
+        return bool(self.api_key and self.identifier and self.password)
+
+    @property
+    def authenticated(self) -> bool:
+        return self._authenticated
+
+    def startup(self) -> None:
+        authenticated = self.authenticate() if self.configured else False
+        LOG.info(
+            "IG_STATUS | environment=%s | authenticated=%s",
+            self.environment, str(authenticated).lower(),
+        )
+        if authenticated:
+            for symbol in IG_SEARCH_ALIASES:
+                try:
+                    self.discover_market(symbol)
+                except IGRateLimited:
+                    LOG.warning("IG_RATE_LIMITED | stage=market_discovery | action=STOP_STARTUP_DISCOVERY")
+                    break
+                except IGUnavailable as exc:
+                    LOG.warning(
+                        "IG_MARKET_DISCOVERY | symbol=%s | status=UNAVAILABLE | error_type=%s",
+                        symbol, type(exc).__name__,
+                    )
+
+    def authenticate(self, *, force: bool = False) -> bool:
+        if self._authenticated and not force:
+            return True
+        if not self.configured:
+            self._authenticated = False
+            return False
+        payload = json.dumps({"identifier": self.identifier, "password": self.password}).encode("utf-8")
+        request = Request(
+            f"{self.base_url}/session", data=payload, method="POST",
+            headers={
+                "X-IG-API-KEY": self.api_key, "Version": "2",
+                "Content-Type": "application/json", "Accept": "application/json; charset=UTF-8",
+            },
+        )
+        try:
+            response, _ = self._perform(request)
+            headers = response.headers
+            self._cst = str(headers.get("CST", ""))
+            self._security_token = str(headers.get("X-SECURITY-TOKEN", ""))
+            self._authenticated = bool(self._cst and self._security_token)
+        except Exception as exc:
+            self._authenticated = False
+            self._cst = self._security_token = ""
+            LOG.warning("IG_AUTH_FAILED | environment=%s | error_type=%s", self.environment, type(exc).__name__)
+        return self._authenticated
+
+    def discover_market(self, symbol: str) -> IGMarket | None:
+        if symbol not in IG_SEARCH_ALIASES:
+            return None
+        if symbol in self._markets:
+            return self._markets[symbol]
+        cached = self._read_discovery(symbol)
+        if cached is not None:
+            self._markets[symbol] = cached
+            return cached
+        if not self.authenticate():
+            self._markets[symbol] = None
+            return None
+        for alias in IG_SEARCH_ALIASES[symbol]:
+            try:
+                payload = self._request("GET", "/markets", version="1", params={"searchTerm": alias})
+            except IGRateLimited:
+                # A provider allowance error applies to the account, not just
+                # the current alias.  Stop discovery immediately so one 429
+                # cannot trigger a burst of additional market searches.
+                raise
+            except IGUnavailable:
+                continue
+            match = _select_market(symbol, alias, payload.get("markets", ()))
+            if match is None:
+                continue
+            market = IGMarket(symbol, str(match["instrumentName"]), str(match["epic"]), IG_MT5_SYMBOLS[symbol])
+            self._write_discovery(market)
+            self._markets[symbol] = market
+            LOG.info(
+                "IG_MARKET_DISCOVERY | symbol=%s | status=FOUND | market_name=%s | epic=%s",
+                symbol, market.ig_market_name, market.ig_epic,
+            )
+            return market
+        self._markets[symbol] = None
+        LOG.info("IG_MARKET_DISCOVERY | symbol=%s | status=NOT_FOUND", symbol)
+        return None
+
+    def get_completed_candles(
+        self, symbol: str, timeframe: Timeframe, limit: int,
+        *, minimum_refresh_seconds: int | None = None,
+    ) -> Sequence[Candle]:
+        cached = self.cached_candles(
+            symbol, timeframe, limit, allow_stale=False,
+            minimum_refresh_seconds=minimum_refresh_seconds,
+        )
+        if cached is not None:
+            return cached
+        market = self.discover_market(symbol)
+        if market is None:
+            raise IGUnavailable(f"IG_MARKET_NOT_FOUND | symbol={symbol}")
+        resolution, seconds = self._SOURCE[timeframe]
+        source_limit = _source_limit(timeframe, limit)
+        payload = self._request(
+            "GET", f"/prices/{quote(market.ig_epic, safe='')}/{resolution}/{source_limit}",
+            version="3",
+        )
+        candles = _parse_prices(payload.get("prices", ()), seconds, datetime.now(UTC))
+        if timeframe == Timeframe.WEEKLY:
+            if len(candles) >= limit:
+                self._write_candles(symbol, Timeframe.DAILY, limit, candles[-limit:], minimum_refresh_seconds)
+            candles = _aggregate_calendar_weeks(candles, datetime.now(UTC))
+        elif timeframe == Timeframe.H4:
+            if len(candles) >= limit:
+                self._write_candles(symbol, Timeframe.H1, limit, candles[-limit:], minimum_refresh_seconds)
+            candles = _aggregate_fixed(candles, 4)
+        candles = tuple(candles[-limit:])
+        if not candles:
+            raise IGUnavailable(f"IG_EMPTY_DATA | symbol={symbol} | timeframe={timeframe.value}")
+        self._write_candles(symbol, timeframe, limit, candles, minimum_refresh_seconds)
+        return candles
+
+    def cached_candles(
+        self, symbol: str, timeframe: Timeframe, limit: int, *, allow_stale: bool = False,
+        minimum_refresh_seconds: int | None = None,
+    ) -> Sequence[Candle] | None:
+        with closing(sqlite3.connect(self.cache_path)) as connection:
+            row = connection.execute(
+                "SELECT fetched_at,payload FROM ig_candle_cache WHERE symbol=? AND timeframe=? AND candle_limit=?",
+                (symbol, timeframe.value, limit),
+            ).fetchone()
+        if not row:
+            self._metrics["cache_misses"] += 1
+            return None
+        fetched_at = datetime.fromisoformat(row[0])
+        ttl = minimum_refresh_seconds if minimum_refresh_seconds is not None else self._TTL[timeframe]
+        if not allow_stale and datetime.now(UTC) - fetched_at >= timedelta(seconds=max(1, ttl)):
+            self._metrics["cache_misses"] += 1
+            return None
+        try:
+            candles = tuple(Candle(
+                datetime.fromisoformat(item["timestamp"]), item["open"], item["high"],
+                item["low"], item["close"], item.get("volume"),
+            ) for item in json.loads(row[1]))
+        except (KeyError, TypeError, ValueError, json.JSONDecodeError):
+            self._metrics["cache_misses"] += 1
+            return None
+        self._metrics["cache_hits"] += 1
+        return candles
+
+    def cache_fetched_at(self, symbol: str, timeframe: Timeframe, limit: int) -> datetime | None:
+        with closing(sqlite3.connect(self.cache_path)) as connection:
+            row = connection.execute(
+                "SELECT fetched_at FROM ig_candle_cache WHERE symbol=? AND timeframe=? AND candle_limit=?",
+                (symbol, timeframe.value, limit),
+            ).fetchone()
+        return datetime.fromisoformat(row[0]) if row else None
+
+    def execution_quality(self, snapshot, *, allow_http: bool = True) -> ExecutionQuality:
+        now = datetime.now(UTC)
+        ages = [(now - series.latest.timestamp).total_seconds() for series in snapshot.series.values()]
+        fresh = bool(ages) and min(ages) <= 3600
+        notes: list[str] = []
+        if not allow_http:
+            return _candle_execution(snapshot, fresh, "IG")
+        market = self.discover_market(snapshot.symbol)
+        if market is None:
+            raise IGUnavailable(f"IG_MARKET_NOT_FOUND | symbol={snapshot.symbol}")
+        payload = self._request("GET", f"/markets/{quote(market.ig_epic, safe='')}", version="3")
+        snap = payload.get("snapshot") if isinstance(payload.get("snapshot"), Mapping) else {}
+        bid = _number(snap.get("bid"))
+        ask = _number(snap.get("offer", snap.get("ask")))
+        if bid is None or ask is None or bid <= 0 or ask < bid:
+            raise IGUnavailable(f"IG_QUOTE_UNAVAILABLE | symbol={snapshot.symbol}")
+        midpoint = (bid + ask) / 2
+        spread = ask - bid
+        spread_bps = spread / midpoint * 10_000
+        maximum = float(os.getenv("MAX_SPREAD_BPS", "8"))
+        spread_ok = spread_bps <= maximum
+        if not spread_ok:
+            notes.append(f"Güncel spread {spread_bps:.2f} bps ve {maximum:.2f} bps sınırını aşıyor.")
+        quote_timestamp = _quote_timestamp(snap)
+        score = min(100, round(60 + (20 if fresh else 0) + (20 if spread_ok else 0)))
+        return ExecutionQuality(
+            score, spread_ok, fresh, tuple(notes), midpoint, "IG canlı bid/ask orta fiyatı",
+            bid, ask, spread_bps, "IG", spread, quote_timestamp, None,
+        )
+
+    def reset_scan_metrics(self) -> None:
+        self._metrics = {"http_requests": 0, "cache_hits": 0, "cache_misses": 0, "reauth": 0}
+
+    def scan_metrics(self) -> Mapping[str, int]:
+        return dict(self._metrics)
+
+    def _request(
+        self, method: str, path: str, *, version: str, params: Mapping[str, object] | None = None,
+        reauthenticate: bool = True,
+    ) -> Mapping[str, object]:
+        if not self.authenticate():
+            raise IGUnavailable("IG_AUTH_UNAVAILABLE")
+        url = f"{self.base_url}{path}"
+        if params:
+            url += "?" + urlencode(params)
+        request = Request(url, method=method, headers={
+            "X-IG-API-KEY": self.api_key, "CST": self._cst,
+            "X-SECURITY-TOKEN": self._security_token, "Version": version,
+            "Accept": "application/json; charset=UTF-8",
+        })
+        try:
+            _, payload = self._perform(request)
+            return payload
+        except HTTPError as exc:
+            detail = _http_error_detail(exc)
+            if exc.code in {401, 403} and reauthenticate and _session_error(detail):
+                self._authenticated = False
+                self._metrics["reauth"] += 1
+                if self.authenticate(force=True):
+                    return self._request(method, path, version=version, params=params, reauthenticate=False)
+            if exc.code == 429 or "allowance" in detail.lower():
+                raise IGRateLimited(f"IG_RATE_LIMITED | endpoint={path} | status={exc.code}") from None
+            raise IGUnavailable(f"IG_PROVIDER_ERROR | endpoint={path} | status={exc.code} | detail={detail}") from None
+        except (TimeoutError, URLError) as exc:
+            raise IGUnavailable(f"IG_NETWORK_UNAVAILABLE | endpoint={path} | error={type(exc).__name__}") from None
+
+    def _perform(self, request: Request):
+        self._metrics["http_requests"] += 1
+        response = self._transport(request, timeout=self.timeout)
+        if hasattr(response, "__enter__"):
+            with response as opened:
+                raw = opened.read()
+                payload = json.loads(raw or b"{}")
+                return _ResponseHeaders(opened.headers), payload
+        raw = response.read()
+        return _ResponseHeaders(response.headers), json.loads(raw or b"{}")
+
+    def _initialize(self) -> None:
+        with closing(sqlite3.connect(self.cache_path)) as connection, connection:
+            connection.execute(
+                """CREATE TABLE IF NOT EXISTS ig_market_discovery (
+                canonical_symbol TEXT PRIMARY KEY,ig_market_name TEXT NOT NULL,
+                ig_epic TEXT NOT NULL,mt5_symbol TEXT NOT NULL,discovered_at TEXT NOT NULL)"""
+            )
+            connection.execute(
+                """CREATE TABLE IF NOT EXISTS ig_candle_cache (
+                symbol TEXT NOT NULL,timeframe TEXT NOT NULL,candle_limit INTEGER NOT NULL,
+                fetched_at TEXT NOT NULL,payload TEXT NOT NULL,
+                PRIMARY KEY(symbol,timeframe,candle_limit))"""
+            )
+
+    def _read_discovery(self, symbol: str) -> IGMarket | None:
+        with closing(sqlite3.connect(self.cache_path)) as connection:
+            row = connection.execute(
+                "SELECT canonical_symbol,ig_market_name,ig_epic,mt5_symbol FROM ig_market_discovery WHERE canonical_symbol=?",
+                (symbol,),
+            ).fetchone()
+        return IGMarket(*row) if row else None
+
+    def _write_discovery(self, market: IGMarket) -> None:
+        with closing(sqlite3.connect(self.cache_path)) as connection, connection:
+            connection.execute(
+                """INSERT INTO ig_market_discovery
+                (canonical_symbol,ig_market_name,ig_epic,mt5_symbol,discovered_at)
+                VALUES(?,?,?,?,?) ON CONFLICT(canonical_symbol) DO UPDATE SET
+                ig_market_name=excluded.ig_market_name,ig_epic=excluded.ig_epic,
+                mt5_symbol=excluded.mt5_symbol,discovered_at=excluded.discovered_at""",
+                (*asdict(market).values(), datetime.now(UTC).isoformat()),
+            )
+
+    def _write_candles(
+        self, symbol: str, timeframe: Timeframe, limit: int,
+        candles: Sequence[Candle], minimum_refresh_seconds: int | None,
+    ) -> None:
+        payload = json.dumps([{
+            "timestamp": item.timestamp.isoformat(), "open": item.open, "high": item.high,
+            "low": item.low, "close": item.close, "volume": item.volume,
+        } for item in candles])
+        with closing(sqlite3.connect(self.cache_path)) as connection, connection:
+            connection.execute(
+                """INSERT INTO ig_candle_cache(symbol,timeframe,candle_limit,fetched_at,payload)
+                VALUES(?,?,?,?,?) ON CONFLICT(symbol,timeframe,candle_limit) DO UPDATE SET
+                fetched_at=excluded.fetched_at,payload=excluded.payload""",
+                (symbol, timeframe.value, limit, datetime.now(UTC).isoformat(), payload),
+            )
+
+
+@dataclass(frozen=True)
+class _ResponseHeaders:
+    headers: object
+
+
+def _select_market(symbol: str, alias: str, markets: object) -> Mapping[str, object] | None:
+    if not isinstance(markets, Sequence) or isinstance(markets, (str, bytes)):
+        return None
+    alias_words = set(alias.casefold().replace("-", " ").split())
+    best: tuple[int, Mapping[str, object]] | None = None
+    for item in markets:
+        if not isinstance(item, Mapping) or not item.get("epic") or not item.get("instrumentName"):
+            continue
+        name = str(item["instrumentName"]).casefold()
+        instrument_type = str(item.get("instrumentType", "")).upper()
+        if instrument_type and "COMMOD" not in instrument_type:
+            continue
+        score = sum(word in name for word in alias_words) * 10
+        if symbol == "WTI" and not any(word in name for word in ("oil", "crude", "wti")):
+            continue
+        if symbol == "BRENT" and "brent" not in name and "uk oil" not in name:
+            continue
+        if symbol == "NATGAS" and not ("natural" in name and "gas" in name):
+            continue
+        if best is None or score > best[0]:
+            best = (score, item)
+    return best[1] if best else None
+
+
+def _source_limit(timeframe: Timeframe, limit: int) -> int:
+    if timeframe == Timeframe.WEEKLY:
+        return max(limit * 7 + 14, limit)
+    if timeframe == Timeframe.H4:
+        return max(limit * 4 + 8, limit)
+    return limit + 2
+
+
+def _parse_prices(prices: object, duration_seconds: int, now: datetime) -> tuple[Candle, ...]:
+    if not isinstance(prices, Sequence) or isinstance(prices, (str, bytes)):
+        return ()
+    parsed: list[Candle] = []
+    for item in prices:
+        if not isinstance(item, Mapping):
+            continue
+        timestamp = _parse_timestamp(item.get("snapshotTimeUTC") or item.get("snapshotTime"))
+        if timestamp is None or timestamp + timedelta(seconds=duration_seconds) > now:
+            continue
+        values = [_price(item.get(key)) for key in ("openPrice", "highPrice", "lowPrice", "closePrice")]
+        if any(value is None for value in values):
+            continue
+        open_, high, low, close = (float(value) for value in values)
+        try:
+            parsed.append(Candle(timestamp, open_, high, low, close, _number(item.get("lastTradedVolume"))))
+        except ValueError:
+            continue
+    return tuple(sorted({item.timestamp: item for item in parsed}.values(), key=lambda item: item.timestamp))
+
+
+def _price(value: object) -> float | None:
+    if not isinstance(value, Mapping):
+        return _number(value)
+    bid, ask, traded = _number(value.get("bid")), _number(value.get("ask")), _number(value.get("lastTraded"))
+    if bid is not None and ask is not None:
+        return (bid + ask) / 2
+    return traded if traded is not None else bid if bid is not None else ask
+
+
+def _number(value: object) -> float | None:
+    try:
+        return float(value) if value is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _parse_timestamp(value: object) -> datetime | None:
+    if not value:
+        return None
+    raw = str(value).strip().replace("Z", "+00:00")
+    for fmt in (None, "%Y/%m/%d %H:%M:%S", "%Y-%m-%d %H:%M:%S"):
+        try:
+            parsed = datetime.fromisoformat(raw) if fmt is None else datetime.strptime(raw, fmt)
+            return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
+        except ValueError:
+            continue
+    return None
+
+
+def _quote_timestamp(snapshot: Mapping[str, object]) -> datetime | None:
+    epoch = _number(snapshot.get("updateTimestampUTC"))
+    if epoch is not None:
+        return datetime.fromtimestamp(epoch, tz=UTC)
+    return _parse_timestamp(snapshot.get("updateTimeUTC"))
+
+
+def _aggregate_fixed(candles: Sequence[Candle], factor: int) -> tuple[Candle, ...]:
+    buckets: dict[datetime, list[Candle]] = {}
+    seconds = 3600 * factor
+    for candle in candles:
+        epoch = int(candle.timestamp.timestamp())
+        boundary = datetime.fromtimestamp(epoch - epoch % seconds, tz=UTC)
+        buckets.setdefault(boundary, []).append(candle)
+    return tuple(_candle_from_group(boundary, group) for boundary, group in sorted(buckets.items()) if len(group) == factor)
+
+
+def _aggregate_calendar_weeks(candles: Sequence[Candle], now: datetime) -> tuple[Candle, ...]:
+    current = (now - timedelta(days=now.weekday())).date()
+    buckets: dict[datetime, list[Candle]] = {}
+    for candle in candles:
+        week = (candle.timestamp - timedelta(days=candle.timestamp.weekday())).date()
+        if week >= current:
+            continue
+        boundary = datetime.combine(week, datetime.min.time(), tzinfo=UTC)
+        buckets.setdefault(boundary, []).append(candle)
+    return tuple(_candle_from_group(boundary, group) for boundary, group in sorted(buckets.items()))
+
+
+def _candle_from_group(boundary: datetime, group: Sequence[Candle]) -> Candle:
+    ordered = sorted(group, key=lambda item: item.timestamp)
+    return Candle(
+        boundary, ordered[0].open, max(item.high for item in ordered),
+        min(item.low for item in ordered), ordered[-1].close,
+        sum(item.volume or 0 for item in ordered),
+    )
+
+
+def _candle_execution(snapshot, fresh: bool, provider: str) -> ExecutionQuality:
+    timeframe = next((item for item in (Timeframe.M5, Timeframe.M15, Timeframe.H1) if item in snapshot.series), None)
+    reference = snapshot.get(timeframe).latest.close if timeframe else None
+    source = f"{timeframe.value} kapanmış mum" if timeframe else None
+    return ExecutionQuality(70, None, fresh, (), reference, source, provider=provider)
+
+
+def _http_error_detail(exc: HTTPError) -> str:
+    try:
+        raw = exc.read()
+        if not raw:
+            return exc.reason or "unknown"
+        payload = json.loads(raw)
+        return str(payload.get("errorCode") or payload.get("message") or payload)
+    except Exception:
+        return str(exc.reason or "unknown")
+
+
+def _session_error(detail: str) -> bool:
+    lowered = detail.casefold()
+    return any(token in lowered for token in ("token", "session", "security.client"))

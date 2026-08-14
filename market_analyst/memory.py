@@ -27,8 +27,10 @@ class AnalysisMemory:
                 """INSERT INTO analyses
                 (id, created_at, symbol, decision, confidence, regime, setup_quality, payload,
                 ai_verdict,ai_confidence,ai_summary,ai_levels_plausible,
-                ai_risk_acceptable,ai_model,ai_reviewed_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                ai_risk_acceptable,ai_model,ai_reviewed_at,
+                web_research_status,web_research_summary,web_research_bias,
+                web_research_confidence,web_research_sources_json,web_researched_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     analysis_id, analysis.created_at.isoformat(), analysis.asset,
                     analysis.decision.value, analysis.confidence, analysis.regime.value,
@@ -41,6 +43,7 @@ class AnalysisMemory:
                     int(analysis.ai_review.risk_acceptable) if analysis.ai_review else None,
                     analysis.ai_review.model if analysis.ai_review else None,
                     analysis.ai_review.reviewed_at.isoformat() if analysis.ai_review else None,
+                    *_web_columns(analysis.web_research or (analysis.ai_review.web_research if analysis.ai_review else None)),
                 ),
             )
         return analysis_id
@@ -55,6 +58,7 @@ class AnalysisMemory:
     ) -> str:
         """Persist final-AI evidence for approved and rejected candidates."""
         review_id = str(uuid4())
+        web_research = review.web_research or analysis.web_research
         with closing(sqlite3.connect(self.database_path)) as connection, connection:
             connection.execute(
                 """INSERT INTO trade_ai_reviews
@@ -70,6 +74,13 @@ class AnalysisMemory:
                     review.model, review.reviewed_at.isoformat(),
                     json.dumps({"candidate": asdict(analysis), "review": asdict(review)}, default=str),
                 ),
+            )
+            connection.execute(
+                """UPDATE trade_ai_reviews SET
+                web_research_status=?,web_research_summary=?,web_research_bias=?,
+                web_research_confidence=?,web_research_sources_json=?,web_researched_at=?
+                WHERE id=?""",
+                (*_web_columns(web_research), review_id),
             )
         return review_id
 
@@ -243,6 +254,9 @@ class AnalysisMemory:
                 "ai_summary": "TEXT", "ai_levels_plausible": "INTEGER",
                 "ai_risk_acceptable": "INTEGER", "ai_model": "TEXT",
                 "ai_reviewed_at": "TEXT",
+                "web_research_status": "TEXT", "web_research_summary": "TEXT",
+                "web_research_bias": "TEXT", "web_research_confidence": "INTEGER",
+                "web_research_sources_json": "TEXT", "web_researched_at": "TEXT",
             }
             for name, column_type in ai_columns.items():
                 if name not in columns:
@@ -266,8 +280,19 @@ class AnalysisMemory:
                 ai_summary TEXT NOT NULL,ai_levels_plausible INTEGER NOT NULL,
                 ai_risk_acceptable INTEGER NOT NULL,ai_model TEXT NOT NULL,
                 ai_reviewed_at TEXT NOT NULL,payload TEXT NOT NULL,
+                web_research_status TEXT,web_research_summary TEXT,
+                web_research_bias TEXT,web_research_confidence INTEGER,
+                web_research_sources_json TEXT,web_researched_at TEXT,
                 FOREIGN KEY(analysis_id) REFERENCES analyses(id))"""
             )
+            review_columns = {row[1] for row in connection.execute("PRAGMA table_info(trade_ai_reviews)")}
+            for name, column_type in {
+                "web_research_status": "TEXT", "web_research_summary": "TEXT",
+                "web_research_bias": "TEXT", "web_research_confidence": "INTEGER",
+                "web_research_sources_json": "TEXT", "web_researched_at": "TEXT",
+            }.items():
+                if name not in review_columns:
+                    connection.execute(f"ALTER TABLE trade_ai_reviews ADD COLUMN {name} {column_type}")
 
 
 def _realized_segment(rows) -> dict[str, float | int | None]:
@@ -278,3 +303,14 @@ def _realized_segment(rows) -> dict[str, float | int | None]:
         "wins": wins,
         "win_rate": round(wins / count * 100, 2) if count else None,
     }
+
+
+def _web_columns(research) -> tuple[object, ...]:
+    if research is None:
+        return (None, None, None, None, None, None)
+    return (
+        research.status.value, research.summary, research.overall_web_bias.value,
+        research.confidence,
+        json.dumps([asdict(item) for item in research.source_items], default=str, ensure_ascii=False),
+        research.researched_at.isoformat(),
+    )

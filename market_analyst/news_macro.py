@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
 from enum import Enum
@@ -35,6 +35,30 @@ class Freshness(str, Enum):
     EXPIRED = "expired"
 
 
+class NewsHealthState(str, Enum):
+    SOURCES_UNAVAILABLE = "SOURCES_UNAVAILABLE"
+    NO_RELEVANT_NEWS = "NO_RELEVANT_NEWS"
+    CURRENT_NEWS_FOUND = "CURRENT_NEWS_FOUND"
+
+
+@dataclass(frozen=True)
+class NewsFetchMetrics:
+    articles_fetched: int = 0
+    articles_fresh: int = 0
+    articles_expired: int = 0
+    articles_parse_failed: int = 0
+    sources_total: int = 0
+    sources_succeeded: int = 0
+    sources_failed: int = 0
+
+
+@dataclass(frozen=True)
+class NewsSourceBatch:
+    articles: Sequence["SourceArticle"]
+    health: NewsHealthState
+    metrics: NewsFetchMetrics
+
+
 @dataclass(frozen=True)
 class SourceArticle:
     headline: str
@@ -48,6 +72,11 @@ class SourceArticle:
             raise ValueError("A source article requires headline, source, and URL.")
         if self.published_at.tzinfo is None:
             raise ValueError("A source article timestamp must include a timezone.")
+
+    @property
+    def canonical_url(self) -> str:
+        """Compatibility name for the source-attributed canonical article URL."""
+        return self.url
 
 
 @dataclass(frozen=True)
@@ -155,6 +184,8 @@ class NewsMacroContext:
     market_state: IntradayMarketState | None
     narrative: str
     data_quality_notes: Sequence[str]
+    source_health: NewsHealthState = NewsHealthState.NO_RELEVANT_NEWS
+    source_metrics: NewsFetchMetrics = field(default_factory=NewsFetchMetrics)
 
 
 class NewsSource(Protocol):
@@ -165,6 +196,43 @@ class NewsSource(Protocol):
 class SemanticInterpreter(Protocol):
     def assess(self, article: SourceArticle, assets: Sequence[str]) -> SemanticAssessment | None:
         """Return structured semantic evidence; None means no trustworthy interpretation."""
+
+
+# Every URL below is published from the named institution's own RSS directory
+# or RSS subscription page. Environment feeds extend these defaults unless
+# NEWS_RSS_MODE=override is explicitly selected.
+DEFAULT_NEWS_FEEDS: tuple[tuple[str, str], ...] = (
+    ("Federal Reserve Monetary Policy", "https://www.federalreserve.gov/feeds/press_monetary.xml"),
+    ("Federal Reserve Speeches", "https://www.federalreserve.gov/feeds/speeches.xml"),
+    ("European Central Bank", "https://www.ecb.europa.eu/rss/press.html"),
+    ("Bank of England", "https://www.bankofengland.co.uk/rss/news"),
+    ("Bank of Japan", "https://www.boj.or.jp/en/rss/whatsnew.xml"),
+    ("Bank of Canada", "https://www.bankofcanada.ca/content_type/press-releases/feed/"),
+    ("Reserve Bank of Australia", "https://www.rba.gov.au/rss/rss-cb-media-releases.xml"),
+    ("Swiss National Bank Monetary Policy", "https://www.snb.ch/public/rss/en/mopo"),
+    ("U.S. Energy Information Administration", "https://www.eia.gov/rss/press_rss.xml"),
+)
+
+
+def configured_news_feeds(value: str | None = None, *, mode: str | None = None) -> tuple[tuple[str, str], ...]:
+    raw = os.getenv("NEWS_RSS_URLS", "") if value is None else value
+    configured: list[tuple[str, str]] = []
+    for item in (part.strip() for part in raw.split(",")):
+        if not item:
+            continue
+        name, separator, url = item.partition("|")
+        configured.append(((name.strip() if separator else url or name).strip(), (url if separator else name).strip()))
+    selected_mode = (mode or os.getenv("NEWS_RSS_MODE", "extend")).strip().casefold()
+    feeds = configured if selected_mode == "override" else [*DEFAULT_NEWS_FEEDS, *configured]
+    deduped: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for name, url in feeds:
+        key = url.strip().rstrip("/").casefold()
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        deduped.append((name, url))
+    return tuple(deduped)
 
 
 class RssNewsSource:
@@ -179,15 +247,13 @@ class RssNewsSource:
         request = Request(self.feed_url, headers={"User-Agent": "ForexAIAnalyst/2.0"})
         with urlopen(request, timeout=self.timeout_seconds) as response:
             payload = response.read()
-        root = ET.fromstring(payload)
-        articles: list[SourceArticle] = []
-        for item in root.findall(".//item"):
-            title = (item.findtext("title") or "").strip()
-            url = (item.findtext("link") or "").strip()
-            published = _parse_rss_timestamp(item.findtext("pubDate") or item.findtext("published") or "")
-            if title and url and published:
-                articles.append(SourceArticle(title, self.source_name, url, published, (item.findtext("description") or "").strip()))
-        return tuple(articles)
+        return parse_feed(payload, self.source_name)[0]
+
+    def fetch_with_metrics(self) -> tuple[tuple[SourceArticle, ...], int]:
+        request = Request(self.feed_url, headers={"User-Agent": "ForexAIAnalyst/2.0"})
+        with urlopen(request, timeout=self.timeout_seconds) as response:
+            payload = response.read()
+        return parse_feed(payload, self.source_name)
 
 
 class FinancialModelingPrepCalendarSource:
@@ -313,6 +379,8 @@ class NewsMacroIntelligence:
         now: datetime | None = None,
         market_state: IntradayMarketState | None = None,
         assessments: Sequence[SemanticAssessment] | None = None,
+        source_health: NewsHealthState | None = None,
+        source_metrics: NewsFetchMetrics | None = None,
     ) -> NewsMacroContext:
         now = now or datetime.now(UTC)
         assets = _relevant_assets(symbol)
@@ -329,18 +397,30 @@ class NewsMacroIntelligence:
         impacts = tuple(impact for event in events for impact in event.impacts if impact.asset == symbol)
         macro = build_macro_evidence(symbol, observations, now)
         notes: list[str] = []
-        if not articles:
-            notes.append("Haber kaynağı bulunmadı / güncel haber değerlendirmesi sınırlı.")
+        effective_health = source_health or (
+            NewsHealthState.CURRENT_NEWS_FOUND if articles else NewsHealthState.NO_RELEVANT_NEWS
+        )
+        if effective_health == NewsHealthState.SOURCES_UNAVAILABLE:
+            notes.append("Haber kaynaklarına erişilemedi; güncel haber değerlendirmesi sınırlı.")
+        elif not selected:
+            notes.append("Kaynaklar kontrol edildi; ilgili güncel haber bulunmadı.")
         elif assessments is None and not interpreter:
             notes.append("Semantik yorumlayıcı yapılandırılmadı; kaynak makaleler yön çıkarımı yapılmadan korundu.")
-        elif not selected:
-            notes.append("Hiçbir haber için güvenilir semantik yorum üretilemedi.")
         if not observations:
             notes.append("Zaman damgalı makro gözlem sağlanmadı.")
         if market_state is None:
             notes.append("Gün içi fiyat durumu sağlanmadı; haberler mevcut hareket veya yakın bölgelerle karşılaştırılamıyor.")
         narrative = build_intraday_narrative(symbol, impacts, macro, related_calendar, market_state)
-        return NewsMacroContext(symbol, bool(events or macro or related_calendar), impacts, macro, related_calendar, events, market_state, narrative, tuple(notes))
+        context_health = (
+            NewsHealthState.CURRENT_NEWS_FOUND if events else
+            NewsHealthState.SOURCES_UNAVAILABLE if effective_health == NewsHealthState.SOURCES_UNAVAILABLE else
+            NewsHealthState.NO_RELEVANT_NEWS
+        )
+        return NewsMacroContext(
+            symbol, bool(events or macro or related_calendar), impacts, macro,
+            related_calendar, events, market_state, narrative, tuple(notes),
+            context_health, source_metrics or NewsFetchMetrics(),
+        )
 
 
 def group_news_events(assessments: Sequence[SemanticAssessment], now: datetime) -> tuple[NewsEvent, ...]:
@@ -419,6 +499,72 @@ def build_intraday_narrative(symbol: str, impacts: Sequence[AssetImpact], macro:
     if bearish > bullish:
         return f"{symbol}: mevcut haber/makro kanıtların net etkisi negatif; teknik destek ve risk kontrolleri belirleyici olmaya devam ediyor."
     return f"{symbol}: mevcut zaman damgalı kanıtlardan yönsel bir haber/makro avantajı oluşmadı."
+
+
+def parse_feed(payload: bytes | str, source_name: str) -> tuple[tuple[SourceArticle, ...], int]:
+    """Parse RSS 2.0, RSS 1.0/RDF and Atom without inventing timestamps."""
+    try:
+        root = ET.fromstring(payload)
+    except ET.ParseError:
+        return (), 1
+    entries = [node for node in root.iter() if _local_name(node.tag) in {"item", "entry"}]
+    articles: list[SourceArticle] = []
+    failed = 0
+    for entry in entries:
+        title = _child_text(entry, "title")
+        url = _entry_url(entry)
+        published_raw = next((
+            _child_text(entry, name) for name in ("pubDate", "published", "updated", "date")
+            if _child_text(entry, name)
+        ), "")
+        published = _parse_feed_timestamp(published_raw)
+        summary = next((
+            _child_text(entry, name) for name in ("description", "summary", "content")
+            if _child_text(entry, name)
+        ), "")
+        if not title or not url or published is None:
+            failed += 1
+            continue
+        cleaned = re.sub(r"<[^>]+>", " ", summary)
+        articles.append(SourceArticle(title, source_name, url, published, re.sub(r"\s+", " ", cleaned).strip()))
+    unique = {(item.url, item.headline, item.published_at): item for item in articles}
+    return tuple(unique.values()), failed
+
+
+def _local_name(tag: str) -> str:
+    return tag.rsplit("}", 1)[-1].rsplit(":", 1)[-1]
+
+
+def _child_text(node: ET.Element, name: str) -> str:
+    for child in node:
+        if _local_name(child.tag) == name:
+            return "".join(child.itertext()).strip()
+    return ""
+
+
+def _entry_url(node: ET.Element) -> str:
+    for child in node:
+        if _local_name(child.tag) != "link":
+            continue
+        href = str(child.attrib.get("href", "")).strip()
+        relation = str(child.attrib.get("rel", "alternate")).casefold()
+        if href and relation in {"", "alternate"}:
+            return href
+        text = "".join(child.itertext()).strip()
+        if text:
+            return text
+    return ""
+
+
+def _parse_feed_timestamp(value: str) -> datetime | None:
+    parsed = _parse_rss_timestamp(value)
+    if parsed is not None:
+        return parsed
+    try:
+        timestamp = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+        return timestamp.replace(tzinfo=UTC) if timestamp.tzinfo is None else timestamp.astimezone(UTC)
+    except (TypeError, ValueError):
+        return None
 
 
 def _parse_rss_timestamp(value: str) -> datetime | None:
