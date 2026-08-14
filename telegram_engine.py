@@ -1,31 +1,68 @@
-import requests
+import json
+import logging
+import os
+import socket
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
 
-from config import TG_BOT_TOKEN, TG_CHAT_ID
 from utils import format_price
 
 
-def send_telegram(text: str):
+LOG = logging.getLogger("market_analyst.telegram")
 
-    url = f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendMessage"
 
-    payload = {
-        "chat_id": TG_CHAT_ID,
-        "text": text
-    }
-
+def send_telegram(text: str) -> bool:
+    """Return True only after Telegram explicitly confirms delivery."""
+    if os.getenv("V2_TELEGRAM_ENABLED", "false").lower() != "true":
+        LOG.info("TELEGRAM_DELIVERY | result=SKIPPED | reason=DISABLED")
+        return False
+    token = os.getenv("TG_BOT_TOKEN", "").strip()
+    chat_id = os.getenv("TG_CHAT_ID", "").strip()
+    if not token or not chat_id:
+        reason = "TOKEN_MISSING" if not token else "CHAT_ID_MISSING"
+        LOG.warning("TELEGRAM_DELIVERY | result=FAILED | reason=%s", reason)
+        return False
+    timeout = max(1.0, float(os.getenv("TELEGRAM_HTTP_TIMEOUT_SEC", "15")))
     try:
-
-        r = requests.post(
-            url,
-            data=payload,
-            timeout=15
+        request = Request(
+            f"https://api.telegram.org/bot{token}/sendMessage",
+            data=urlencode({"chat_id": chat_id, "text": text}).encode("utf-8"),
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            method="POST",
         )
-
-        if r.status_code != 200:
-            print(f"Telegram hata {r.status_code}: {r.text}")
-
-    except Exception as e:
-        print(f"Telegram gönderim hatası: {e}")
+        with urlopen(request, timeout=timeout) as response:
+            status = getattr(response, "status", None)
+            if status is None:
+                status = response.getcode()
+            body = response.read()
+        if status != 200:
+            LOG.warning(
+                "TELEGRAM_DELIVERY | result=FAILED | reason=HTTP_STATUS | status=%s",
+                status,
+            )
+            return False
+        try:
+            payload = json.loads(body)
+        except (TypeError, ValueError, json.JSONDecodeError):
+            LOG.warning("TELEGRAM_DELIVERY | result=FAILED | reason=INVALID_JSON")
+            return False
+        if not isinstance(payload, dict) or payload.get("ok") is not True:
+            LOG.warning("TELEGRAM_DELIVERY | result=FAILED | reason=API_OK_FALSE")
+            return False
+        return True
+    except HTTPError as exc:
+        LOG.warning(
+            "TELEGRAM_DELIVERY | result=FAILED | reason=HTTP_STATUS | status=%s",
+            exc.code,
+        )
+    except (TimeoutError, socket.timeout):
+        LOG.warning("TELEGRAM_DELIVERY | result=FAILED | reason=TIMEOUT")
+    except URLError:
+        LOG.warning("TELEGRAM_DELIVERY | result=FAILED | reason=CONNECTION_ERROR")
+    except Exception:
+        LOG.warning("TELEGRAM_DELIVERY | result=FAILED | reason=UNEXPECTED_ERROR")
+    return False
 
 
 def build_message(signal):
