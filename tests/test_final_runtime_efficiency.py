@@ -47,7 +47,7 @@ class UnavailableProvider:
 
 
 class SemanticNewsProductionPathTests(unittest.TestCase):
-    def test_52_assets_interpret_each_unique_article_only_once_across_scans(self):
+    def test_48_assets_interpret_each_unique_article_only_once_across_scans(self):
         now = datetime(2026, 8, 12, tzinfo=UTC)
         articles = tuple(
             SourceArticle(f"Article {index}", "Test wire", f"https://example.com/{index}?utm_source=rss", now)
@@ -74,8 +74,8 @@ class SemanticNewsProductionPathTests(unittest.TestCase):
             )
             third_calls = interpreter.calls - first_calls - second_calls
 
-        self.assertEqual(52, first["DATA_UNAVAILABLE"])
-        self.assertEqual(52, second["DATA_UNAVAILABLE"])
+        self.assertEqual(48, first["DATA_UNAVAILABLE"])
+        self.assertEqual(48, second["DATA_UNAVAILABLE"])
         self.assertEqual(10, first_calls)
         self.assertEqual(0, second_calls)
         self.assertEqual(1, third_calls)
@@ -197,7 +197,7 @@ class PostSignalRuntimeTests(unittest.TestCase):
 class DataFreshnessPolicyTests(unittest.TestCase):
     class RouterStub:
         def provider_name(self, symbol):
-            return "twelvedata" if symbol in {"XAU/USD", "XAG/USD", "WTI", "BRENT", "NATGAS", "COPPER", "PLATINUM", "PALLADIUM"} else "yfinance"
+            return "twelvedata" if symbol in {"XAU/USD", "XAG/USD", "WTI", "BRENT"} else "yfinance"
 
         def cache_fetched_at(self, symbol, timeframe, limit):
             return self.fetched_at
@@ -207,13 +207,17 @@ class DataFreshnessPolicyTests(unittest.TestCase):
         router = self.RouterStub()
         expected = {
             "XAU/USD": 900, "XAG/USD": 900, "WTI": 1800, "BRENT": 1800,
-            "NATGAS": 14400, "COPPER": 14400, "PLATINUM": 14400, "PALLADIUM": 14400,
         }
         for symbol, m5_seconds in expected.items():
             policy = _refresh_policy(get_asset_profile(symbol), router, now)
             self.assertEqual(m5_seconds, policy[Timeframe.M5], symbol)
             self.assertEqual(7200 if symbol in expected and symbol in {"XAU/USD", "XAG/USD", "WTI", "BRENT"} else 14400, policy[Timeframe.M15], symbol)
             self.assertEqual(14400 if symbol in {"XAU/USD", "XAG/USD", "WTI", "BRENT"} else 21600, policy[Timeframe.H1], symbol)
+
+        natgas = _refresh_policy(get_asset_profile("NATGAS"), router, now)
+        self.assertEqual(900, natgas[Timeframe.M5])
+        self.assertEqual(1800, natgas[Timeframe.M15])
+        self.assertEqual(7200, natgas[Timeframe.H1])
 
     def test_stale_intraday_closed_candle_blocks_actionable_signal(self):
         now = datetime(2026, 8, 12, 13, tzinfo=UTC)

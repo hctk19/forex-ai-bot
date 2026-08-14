@@ -83,10 +83,10 @@ class MarketAnalysisContractTests(unittest.TestCase):
 
 class AssetIntelligenceTests(unittest.TestCase):
     def test_full_existing_universe_has_profiles(self) -> None:
-        self.assertEqual(52, len(list_asset_profiles()))
+        self.assertEqual(48, len(list_asset_profiles()))
         self.assertEqual(31, len(list_asset_profiles(AssetClass.FOREX)))
-        self.assertEqual(11, len(list_asset_profiles(AssetClass.INDEX)))
-        self.assertEqual(5, len(list_asset_profiles(AssetClass.METAL)))
+        self.assertEqual(10, len(list_asset_profiles(AssetClass.INDEX)))
+        self.assertEqual(2, len(list_asset_profiles(AssetClass.METAL)))
         self.assertEqual(3, len(list_asset_profiles(AssetClass.ENERGY)))
         self.assertEqual(2, len(list_asset_profiles(AssetClass.CRYPTO)))
 

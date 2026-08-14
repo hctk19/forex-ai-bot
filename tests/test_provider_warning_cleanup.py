@@ -4,7 +4,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlparse
 
@@ -103,9 +103,7 @@ def test_yfinance_scan_emits_one_aggregate_info_log(caplog):
     assert "max_rows_to_analyzer=400" in logs[0]
 
 
-@pytest.mark.parametrize("internal,api_symbol", (
-    ("BRENT", "XBR/USD"), ("PLATINUM", "XPT/USD"), ("PALLADIUM", "XPD/USD"),
-))
+@pytest.mark.parametrize("internal,api_symbol", (("BRENT", "XBR/USD"),))
 def test_commodity_weekly_uses_daily_fallback(internal, api_symbol):
     with TemporaryDirectory(dir=Path.cwd()) as directory:
         TwelveDataV2Provider.reset_global_state_for_tests()
@@ -124,12 +122,6 @@ def test_commodity_weekly_uses_daily_fallback(internal, api_symbol):
     assert calls == [(api_symbol, "1day")]
     assert TWELVEDATA_SYMBOLS[internal] == api_symbol
     assert TWELVEDATA_INSTRUMENTS[internal].weekly_source == "daily_resampled"
-
-
-def test_copper_uses_validated_hg1_native_symbol():
-    assert TWELVEDATA_SYMBOLS["COPPER"] == "HG1"
-    assert TWELVEDATA_INSTRUMENTS["COPPER"].weekly_source == "native"
-    assert "XCU/USD" not in TWELVEDATA_SYMBOLS.values()
 
 
 def test_xag_exact_requests_use_daily_weekly_fallback_and_native_lower_timeframes():
@@ -166,24 +158,17 @@ def test_xag_exact_requests_use_daily_weekly_fallback_and_native_lower_timeframe
     ]
 
 
-def test_natgas_absence_is_controlled_before_twelvedata_http():
-    class NeverCalledProvider:
-        def __init__(self):
-            self.calls = 0
-
-        def get_completed_candles(self, *args, **kwargs):
-            self.calls += 1
-            raise AssertionError("HTTP provider must not be called for an unlisted symbol")
-
+def test_natgas_uses_yfinance_proxy_when_ig_is_not_configured():
     from market_analyst.provider_router import HybridMarketDataProvider
-
-    twelve_data = NeverCalledProvider()
-    router = HybridMarketDataProvider(twelve_data=twelve_data, yfinance=object())
-    with pytest.raises(MarketDataUnavailable, match="validated_catalog=/commodities"):
-        router.get_completed_candles("NATGAS", Timeframe.H1, 260)
-    assert twelve_data.calls == 0
+    twelve_data = MagicMock()
+    yfinance = MagicMock()
+    yfinance.get_completed_candles.return_value = ()
+    router = HybridMarketDataProvider(twelve_data=twelve_data, yfinance=yfinance)
+    router.get_completed_candles("NATGAS", Timeframe.H1, 260)
+    twelve_data.get_completed_candles.assert_not_called()
+    yfinance.get_completed_candles.assert_called_once_with("NATGAS", Timeframe.H1, 260)
     assert "NATGAS" not in TWELVEDATA_SYMBOLS
-    assert TWELVEDATA_INSTRUMENTS["NATGAS"].catalogue_status == "not_listed"
+    assert "NATGAS" not in TWELVEDATA_INSTRUMENTS
 
 
 def test_weekly_resample_ohlc_and_current_week_exclusion():
@@ -211,7 +196,7 @@ def test_twelvedata_http_404_is_controlled_provider_error():
         provider._perform_http_request = lambda _request: (_ for _ in ()).throw(
             HTTPError("https://api.twelvedata.com/time_series", 404, "not found", {}, None)
         )
-        with pytest.raises(TwelveDataUnavailable, match="TWELVEDATA_SYMBOL_NOT_FOUND_OR_INTERVAL_UNSUPPORTED"):
+        with pytest.raises(TwelveDataUnavailable, match="UNKNOWN_PROVIDER_ERROR"):
             provider.get_completed_candles("UNKNOWN", Timeframe.H1, 2)
 
 

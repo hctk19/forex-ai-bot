@@ -238,8 +238,9 @@ class HybridProviderRoutingTests(unittest.TestCase):
         twelve = MagicMock()
         yahoo = MagicMock()
         router = HybridMarketDataProvider(twelve, yahoo)
-        for symbol in ("XAU/USD", "XAG/USD", "WTI", "BRENT", "NATGAS"):
+        for symbol in ("XAU/USD", "XAG/USD", "WTI", "BRENT"):
             self.assertIs(twelve, router.provider_for(symbol), symbol)
+        self.assertIs(yahoo, router.provider_for("NATGAS"))
         for symbol in ("EUR/USD", "GBP/USD", "USD/JPY", "GER40", "NAS100", "US30", "SPX500", "UK100", "JPN225"):
             self.assertIs(yahoo, router.provider_for(symbol), symbol)
 

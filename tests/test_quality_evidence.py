@@ -76,7 +76,7 @@ class RuntimeEvidenceIntegrationTests(unittest.TestCase):
         self.assertEqual(SpreadState.UNKNOWN, quality.spread_state)
         self.assertIsNone(quality.spread_is_acceptable)
 
-    def test_all_52_assets_are_evaluated(self):
+    def test_all_48_assets_are_evaluated(self):
         provider = MagicMock()
         provider.scan_metrics.return_value = {"http_requests": 0, "cache_hits": 0, "cache_misses": 0, "429_count": 0, "yfinance_downloads": 0, "yfinance_cache_hits": 0, "yfinance_cache_misses": 0}
         provider.budget_snapshot.return_value = MagicMock(used_operational=0, operational_budget=650, operational_remaining=650, used_today=0, remaining_today=800)
@@ -88,8 +88,8 @@ class RuntimeEvidenceIntegrationTests(unittest.TestCase):
         from market_analyst.app import scan_once
         with patch("market_analyst.app.build_provider_snapshot", side_effect=unavailable):
             counts = scan_once(provider=provider, articles=(), calendar=(), observations=())
-        self.assertEqual(52, len(visited))
-        self.assertEqual(52, counts["DATA_UNAVAILABLE"])
+        self.assertEqual(48, len(visited))
+        self.assertEqual(48, counts["DATA_UNAVAILABLE"])
 
 
 class ProviderAndMemoryQualityTests(unittest.TestCase):

@@ -1,4 +1,4 @@
-"""Production-path validation of the 52-asset TwelveData budget."""
+"""Production-path validation of the active-universe TwelveData budget."""
 
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -27,7 +27,7 @@ class MutableDateTime(datetime):
 
 
 class FullUniverseColdStartTests(unittest.TestCase):
-    def test_real_52_asset_cold_start_and_second_scan_cache_reuse(self):
+    def test_real_48_asset_cold_start_and_second_scan_cache_reuse(self):
         with TemporaryDirectory() as directory, patch.dict("os.environ", {
             "V2_STATE_DIR": directory, "TWELVEDATA_REQUEST_DELAY_SEC": "0",
             "OPENAI_API_KEY": "", "V2_TELEGRAM_ENABLED": "false",
@@ -45,16 +45,16 @@ class FullUniverseColdStartTests(unittest.TestCase):
             second_counts = scan_once(provider=router, articles=(), calendar=())
 
         profiles = list_asset_profiles()
-        self.assertEqual(52, len(profiles))
-        self.assertEqual(8, sum(router.provider_name(item.symbol) == "twelvedata" for item in profiles))
+        self.assertEqual(48, len(profiles))
+        self.assertEqual(4, sum(router.provider_name(item.symbol) == "twelvedata" for item in profiles))
         self.assertEqual(44, sum(router.provider_name(item.symbol) == "yfinance" for item in profiles))
-        self.assertEqual(40, first_td)
+        self.assertEqual(22, first_td)
         self.assertEqual(34, first_yf)
         self.assertEqual(0, len(td_calls) - first_td)
         self.assertEqual(0, len(yf_calls) - first_yf)
         for counts in (first_counts, second_counts):
             evaluated = sum(counts[key] for key in ("BUY", "SELL", "WAIT", "NO_TRADE", "DATA_UNAVAILABLE"))
-            self.assertEqual(52, evaluated)
+            self.assertEqual(48, evaluated)
             self.assertEqual(0, counts["ERROR"])
 
 
@@ -142,13 +142,13 @@ class TwentyFourHourProductionCacheSimulationTests(unittest.TestCase):
             budget = twelve.budget_snapshot()
 
         total = sum(counters.values())
-        self.assertEqual(3, counters["1week"])
-        self.assertEqual(11, counters["1day"])
-        self.assertEqual(14, counters["4h"])
-        self.assertEqual(32, counters["1h"])
-        self.assertEqual(55, counters["15min"])
-        self.assertEqual(147, counters["5min"])
-        self.assertEqual(168, counters["quote"])
+        self.assertEqual(2, counters["1week"])
+        self.assertEqual(6, counters["1day"])
+        self.assertEqual(8, counters["4h"])
+        self.assertEqual(20, counters["1h"])
+        self.assertEqual(40, counters["15min"])
+        self.assertEqual(132, counters["5min"])
+        self.assertEqual(96, counters["quote"])
         self.assertLess(counters["5min"], 8 * 24 * 60 // 5)
         self.assertLess(total, 650)
         self.assertEqual(total, budget.used_operational)
