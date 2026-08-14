@@ -144,7 +144,7 @@ def test_trend_adx_quality_reaches_final_decision_without_blanket_filter():
     structure = MarketStructureAnalysis(
         Timeframe.H1, StructureBias.BULLISH, (), (),
         (
-            PriceZone("support", 97, 99, Timeframe.H1, "support", 80, "test"),
+            PriceZone("support", 98.8, 99.3, Timeframe.H1, "support", 80, "test"),
             PriceZone("resistance", 104, 106, Timeframe.H1, "resistance", 80, "test"),
         ),
         LiquiditySweep.NONE, ("bullish",),

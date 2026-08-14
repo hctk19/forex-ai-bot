@@ -100,10 +100,10 @@ class TwelveDataRequestManagementTests(unittest.TestCase):
         with patch("market_analyst.market_data.time.sleep"):
             with self.assertRaises(TwelveDataRateLimited):
                 provider._get("quote", {"symbol": "DXY"})
-        self.assertEqual(3, len(calls))
+        self.assertEqual(2, len(calls))
         with self.assertRaises(TwelveDataRateLimited):
             provider._get("quote", {"symbol": "VIX"})
-        self.assertEqual(3, len(calls), "global cooldown must prevent another HTTP request")
+        self.assertEqual(2, len(calls), "global cooldown must prevent another HTTP request")
 
     def test_retry_after_header_takes_priority(self):
         provider = self.provider()

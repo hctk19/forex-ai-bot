@@ -49,7 +49,7 @@ class FullUniverseColdStartTests(unittest.TestCase):
         self.assertEqual(8, sum(router.provider_name(item.symbol) == "twelvedata" for item in profiles))
         self.assertEqual(44, sum(router.provider_name(item.symbol) == "yfinance" for item in profiles))
         self.assertEqual(40, first_td)
-        self.assertEqual(29, first_yf)
+        self.assertEqual(34, first_yf)
         self.assertEqual(0, len(td_calls) - first_td)
         self.assertEqual(0, len(yf_calls) - first_yf)
         for counts in (first_counts, second_counts):

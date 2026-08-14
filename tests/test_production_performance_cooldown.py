@@ -222,6 +222,7 @@ def test_scanner_reanalyzes_during_cooldown_but_persists_and_alerts_once(caplog)
     }), patch("market_analyst.app.list_asset_profiles", return_value=(profile,)), \
          patch("market_analyst.app.build_provider_snapshot", return_value=snapshot), \
          patch("market_analyst.app.analyze_market", return_value=analysis) as analyzer, \
+         patch("market_analyst.app._notify", return_value=True), \
          caplog.at_level(logging.INFO, logger="market_analyst"):
         first = scan_once(provider=provider, articles=(), calendar=(), observations=())
         second = scan_once(provider=provider, articles=(), calendar=(), observations=())
