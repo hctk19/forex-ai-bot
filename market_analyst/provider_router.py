@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Mapping
 
-from .ig_provider import IGMarketDataProvider, IGUnavailable
+from .ig_provider import IGMarketDataProvider, IGRateLimited, IGUnavailable
 from .market_data import MarketDataUnavailable, TwelveDataV2Provider
 from .yfinance_provider import YFINANCE_COMMODITY_PROXIES, YFINANCE_SYMBOLS, YFinanceProvider
+
+
+LOG = logging.getLogger("market_analyst.provider_router")
 
 
 @dataclass(frozen=True)
@@ -56,26 +60,45 @@ class HybridMarketDataProvider:
         self.yfinance = yfinance or YFinanceProvider(cache_path=(root / "yfinance_cache.sqlite3") if root else None)
         self.ig = ig or IGMarketDataProvider(cache_path=(root / "ig_market_data.sqlite3") if root else None)
         self._routes: dict[str, object] = {}
+        self._started = False
+        self._route_logs: set[str] = set()
+        self._fallback_logs: set[tuple[str, str, str]] = set()
 
     def startup(self) -> None:
+        if self._started:
+            return
+        self._started = True
         self.ig.startup()
 
     def provider_for(self, symbol: str):
         if symbol in self._routes:
             return self._routes[symbol]
-        if symbol in IG_COMMODITY_ASSETS and self.ig.configured:
-            try:
-                if self.ig.discover_market(symbol) is not None:
-                    self._routes[symbol] = self.ig
-                    return self.ig
-            except IGUnavailable:
-                pass
+        fallback_reason = None
+        if symbol in IG_COMMODITY_ASSETS:
+            if not self.ig.configured:
+                fallback_reason = "IG_NOT_CONFIGURED"
+            else:
+                try:
+                    if self.ig.discover_market(symbol) is not None:
+                        return self._select_route(symbol, self.ig, "DISCOVERY_FOUND")
+                    fallback_reason = (
+                        self.ig.discovery_failure_reason(symbol)
+                        if hasattr(self.ig, "discovery_failure_reason") else None
+                    ) or ("IG_AUTH_FAILED" if not self.ig.authenticated else "IG_MARKET_NOT_FOUND")
+                except IGRateLimited:
+                    fallback_reason = "IG_RATE_LIMITED"
+                except IGUnavailable as exc:
+                    fallback_reason = _ig_failure_reason(exc)
         if symbol in TWELVEDATA_ASSETS:
-            self._routes[symbol] = self.twelve_data
-            return self.twelve_data
+            return self._select_route(
+                symbol, self.twelve_data, fallback_reason or "TWELVEDATA_CATALOGUE_ROUTE",
+                fallback_reason=fallback_reason,
+            )
         if symbol in YFINANCE_SYMBOLS or symbol in YFINANCE_COMMODITY_PROXIES:
-            self._routes[symbol] = self.yfinance
-            return self.yfinance
+            return self._select_route(
+                symbol, self.yfinance, fallback_reason or "YFINANCE_CATALOGUE_ROUTE",
+                fallback_reason=fallback_reason,
+            )
         raise ValueError(f"No market-data provider route exists for {symbol!r}.")
 
     def provider_name(self, symbol: str) -> str:
@@ -97,10 +120,12 @@ class HybridMarketDataProvider:
         provider_symbol = self._twelvedata_symbol(symbol) if provider is self.twelve_data else symbol
         try:
             return provider.get_completed_candles(provider_symbol, timeframe, limit, **kwargs)
-        except MarketDataUnavailable:
+        except MarketDataUnavailable as exc:
             if provider is not self.ig:
                 raise
-            return self._fallback_candles(symbol, timeframe, limit, **kwargs)
+            return self._fallback_candles(
+                symbol, timeframe, limit, reason=_ig_failure_reason(exc), **kwargs,
+            )
 
     def cached_candles(self, symbol, timeframe, limit, **kwargs):
         provider = self.provider_for(symbol)
@@ -132,11 +157,14 @@ class HybridMarketDataProvider:
             kwargs["provider_symbol"] = self._twelvedata_symbol(snapshot.symbol)
         try:
             return provider.execution_quality(snapshot, **kwargs)
-        except MarketDataUnavailable:
+        except MarketDataUnavailable as exc:
             if provider is not self.ig:
                 raise
             for fallback, _ in self._fallbacks(snapshot.symbol):
                 try:
+                    self._log_fallback(
+                        snapshot.symbol, fallback, _ig_failure_reason(exc),
+                    )
                     fallback_kwargs = dict(kwargs)
                     if fallback is self.twelve_data:
                         fallback_kwargs["provider_symbol"] = self._twelvedata_symbol(snapshot.symbol)
@@ -212,13 +240,51 @@ class HybridMarketDataProvider:
             fallbacks.append((self.yfinance, symbol))
         return tuple(fallbacks)
 
-    def _fallback_candles(self, symbol, timeframe, limit, **kwargs):
+    def _fallback_candles(self, symbol, timeframe, limit, *, reason, **kwargs):
         failures = []
         for provider, provider_symbol in self._fallbacks(symbol):
             try:
+                self._log_fallback(symbol, provider, reason)
                 return provider.get_completed_candles(provider_symbol, timeframe, limit, **kwargs)
             except MarketDataUnavailable as exc:
                 failures.append(str(exc))
         raise MarketDataUnavailable(
             f"ALL_MARKET_DATA_PROVIDERS_UNAVAILABLE | symbol={symbol} | detail={' || '.join(failures)}"
         )
+
+    def _select_route(self, symbol: str, provider, reason: str, *, fallback_reason: str | None = None):
+        self._routes[symbol] = provider
+        if symbol in IG_COMMODITY_ASSETS and symbol not in self._route_logs:
+            self._route_logs.add(symbol)
+            LOG.info(
+                "MARKET_DATA_ROUTE | symbol=%s | primary=%s | reason=%s",
+                symbol, self._provider_label(provider), reason,
+            )
+        if fallback_reason and provider is not self.ig:
+            self._log_fallback(symbol, provider, fallback_reason)
+        return provider
+
+    def _log_fallback(self, symbol: str, provider, reason: str) -> None:
+        destination = self._provider_label(provider)
+        key = (symbol, destination, reason)
+        if key in self._fallback_logs:
+            return
+        self._fallback_logs.add(key)
+        LOG.warning(
+            "MARKET_DATA_FALLBACK | symbol=%s | from=ig | to=%s | reason=%s",
+            symbol, destination, reason,
+        )
+
+    def _provider_label(self, provider) -> str:
+        return "ig" if provider is self.ig else "twelvedata" if provider is self.twelve_data else "yfinance"
+
+
+def _ig_failure_reason(exc: Exception) -> str:
+    detail = str(exc).upper()
+    if isinstance(exc, IGRateLimited) or "RATE_LIMIT" in detail:
+        return "IG_RATE_LIMITED"
+    if "AUTH" in detail or "SESSION" in detail or "TOKEN" in detail:
+        return "IG_AUTH_FAILED"
+    if "MARKET_NOT_FOUND" in detail:
+        return "IG_MARKET_NOT_FOUND"
+    return "IG_DATA_UNAVAILABLE"

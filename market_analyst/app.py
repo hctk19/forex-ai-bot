@@ -46,8 +46,11 @@ def main() -> None:
     _log_telegram_status()
     _log_ai_status()
     provider = HybridMarketDataProvider()
-    if hasattr(provider, "startup"):
-        provider.startup()
+    # This exact instance is initialized once, then reused by every scan.
+    # Keeping construction and startup adjacent makes the production
+    # ``python main.py`` wiring explicit and prevents an unused provider from
+    # being authenticated while another instance performs the scan.
+    provider.startup()
     while True:
         cycle_started = time.monotonic()
         scan_once(provider=provider)
@@ -675,5 +678,14 @@ def _log_ai_status() -> None:
 
 
 def _configure_logging() -> None:
-    if not logging.getLogger().handlers:
-        logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(name)s %(message)s")
+    root = logging.getLogger()
+    configured_level = getattr(logging, os.getenv("LOG_LEVEL", "INFO").strip().upper(), logging.INFO)
+    if not root.handlers:
+        logging.basicConfig(
+            level=configured_level,
+            format="%(asctime)s %(levelname)s %(name)s %(message)s",
+        )
+    # A dependency may install a handler before main() runs.  The old
+    # conditional then left the root logger at WARNING and hid every INFO
+    # startup diagnostic.  Always set the requested runtime level.
+    root.setLevel(configured_level)

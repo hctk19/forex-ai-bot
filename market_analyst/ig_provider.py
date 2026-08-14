@@ -97,6 +97,10 @@ class IGMarketDataProvider:
         self._security_token = ""
         self._authenticated = False
         self._markets: dict[str, IGMarket | None] = {}
+        self._discovery_failures: dict[str, str] = {}
+        self._auth_failure_reason = "MISSING_CREDENTIALS" if not self.configured else None
+        self._auth_provider_code = ""
+        self._auth_provider_message = ""
         self._metrics = {"http_requests": 0, "cache_hits": 0, "cache_misses": 0, "reauth": 0}
         self._initialize()
 
@@ -108,12 +112,35 @@ class IGMarketDataProvider:
     def authenticated(self) -> bool:
         return self._authenticated
 
+    @property
+    def auth_failure_reason(self) -> str | None:
+        return self._auth_failure_reason
+
+    def discovery_failure_reason(self, symbol: str) -> str | None:
+        return self._discovery_failures.get(symbol)
+
     def startup(self) -> None:
+        LOG.info(
+            "IG_CONFIG | api_key_present=%s | identifier_present=%s | "
+            "password_present=%s | environment=%s",
+            str(bool(self.api_key)).lower(), str(bool(self.identifier)).lower(),
+            str(bool(self.password)).lower(), self.environment,
+        )
         authenticated = self.authenticate() if self.configured else False
         LOG.info(
             "IG_STATUS | environment=%s | authenticated=%s",
             self.environment, str(authenticated).lower(),
         )
+        if not authenticated:
+            suffix = ""
+            if self._auth_provider_code:
+                suffix += f" | provider_code={self._auth_provider_code}"
+            if self._auth_provider_message:
+                suffix += f" | provider_message={self._auth_provider_message}"
+            LOG.warning(
+                "IG_AUTH_STATUS | status=FAILED | reason=%s%s",
+                self._auth_failure_reason or "AUTHENTICATION_FAILED", suffix,
+            )
         if authenticated:
             for symbol in IG_SEARCH_ALIASES:
                 try:
@@ -132,7 +159,11 @@ class IGMarketDataProvider:
             return True
         if not self.configured:
             self._authenticated = False
+            self._auth_failure_reason = "MISSING_CREDENTIALS"
             return False
+        self._auth_failure_reason = None
+        self._auth_provider_code = ""
+        self._auth_provider_message = ""
         payload = json.dumps({"identifier": self.identifier, "password": self.password}).encode("utf-8")
         request = Request(
             f"{self.base_url}/session", data=payload, method="POST",
@@ -147,10 +178,28 @@ class IGMarketDataProvider:
             self._cst = str(headers.get("CST", ""))
             self._security_token = str(headers.get("X-SECURITY-TOKEN", ""))
             self._authenticated = bool(self._cst and self._security_token)
+            LOG.info(
+                "IG_AUTH_HTTP | status=%s | success=%s",
+                response.status, str(self._authenticated).lower(),
+            )
+            if not self._authenticated:
+                self._auth_failure_reason = "AUTHENTICATION_FAILED"
+                self._auth_provider_message = "Session tokens were not returned."
+        except HTTPError as exc:
+            provider_code, provider_message = _http_error_fields(exc)
+            self._authenticated = False
+            self._cst = self._security_token = ""
+            self._auth_failure_reason = "HTTP_ERROR"
+            secrets = (self.api_key, self.identifier, self.password, self._cst, self._security_token)
+            self._auth_provider_code = _safe_diagnostic(provider_code, secrets)
+            self._auth_provider_message = _safe_diagnostic(provider_message, secrets)
+            LOG.warning("IG_AUTH_HTTP | status=%s | success=false", exc.code)
         except Exception as exc:
             self._authenticated = False
             self._cst = self._security_token = ""
-            LOG.warning("IG_AUTH_FAILED | environment=%s | error_type=%s", self.environment, type(exc).__name__)
+            self._auth_failure_reason = "AUTHENTICATION_FAILED"
+            self._auth_provider_message = type(exc).__name__
+            LOG.warning("IG_AUTH_HTTP | status=unavailable | success=false")
         return self._authenticated
 
     def discover_market(self, symbol: str) -> IGMarket | None:
@@ -161,19 +210,35 @@ class IGMarketDataProvider:
         cached = self._read_discovery(symbol)
         if cached is not None:
             self._markets[symbol] = cached
+            self._discovery_failures.pop(symbol, None)
+            LOG.info(
+                "IG_MARKET_DISCOVERY | symbol=%s | status=FOUND | market_name=%s | epic=%s | source=cache",
+                symbol, cached.ig_market_name, cached.ig_epic,
+            )
             return cached
         if not self.authenticate():
-            self._markets[symbol] = None
+            self._discovery_failures[symbol] = "IG_AUTH_FAILED"
+            LOG.warning(
+                "IG_MARKET_DISCOVERY | symbol=%s | status=UNAVAILABLE | reason=IG_AUTH_FAILED",
+                symbol,
+            )
             return None
+        unavailable_reason = None
         for alias in IG_SEARCH_ALIASES[symbol]:
             try:
                 payload = self._request("GET", "/markets", version="1", params={"searchTerm": alias})
-            except IGRateLimited:
+            except IGRateLimited as exc:
                 # A provider allowance error applies to the account, not just
                 # the current alias.  Stop discovery immediately so one 429
                 # cannot trigger a burst of additional market searches.
+                self._discovery_failures[symbol] = "IG_RATE_LIMITED"
+                LOG.warning(
+                    "IG_MARKET_DISCOVERY | symbol=%s | status=UNAVAILABLE | reason=IG_RATE_LIMITED",
+                    symbol,
+                )
                 raise
-            except IGUnavailable:
+            except IGUnavailable as exc:
+                unavailable_reason = _provider_failure_reason(exc)
                 continue
             match = _select_market(symbol, alias, payload.get("markets", ()))
             if match is None:
@@ -181,12 +246,21 @@ class IGMarketDataProvider:
             market = IGMarket(symbol, str(match["instrumentName"]), str(match["epic"]), IG_MT5_SYMBOLS[symbol])
             self._write_discovery(market)
             self._markets[symbol] = market
+            self._discovery_failures.pop(symbol, None)
             LOG.info(
                 "IG_MARKET_DISCOVERY | symbol=%s | status=FOUND | market_name=%s | epic=%s",
                 symbol, market.ig_market_name, market.ig_epic,
             )
             return market
+        if unavailable_reason:
+            self._discovery_failures[symbol] = unavailable_reason
+            LOG.warning(
+                "IG_MARKET_DISCOVERY | symbol=%s | status=UNAVAILABLE | reason=%s",
+                symbol, unavailable_reason,
+            )
+            return None
         self._markets[symbol] = None
+        self._discovery_failures[symbol] = "IG_MARKET_NOT_FOUND"
         LOG.info("IG_MARKET_DISCOVERY | symbol=%s | status=NOT_FOUND", symbol)
         return None
 
@@ -314,7 +388,10 @@ class IGMarketDataProvider:
             _, payload = self._perform(request)
             return payload
         except HTTPError as exc:
-            detail = _http_error_detail(exc)
+            detail = _safe_diagnostic(
+                _http_error_detail(exc),
+                (self.api_key, self.identifier, self.password, self._cst, self._security_token),
+            )
             if exc.code in {401, 403} and reauthenticate and _session_error(detail):
                 self._authenticated = False
                 self._metrics["reauth"] += 1
@@ -333,9 +410,9 @@ class IGMarketDataProvider:
             with response as opened:
                 raw = opened.read()
                 payload = json.loads(raw or b"{}")
-                return _ResponseHeaders(opened.headers), payload
+                return _ResponseHeaders(opened.headers, _response_status(opened)), payload
         raw = response.read()
-        return _ResponseHeaders(response.headers), json.loads(raw or b"{}")
+        return _ResponseHeaders(response.headers, _response_status(response)), json.loads(raw or b"{}")
 
     def _initialize(self) -> None:
         with closing(sqlite3.connect(self.cache_path)) as connection, connection:
@@ -390,6 +467,7 @@ class IGMarketDataProvider:
 @dataclass(frozen=True)
 class _ResponseHeaders:
     headers: object
+    status: int
 
 
 def _select_market(symbol: str, alias: str, markets: object) -> Mapping[str, object] | None:
@@ -520,14 +598,53 @@ def _candle_execution(snapshot, fresh: bool, provider: str) -> ExecutionQuality:
 
 
 def _http_error_detail(exc: HTTPError) -> str:
+    code, message = _http_error_fields(exc)
+    return code or message or str(exc.reason or "unknown")
+
+
+def _http_error_fields(exc: HTTPError) -> tuple[str, str]:
     try:
         raw = exc.read()
         if not raw:
-            return exc.reason or "unknown"
+            return "", str(exc.reason or "unknown")
         payload = json.loads(raw)
-        return str(payload.get("errorCode") or payload.get("message") or payload)
+        if isinstance(payload, Mapping):
+            return (
+                str(payload.get("errorCode") or payload.get("code") or ""),
+                str(payload.get("message") or payload.get("errorMessage") or exc.reason or ""),
+            )
+        return "", str(payload)
     except Exception:
-        return str(exc.reason or "unknown")
+        return "", str(exc.reason or "unknown")
+
+
+def _response_status(response) -> int:
+    status = getattr(response, "status", None)
+    if status is None and hasattr(response, "getcode"):
+        status = response.getcode()
+    try:
+        return int(status) if status is not None else 200
+    except (TypeError, ValueError):
+        return 200
+
+
+def _provider_failure_reason(exc: Exception) -> str:
+    detail = str(exc).upper()
+    if isinstance(exc, IGRateLimited) or "RATE_LIMIT" in detail:
+        return "IG_RATE_LIMITED"
+    if "AUTH" in detail or "SESSION" in detail or "TOKEN" in detail:
+        return "IG_AUTH_FAILED"
+    if "MARKET_NOT_FOUND" in detail:
+        return "IG_MARKET_NOT_FOUND"
+    return "IG_DATA_UNAVAILABLE"
+
+
+def _safe_diagnostic(value: object, secrets: Sequence[str]) -> str:
+    text = str(value or "").replace("\r", " ").replace("\n", " ")
+    for secret in secrets:
+        if secret:
+            text = text.replace(secret, "[REDACTED]")
+    return text[:300]
 
 
 def _session_error(detail: str) -> bool:
