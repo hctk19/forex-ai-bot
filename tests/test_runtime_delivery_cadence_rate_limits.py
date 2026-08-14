@@ -12,7 +12,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from urllib.error import HTTPError
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pandas as pd
 import pytest
@@ -113,14 +113,16 @@ def test_main_waits_after_completed_scan_without_overlap():
         events.append((reason, seconds))
         raise RuntimeError("stop after first cycle")
 
+    provider = Mock()
     with patch.dict(os.environ, {"RUN_ONCE": "false", "SCAN_INTERVAL_SEC": "300"}), \
-         patch("market_analyst.app.HybridMarketDataProvider", return_value=object()), \
+         patch("market_analyst.app.HybridMarketDataProvider", return_value=provider), \
          patch("market_analyst.app._log_telegram_status"), \
          patch("market_analyst.app.scan_once", side_effect=run_scan), \
          patch("market_analyst.app.time.monotonic", side_effect=(100.0, 182.0)), \
          patch("market_analyst.app._sleep", side_effect=stop_after_sleep):
         with pytest.raises(RuntimeError, match="stop after first cycle"):
             main()
+    provider.startup.assert_called_once_with()
     assert events == ["scan", ("SCAN_INTERVAL", 218.0)]
 
 
