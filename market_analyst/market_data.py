@@ -92,6 +92,7 @@ class TwelveDataV2Provider:
         self.rate_limit_retries = max(0, int(os.getenv("TWELVEDATA_429_MAX_RETRIES", "1")))
         self.backoff_base = max(0.0, float(os.getenv("TWELVEDATA_BACKOFF_BASE_SEC", "2")))
         self.provider_cooldown = max(0.0, float(os.getenv("TWELVEDATA_PROVIDER_COOLDOWN_SEC", "60")))
+        self.route_circuit_seconds = max(1, int(os.getenv("TWELVEDATA_ROUTE_CIRCUIT_SEC", "900")))
         self.cache_grace = max(0, int(os.getenv("TWELVEDATA_CACHE_GRACE_SEC", "20")))
         state_dir = Path(os.getenv("V2_STATE_DIR", "."))
         self.cache_path = Path(cache_path) if cache_path is not None else state_dir / "twelvedata_cache.sqlite3"
@@ -99,6 +100,7 @@ class TwelveDataV2Provider:
         self._cache: dict[tuple[str, Timeframe, int], tuple[datetime, tuple[Candle, ...]]] = {}
         self.budget = RequestBudget(self.cache_path)
         self._metrics = {"cache_hits": 0, "cache_misses": 0, "http_requests": 0, "429_count": 0}
+        self._circuit_logs: set[tuple[str, str, str]] = set()
         self._initialize_cache()
         self._unusable_routes = self._load_unusable_routes()
 
@@ -119,6 +121,19 @@ class TwelveDataV2Provider:
         if not self.api_key:
             raise TwelveDataUnavailable("TWELVE_KEY is required by the V2 market data provider.")
         route = (symbol, timeframe.value)
+        circuit = self._active_route_circuit(symbol, timeframe)
+        if circuit is not None:
+            reason, expires_at = circuit
+            log_key = (symbol, timeframe.value, expires_at.isoformat())
+            if log_key not in self._circuit_logs:
+                self._circuit_logs.add(log_key)
+                LOG.warning(
+                    "TD_CIRCUIT_OPEN | symbol=%s | timeframe=%s | reason=%s | expires_at=%s",
+                    symbol, timeframe.value, reason, expires_at.isoformat(),
+                )
+            raise TwelveDataUnavailable(
+                f"TWELVEDATA_CIRCUIT_OPEN | symbol={symbol} | timeframe={timeframe.value} | reason={reason}"
+            )
         if route in self._unusable_routes:
             raise TwelveDataUnavailable(
                 f"TWELVEDATA_ROUTE_CONFIRMED_UNUSABLE | symbol={symbol} | timeframe={timeframe.value}"
@@ -140,6 +155,7 @@ class TwelveDataV2Provider:
                     })
                 candles = tuple(normalize_candles(closed, symbol=symbol, timeframe=timeframe, provider="twelvedata-v2").candles)
         except TwelveDataRateLimited:
+            self._open_route_circuit(symbol, timeframe, "RATE_LIMITED")
             fallback = self._read_cache(key, minimum_refresh_seconds=minimum_refresh_seconds)
             if fallback is not None:
                 LOG.info("TD_CACHE_FALLBACK | symbol=%s | timeframe=%s", symbol, timeframe.value)
@@ -148,6 +164,7 @@ class TwelveDataV2Provider:
             raise
         except TwelveDataUnavailable as exc:
             if _permanent_twelvedata_failure(str(exc)):
+                self._open_route_circuit(symbol, timeframe, _twelvedata_failure_code(str(exc)))
                 self._mark_unusable_route(symbol, timeframe, str(exc))
             raise
         self._write_cache(key, candles)
@@ -347,6 +364,12 @@ class TwelveDataV2Provider:
                 symbol TEXT NOT NULL,timeframe TEXT NOT NULL,reason TEXT NOT NULL,
                 confirmed_at TEXT NOT NULL,PRIMARY KEY(symbol,timeframe))"""
             )
+            connection.execute(
+                """CREATE TABLE IF NOT EXISTS provider_route_circuits (
+                provider TEXT NOT NULL,symbol TEXT NOT NULL,timeframe TEXT NOT NULL,
+                reason TEXT NOT NULL,expires_at TEXT NOT NULL,
+                PRIMARY KEY(provider,symbol,timeframe))"""
+            )
 
     def _load_unusable_routes(self) -> set[tuple[str, str]]:
         with closing(sqlite3.connect(self.cache_path)) as connection:
@@ -363,6 +386,43 @@ class TwelveDataV2Provider:
                 reason=excluded.reason,confirmed_at=excluded.confirmed_at""",
                 (symbol, timeframe.value, reason, datetime.now(UTC).isoformat()),
             )
+
+    def _open_route_circuit(self, symbol: str, timeframe: Timeframe, reason: str) -> None:
+        expires_at = datetime.now(UTC) + timedelta(seconds=self.route_circuit_seconds)
+        with closing(sqlite3.connect(self.cache_path)) as connection, connection:
+            connection.execute(
+                """INSERT INTO provider_route_circuits
+                (provider,symbol,timeframe,reason,expires_at) VALUES(?,?,?,?,?)
+                ON CONFLICT(provider,symbol,timeframe) DO UPDATE SET
+                reason=excluded.reason,expires_at=excluded.expires_at""",
+                ("twelvedata", symbol, timeframe.value, reason, expires_at.isoformat()),
+            )
+        LOG.warning(
+            "TD_CIRCUIT_OPENED | symbol=%s | timeframe=%s | reason=%s | cooldown_seconds=%s",
+            symbol, timeframe.value, reason, self.route_circuit_seconds,
+        )
+
+    def _active_route_circuit(
+        self, symbol: str, timeframe: Timeframe,
+    ) -> tuple[str, datetime] | None:
+        now = datetime.now(UTC)
+        with closing(sqlite3.connect(self.cache_path)) as connection, connection:
+            row = connection.execute(
+                """SELECT reason,expires_at FROM provider_route_circuits
+                WHERE provider=? AND symbol=? AND timeframe=?""",
+                ("twelvedata", symbol, timeframe.value),
+            ).fetchone()
+            if not row:
+                return None
+            expires_at = datetime.fromisoformat(row[1])
+            if expires_at <= now:
+                connection.execute(
+                    """DELETE FROM provider_route_circuits
+                    WHERE provider=? AND symbol=? AND timeframe=?""",
+                    ("twelvedata", symbol, timeframe.value),
+                )
+                return None
+        return str(row[0]), expires_at
 
     def _read_cache(self, key: tuple[str, Timeframe, int], *, minimum_refresh_seconds: int | None = None, allow_stale: bool = False) -> tuple[Candle, ...] | None:
         now = datetime.now(UTC)
@@ -556,6 +616,16 @@ def _permanent_twelvedata_failure(message: str) -> bool:
         "TWELVEDATA_SYMBOL_NOT_FOUND", "TWELVEDATA_INTERVAL_UNSUPPORTED",
         "TWELVEDATA_ACCESS_NOT_AVAILABLE", "TWELVEDATA_PLAN_RESTRICTION",
     ))
+
+
+def _twelvedata_failure_code(message: str) -> str:
+    for code in (
+        "TWELVEDATA_SYMBOL_NOT_FOUND", "TWELVEDATA_INTERVAL_UNSUPPORTED",
+        "TWELVEDATA_ACCESS_NOT_AVAILABLE", "TWELVEDATA_PLAN_RESTRICTION",
+    ):
+        if code in message:
+            return code.removeprefix("TWELVEDATA_")
+    return "PROVIDER_UNAVAILABLE"
 
 
 @dataclass(frozen=True)

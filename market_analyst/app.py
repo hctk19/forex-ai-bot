@@ -37,6 +37,12 @@ LOG = logging.getLogger("market_analyst")
 _DEFAULT_INTERPRETER = object()
 _DEFAULT_TRADE_REVIEWER = object()
 _DEFAULT_WEB_RESEARCHER = object()
+_CANDIDATE_BLOCKERS = (
+    "NO_DIRECTION", "TREND_ALIGNMENT", "QUALITY_THRESHOLD", "SESSION_GATE",
+    "FRESHNESS_GATE", "STRUCTURE_GATE", "VOLATILITY_GATE", "CHASE_GATE",
+    "TRADE_PLAN", "STOP_VALIDATION", "TARGET_VALIDATION", "MIN_RR",
+    "EXECUTION_GATE", "OTHER",
+)
 
 
 def main() -> None:
@@ -108,6 +114,7 @@ def scan_once(
         "WEB_RESEARCH_UNAVAILABLE": 0,
     }
     quality_counts = {"A+": 0, "A": 0, "B": 0}
+    candidate_blockers = {name: 0 for name in _CANDIDATE_BLOCKERS}
     unavailable_causes: dict[str, str] = {}
     interpreter = OpenAISemanticInterpreter() if semantic_interpreter is _DEFAULT_INTERPRETER else semantic_interpreter
     reviewer = OpenAITradeReviewer(database_path) if trade_reviewer is _DEFAULT_TRADE_REVIEWER else trade_reviewer
@@ -157,6 +164,7 @@ def scan_once(
                 execution=execution, news_macro=news_macro, macro_observations=observations,
             )
             analysis = _apply_data_freshness_gate(analysis, profile, provider, snapshot, now)
+            raw_direction = _candidate_raw_direction(analysis)
             if analysis.decision.value in {"BUY", "SELL"}:
                 execution = provider.execution_quality(snapshot, allow_http=True)
                 analysis = analyze_market(
@@ -164,6 +172,23 @@ def scan_once(
                     execution=execution, news_macro=news_macro, macro_observations=observations,
                 )
                 analysis = _apply_data_freshness_gate(analysis, profile, provider, snapshot, now)
+            diagnostic = _candidate_diagnostic(
+                analysis, raw_direction=raw_direction, execution=execution,
+                provider_name=_provider_name_for_diagnostic(provider, profile.symbol),
+            )
+            if diagnostic is not None:
+                candidate_blockers[diagnostic["blocked_at"]] += 1
+                if diagnostic["raw_direction"] != "NONE":
+                    LOG.info(
+                        "CANDIDATE_TRACE | symbol=%s | raw_direction=%s | confidence=%s | "
+                        "quality=%s | blocked_at=%s | reason=%s | provider=%s | "
+                        "market_open=%s | data_fresh=%s",
+                        diagnostic["symbol"], diagnostic["raw_direction"],
+                        diagnostic["confidence"], diagnostic["quality"],
+                        diagnostic["blocked_at"], diagnostic["reason"],
+                        diagnostic["provider"], diagnostic["market_open"],
+                        diagnostic["data_fresh"],
+                    )
             reviewed_candidate = None
             review = None
             review_persisted = False
@@ -248,6 +273,10 @@ def scan_once(
                 analysis_seconds += time.monotonic() - analysis_started
     LOG.info("SCAN_STAGE | stage=twelvedata | seconds=%.4f", twelvedata_seconds)
     LOG.info("SCAN_STAGE | stage=analysis | seconds=%.4f", analysis_seconds)
+    LOG.info(
+        "CANDIDATE_BLOCKERS | %s",
+        " ".join(f"{name}={candidate_blockers[name]}" for name in _CANDIDATE_BLOCKERS),
+    )
     _log_market_data_summary(provider)
     metrics = semantic_batch.metrics
     LOG.info(
@@ -309,6 +338,125 @@ def _ai_block_code(review, *, required: bool) -> str | None:
     if required and review.verdict == TradeAIVerdict.NO_OPINION:
         return "AI_NO_OPINION"
     return None
+
+
+def _provider_name_for_diagnostic(provider, symbol: str) -> str:
+    try:
+        return str(provider.provider_name(symbol)) if hasattr(provider, "provider_name") else "unknown"
+    except Exception:
+        return "unknown"
+
+
+def _candidate_diagnostic(analysis, *, raw_direction: str | None, execution, provider_name: str):
+    """Describe an existing non-actionable result without changing that result."""
+    if analysis.decision in {Decision.BUY, Decision.SELL} and analysis.setup_quality in {
+        SetupQuality.A, SetupQuality.A_PLUS,
+    }:
+        return None
+    blocked_at = _candidate_blocker(analysis)
+    reason = _candidate_reason(analysis)
+    market_open = getattr(execution, "market_open", None)
+    data_fresh = bool(getattr(execution, "data_is_fresh", False)) and blocked_at != "FRESHNESS_GATE"
+    return {
+        "symbol": analysis.asset,
+        "raw_direction": raw_direction or "NONE",
+        "confidence": analysis.confidence,
+        "quality": analysis.setup_quality.value,
+        "blocked_at": blocked_at,
+        "reason": _safe_log_value(reason),
+        "provider": getattr(execution, "provider", None) or provider_name,
+        "market_open": "unknown" if market_open is None else str(bool(market_open)).lower(),
+        "data_fresh": str(data_fresh).lower(),
+    }
+
+
+def _candidate_raw_direction(analysis) -> str | None:
+    if analysis.decision in {Decision.BUY, Decision.SELL}:
+        return analysis.decision.value
+    context = analysis.review_context if isinstance(analysis.review_context, dict) else {}
+    trends = context.get("timeframe_trends")
+    structure = context.get("market_structure")
+    if not isinstance(trends, dict) or not isinstance(structure, dict):
+        return None
+    context_structure = structure.get("context", structure)
+    bias = _enum_text(context_structure.get("bias")) if isinstance(context_structure, dict) else ""
+    directions = {
+        timeframe: _trend_value(trends.get(timeframe))
+        for timeframe in ("1w", "1d", "4h", "1h", "15m", "5m")
+    }
+    primary = directions["1h"]
+    matching = sum(directions[item] == primary for item in ("15m", "5m"))
+    opposing = sum(
+        directions[item] in {"bullish", "bearish"} and directions[item] != primary
+        for item in ("15m", "5m")
+    )
+    intraday = primary if primary in {"bullish", "bearish"} and matching >= 1 and opposing <= 1 else None
+    weights = {"1w": 25, "1d": 25, "4h": 20, "1h": 15, "15m": 10, "5m": 5}
+    bullish = sum(weights[item] for item, value in directions.items() if value == "bullish")
+    bearish = sum(weights[item] for item, value in directions.items() if value == "bearish")
+    dominant = "bullish" if bullish >= bearish and bullish else "bearish" if bearish else None
+    candidate = intraday or dominant
+    if candidate == "bullish" and bias == "bullish":
+        return "BUY"
+    if candidate == "bearish" and bias == "bearish":
+        return "SELL"
+    return None
+
+
+def _trend_value(value) -> str:
+    if isinstance(value, dict):
+        value = value.get("direction")
+    return _enum_text(value)
+
+
+def _enum_text(value) -> str:
+    raw = getattr(value, "value", value)
+    return str(raw or "").casefold()
+
+
+def _candidate_reason(analysis) -> str:
+    reasons = analysis.waiting_conditions or analysis.invalidation_conditions
+    return str(reasons[0] if reasons else analysis.summary)
+
+
+def _candidate_blocker(analysis) -> str:
+    reason = _candidate_reason(analysis).casefold()
+    validation = analysis.trade_plan_validation
+    problems = " ".join(validation.problems).casefold() if validation else ""
+    plan_reason = problems or reason
+    if any(token in reason for token in ("yeterince güncel değil", "cache yaşı", "verisi mevcut değil")):
+        return "FRESHNESS_GATE"
+    if validation is not None and not validation.is_valid:
+        if "minimum risk/getiri" in plan_reason:
+            return "MIN_RR"
+        if "stop" in plan_reason or "geçersizlik seviyesi" in plan_reason:
+            return "STOP_VALIDATION"
+        if "hedef" in plan_reason or "karşıt bölge" in plan_reason:
+            return "TARGET_VALIDATION"
+        return "TRADE_PLAN"
+    if any(token in reason for token in ("uygulama kalitesi", "spread", "bid/ask", "canlı fiyat", "market closed", "piyasa kapalı")):
+        return "EXECUTION_GATE"
+    if "yüksek etkili" in reason or "seans" in reason:
+        return "SESSION_GATE"
+    if any(token in reason for token in ("volatilite", "rollover anomalisi")):
+        return "VOLATILITY_GATE"
+    if any(token in reason for token in ("fazla uzamış", "fiyat kovalanmamalı")):
+        return "CHASE_GATE"
+    if any(token in reason for token in ("piyasa yapısı", "price action", "yapı teyidi")) and "yönsel bir avantaj" not in reason:
+        return "STRUCTURE_GATE"
+    if "yönsel bir avantaj sunmuyor" in reason:
+        return "NO_DIRECTION"
+    if any(token in reason for token in ("trend uyumu", "teknik göstergeler", "adx", "trend işlemi")):
+        return "TREND_ALIGNMENT"
+    if any(token in reason for token in ("a/a+", "teknik kanıt kalitesi", "ek teyit")):
+        return "QUALITY_THRESHOLD"
+    if any(token in reason for token in ("işlem planı", "kurulum atr", "referans fiyat")):
+        return "TRADE_PLAN"
+    return "OTHER"
+
+
+def _safe_log_value(value: object) -> str:
+    return str(value or "").replace("\r", " ").replace("\n", " ").replace("|", "/")[:300]
 
 
 def _required_ai_block_code(review) -> str | None:
@@ -470,6 +618,13 @@ def _log_market_data_summary(provider) -> None:
 
 def _data_unavailable_cause(exc: Exception) -> str:
     message = str(exc).lower()
+    for category in (
+        "IG_MARKET_CLOSED", "IG_HISTORICAL_UNAVAILABLE", "IG_QUOTE_UNAVAILABLE",
+        "IG_AUTH_UNAVAILABLE", "IG_RATE_LIMITED", "IG_UNSUPPORTED_RESOLUTION",
+        "IG_UNSUPPORTED_EPIC", "IG_UNKNOWN_ERROR",
+    ):
+        if category.casefold() in message:
+            return category
     if "symbol_not_found" in message:
         return "TWELVEDATA_SYMBOL_NOT_FOUND"
     if "interval_unsupported" in message:

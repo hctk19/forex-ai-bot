@@ -48,9 +48,29 @@ IG_SEARCH_ALIASES: Mapping[str, tuple[str, ...]] = {
 class IGUnavailable(MarketDataUnavailable):
     """Controlled IG authentication, discovery or market-data failure."""
 
+    def __init__(
+        self, message: str, *, category: str | None = None,
+        http_status: int | None = None, error_code: str = "",
+        provider_message: str = "",
+    ) -> None:
+        super().__init__(message)
+        self.category = category
+        self.http_status = http_status
+        self.error_code = error_code
+        self.provider_message = provider_message
+
 
 class IGRateLimited(IGUnavailable):
     """IG rejected a market-data request because its allowance was exceeded."""
+
+    def __init__(
+        self, message: str, *, http_status: int | None = None,
+        error_code: str = "", provider_message: str = "",
+    ) -> None:
+        super().__init__(
+            message, category="IG_RATE_LIMITED", http_status=http_status,
+            error_code=error_code, provider_message=provider_message,
+        )
 
 
 @dataclass(frozen=True)
@@ -276,13 +296,28 @@ class IGMarketDataProvider:
             return cached
         market = self.discover_market(symbol)
         if market is None:
-            raise IGUnavailable(f"IG_MARKET_NOT_FOUND | symbol={symbol}")
+            failure = self.discovery_failure_reason(symbol) or "IG_MARKET_NOT_FOUND"
+            category = {
+                "IG_AUTH_FAILED": "IG_AUTH_UNAVAILABLE",
+                "IG_RATE_LIMITED": "IG_RATE_LIMITED",
+                "IG_MARKET_NOT_FOUND": "IG_UNSUPPORTED_EPIC",
+            }.get(failure, "IG_UNKNOWN_ERROR")
+            exc = IGUnavailable(
+                f"{category} | symbol={symbol}", category=category,
+                error_code=failure, provider_message="No usable IG epic was discovered.",
+            )
+            self._log_price_error(symbol, None, timeframe, self._SOURCE[timeframe][0], exc)
+            raise exc
         resolution, seconds = self._SOURCE[timeframe]
         source_limit = _source_limit(timeframe, limit)
-        payload = self._request(
-            "GET", f"/prices/{quote(market.ig_epic, safe='')}/{resolution}/{source_limit}",
-            version="3",
-        )
+        try:
+            payload = self._request(
+                "GET", f"/prices/{quote(market.ig_epic, safe='')}/{resolution}/{source_limit}",
+                version="2",
+            )
+        except IGUnavailable as exc:
+            self._log_price_error(symbol, market, timeframe, resolution, exc)
+            raise
         candles = _parse_prices(payload.get("prices", ()), seconds, datetime.now(UTC))
         if timeframe == Timeframe.WEEKLY:
             if len(candles) >= limit:
@@ -294,8 +329,20 @@ class IGMarketDataProvider:
             candles = _aggregate_fixed(candles, 4)
         candles = tuple(candles[-limit:])
         if not candles:
-            raise IGUnavailable(f"IG_EMPTY_DATA | symbol={symbol} | timeframe={timeframe.value}")
+            exc = IGUnavailable(
+                f"IG_HISTORICAL_UNAVAILABLE | symbol={symbol} | timeframe={timeframe.value}",
+                category="IG_HISTORICAL_UNAVAILABLE", http_status=200,
+                error_code="IG_EMPTY_DATA", provider_message="No completed candles returned.",
+            )
+            self._log_price_error(symbol, market, timeframe, resolution, exc)
+            raise exc
         self._write_candles(symbol, timeframe, limit, candles, minimum_refresh_seconds)
+        LOG.info(
+            "IG_CANDLES | symbol=%s | timeframe=%s | epic=%s | rows=%s | "
+            "latest_timestamp=%s | status=SUCCESS",
+            symbol, timeframe.value, market.ig_epic, len(candles),
+            candles[-1].timestamp.isoformat(),
+        )
         return candles
 
     def cached_candles(
@@ -343,13 +390,34 @@ class IGMarketDataProvider:
             return _candle_execution(snapshot, fresh, "IG")
         market = self.discover_market(snapshot.symbol)
         if market is None:
-            raise IGUnavailable(f"IG_MARKET_NOT_FOUND | symbol={snapshot.symbol}")
-        payload = self._request("GET", f"/markets/{quote(market.ig_epic, safe='')}", version="3")
+            failure = self.discovery_failure_reason(snapshot.symbol) or "IG_MARKET_NOT_FOUND"
+            category = {
+                "IG_AUTH_FAILED": "IG_AUTH_UNAVAILABLE",
+                "IG_RATE_LIMITED": "IG_RATE_LIMITED",
+                "IG_MARKET_NOT_FOUND": "IG_UNSUPPORTED_EPIC",
+            }.get(failure, "IG_UNKNOWN_ERROR")
+            raise IGUnavailable(
+                f"{category} | symbol={snapshot.symbol}",
+                category=category, error_code=failure,
+            )
+        try:
+            payload = self._request("GET", f"/markets/{quote(market.ig_epic, safe='')}", version="3")
+        except IGUnavailable as exc:
+            if exc.category == "IG_MARKET_CLOSED":
+                return _market_closed_execution(snapshot, fresh, "IG")
+            raise
         snap = payload.get("snapshot") if isinstance(payload.get("snapshot"), Mapping) else {}
+        market_status = str(snap.get("marketStatus") or "").upper()
+        if market_status in {"CLOSED", "OFFLINE", "SUSPENDED"}:
+            return _market_closed_execution(snapshot, fresh, "IG")
         bid = _number(snap.get("bid"))
         ask = _number(snap.get("offer", snap.get("ask")))
         if bid is None or ask is None or bid <= 0 or ask < bid:
-            raise IGUnavailable(f"IG_QUOTE_UNAVAILABLE | symbol={snapshot.symbol}")
+            raise IGUnavailable(
+                f"IG_QUOTE_UNAVAILABLE | symbol={snapshot.symbol}",
+                category="IG_QUOTE_UNAVAILABLE", http_status=200,
+                error_code="IG_INVALID_QUOTE", provider_message="Bid/ask is missing or invalid.",
+            )
         midpoint = (bid + ask) / 2
         spread = ask - bid
         spread_bps = spread / midpoint * 10_000
@@ -359,9 +427,13 @@ class IGMarketDataProvider:
             notes.append(f"Güncel spread {spread_bps:.2f} bps ve {maximum:.2f} bps sınırını aşıyor.")
         quote_timestamp = _quote_timestamp(snap)
         score = min(100, round(60 + (20 if fresh else 0) + (20 if spread_ok else 0)))
+        LOG.info(
+            "IG_QUOTE | symbol=%s | bid=%s | ask=%s | midpoint=%s | status=SUCCESS",
+            snapshot.symbol, bid, ask, midpoint,
+        )
         return ExecutionQuality(
             score, spread_ok, fresh, tuple(notes), midpoint, "IG canlı bid/ask orta fiyatı",
-            bid, ask, spread_bps, "IG", spread, quote_timestamp, None,
+            bid, ask, spread_bps, "IG", spread, quote_timestamp, None, True,
         )
 
     def reset_scan_metrics(self) -> None:
@@ -375,7 +447,7 @@ class IGMarketDataProvider:
         reauthenticate: bool = True,
     ) -> Mapping[str, object]:
         if not self.authenticate():
-            raise IGUnavailable("IG_AUTH_UNAVAILABLE")
+            raise IGUnavailable("IG_AUTH_UNAVAILABLE", category="IG_AUTH_UNAVAILABLE")
         url = f"{self.base_url}{path}"
         if params:
             url += "?" + urlencode(params)
@@ -388,20 +460,49 @@ class IGMarketDataProvider:
             _, payload = self._perform(request)
             return payload
         except HTTPError as exc:
-            detail = _safe_diagnostic(
-                _http_error_detail(exc),
-                (self.api_key, self.identifier, self.password, self._cst, self._security_token),
-            )
+            secrets = (self.api_key, self.identifier, self.password, self._cst, self._security_token)
+            provider_code, provider_message = _http_error_fields(exc)
+            safe_code = _safe_diagnostic(provider_code, secrets)
+            safe_message = _safe_diagnostic(provider_message, secrets)
+            detail = safe_code or safe_message or str(exc.reason or "unknown")
             if exc.code in {401, 403} and reauthenticate and _session_error(detail):
                 self._authenticated = False
                 self._metrics["reauth"] += 1
                 if self.authenticate(force=True):
                     return self._request(method, path, version=version, params=params, reauthenticate=False)
             if exc.code == 429 or "allowance" in detail.lower():
-                raise IGRateLimited(f"IG_RATE_LIMITED | endpoint={path} | status={exc.code}") from None
-            raise IGUnavailable(f"IG_PROVIDER_ERROR | endpoint={path} | status={exc.code} | detail={detail}") from None
+                raise IGRateLimited(
+                    f"IG_RATE_LIMITED | endpoint={path} | status={exc.code}",
+                    http_status=exc.code, error_code=safe_code,
+                    provider_message=safe_message,
+                ) from None
+            category = _classify_ig_http_error(
+                safe_code, safe_message, status=exc.code, endpoint=path,
+            )
+            raise IGUnavailable(
+                f"{category} | endpoint={path} | status={exc.code} | error_code={safe_code}",
+                category=category, http_status=exc.code, error_code=safe_code,
+                provider_message=safe_message,
+            ) from None
         except (TimeoutError, URLError) as exc:
-            raise IGUnavailable(f"IG_NETWORK_UNAVAILABLE | endpoint={path} | error={type(exc).__name__}") from None
+            raise IGUnavailable(
+                f"IG_UNKNOWN_ERROR | endpoint={path} | error={type(exc).__name__}",
+                category="IG_UNKNOWN_ERROR", provider_message=type(exc).__name__,
+            ) from None
+
+    @staticmethod
+    def _log_price_error(
+        symbol: str, market: IGMarket | None, timeframe: Timeframe,
+        resolution: str, exc: IGUnavailable,
+    ) -> None:
+        LOG.warning(
+            "IG_PRICE_ERROR | symbol=%s | epic=%s | timeframe=%s | resolution=%s | "
+            "http_status=%s | error_code=%s | error_message=%s | classification=%s",
+            symbol, market.ig_epic if market else "unavailable", timeframe.value,
+            resolution, exc.http_status if exc.http_status is not None else "unavailable",
+            exc.error_code or "unavailable",
+            _safe_diagnostic(exc.provider_message or str(exc), ()), exc.category,
+        )
 
     def _perform(self, request: Request):
         self._metrics["http_requests"] += 1
@@ -597,6 +698,16 @@ def _candle_execution(snapshot, fresh: bool, provider: str) -> ExecutionQuality:
     return ExecutionQuality(70, None, fresh, (), reference, source, provider=provider)
 
 
+def _market_closed_execution(snapshot, fresh: bool, provider: str) -> ExecutionQuality:
+    base = _candle_execution(snapshot, fresh, provider)
+    return ExecutionQuality(
+        30, False, fresh,
+        ("IG piyasası kapalı; canlı ve uygulanabilir bir giriş fiyatı doğrulanamadı.",),
+        base.reference_price, base.reference_price_source,
+        provider=provider, market_open=False,
+    )
+
+
 def _http_error_detail(exc: HTTPError) -> str:
     code, message = _http_error_fields(exc)
     return code or message or str(exc.reason or "unknown")
@@ -629,6 +740,9 @@ def _response_status(response) -> int:
 
 
 def _provider_failure_reason(exc: Exception) -> str:
+    category = getattr(exc, "category", None)
+    if category:
+        return str(category)
     detail = str(exc).upper()
     if isinstance(exc, IGRateLimited) or "RATE_LIMIT" in detail:
         return "IG_RATE_LIMITED"
@@ -637,6 +751,31 @@ def _provider_failure_reason(exc: Exception) -> str:
     if "MARKET_NOT_FOUND" in detail:
         return "IG_MARKET_NOT_FOUND"
     return "IG_DATA_UNAVAILABLE"
+
+
+def _classify_ig_http_error(
+    error_code: str, message: str, *, status: int, endpoint: str,
+) -> str:
+    detail = f"{error_code} {message}".casefold()
+    if status == 429 or any(token in detail for token in ("allowance", "rate limit", "too many")):
+        return "IG_RATE_LIMITED"
+    if status in {401, 403} and any(token in detail for token in ("security", "token", "session", "auth")):
+        return "IG_AUTH_UNAVAILABLE"
+    if any(token in detail for token in ("market.closed", "market is closed", "market closed")):
+        return "IG_MARKET_CLOSED"
+    if "/prices/" in endpoint and any(token in detail for token in (
+        "resolution", "interval", "unsupported timeframe", "invalid timeframe",
+    )):
+        return "IG_UNSUPPORTED_RESOLUTION"
+    if any(token in detail for token in (
+        "instrument not found", "epic not found", "invalid epic", "market not found",
+    )):
+        return "IG_UNSUPPORTED_EPIC"
+    if "/prices/" in endpoint:
+        return "IG_HISTORICAL_UNAVAILABLE"
+    if endpoint.startswith("/markets/"):
+        return "IG_QUOTE_UNAVAILABLE"
+    return "IG_UNKNOWN_ERROR"
 
 
 def _safe_diagnostic(value: object, secrets: Sequence[str]) -> str:

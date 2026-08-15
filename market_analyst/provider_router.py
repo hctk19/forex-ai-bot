@@ -280,6 +280,9 @@ class HybridMarketDataProvider:
 
 
 def _ig_failure_reason(exc: Exception) -> str:
+    category = getattr(exc, "category", None)
+    if category:
+        return str(category)
     detail = str(exc).upper()
     if isinstance(exc, IGRateLimited) or "RATE_LIMIT" in detail:
         return "IG_RATE_LIMITED"

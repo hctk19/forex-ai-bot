@@ -46,6 +46,7 @@ class ExecutionQuality:
     spread: float | None = None
     quote_timestamp: datetime | None = None
     proxy_type: str | None = None
+    market_open: bool | None = None
 
     def __post_init__(self) -> None:
         if not 0 <= self.score <= 100:
