@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Mapping
 
@@ -63,6 +63,7 @@ class HybridMarketDataProvider:
         self._started = False
         self._route_logs: set[str] = set()
         self._fallback_logs: set[tuple[str, str, str]] = set()
+        self._effective_sources: dict[tuple[str, object], str] = {}
 
     def startup(self) -> None:
         if self._started:
@@ -119,7 +120,9 @@ class HybridMarketDataProvider:
         provider = self.provider_for(symbol)
         provider_symbol = self._twelvedata_symbol(symbol) if provider is self.twelve_data else symbol
         try:
-            return provider.get_completed_candles(provider_symbol, timeframe, limit, **kwargs)
+            candles = provider.get_completed_candles(provider_symbol, timeframe, limit, **kwargs)
+            self._effective_sources[(symbol, timeframe)] = self._provider_label(provider)
+            return candles
         except MarketDataUnavailable as exc:
             if provider is not self.ig:
                 raise
@@ -141,6 +144,9 @@ class HybridMarketDataProvider:
 
     def cache_fetched_at(self, symbol, timeframe, limit):
         provider = self.provider_for(symbol)
+        effective = self._effective_sources.get((symbol, timeframe))
+        if effective:
+            provider = self._provider_for_label(effective)
         provider_symbol = self._twelvedata_symbol(symbol) if provider is self.twelve_data else symbol
         fetched_at = provider.cache_fetched_at(provider_symbol, timeframe, limit)
         if fetched_at is not None or provider is not self.ig:
@@ -151,12 +157,46 @@ class HybridMarketDataProvider:
                 return fetched_at
         return None
 
+    def effective_provider_name(self, symbol: str, timeframe=None) -> str:
+        if timeframe is not None:
+            effective = self._effective_sources.get((symbol, timeframe))
+            if effective:
+                return effective
+        values = {
+            value for (candidate, _), value in self._effective_sources.items()
+            if candidate == symbol
+        }
+        if len(values) == 1:
+            return next(iter(values))
+        if values:
+            return "mixed:" + "+".join(sorted(values))
+        return self.provider_name(symbol)
+
+    def freshness_metadata(self, symbol, timeframe, limit, *, freshness_limit_seconds=None):
+        effective = self.effective_provider_name(symbol, timeframe)
+        provider = self._provider_for_label(effective) if not effective.startswith("mixed:") else self.provider_for(symbol)
+        if hasattr(provider, "freshness_metadata"):
+            metadata = dict(provider.freshness_metadata(
+                symbol, timeframe, limit,
+                freshness_limit_seconds=freshness_limit_seconds,
+            ))
+        else:
+            metadata = {}
+        metadata["primary_provider"] = self.provider_name(symbol)
+        metadata["effective_provider"] = effective
+        return metadata
+
     def execution_quality(self, snapshot, **kwargs):
         provider = self.provider_for(snapshot.symbol)
         if provider is self.twelve_data:
             kwargs["provider_symbol"] = self._twelvedata_symbol(snapshot.symbol)
         try:
-            return provider.execution_quality(snapshot, **kwargs)
+            quality = provider.execution_quality(snapshot, **kwargs)
+            if provider is self.ig and kwargs.get("allow_http") is False:
+                effective = self.effective_provider_name(snapshot.symbol)
+                if effective and not effective.startswith("mixed:") and effective != "ig":
+                    quality = replace(quality, provider=effective)
+            return quality
         except MarketDataUnavailable as exc:
             if provider is not self.ig:
                 raise
@@ -194,6 +234,7 @@ class HybridMarketDataProvider:
         self.twelve_data.reset_scan_metrics()
         self.yfinance.reset_scan_metrics()
         self.ig.reset_scan_metrics()
+        self._effective_sources = {}
 
     def scan_metrics(self) -> Mapping[str, int]:
         td = self.twelve_data.scan_metrics()
@@ -245,7 +286,9 @@ class HybridMarketDataProvider:
         for provider, provider_symbol in self._fallbacks(symbol):
             try:
                 self._log_fallback(symbol, provider, reason)
-                return provider.get_completed_candles(provider_symbol, timeframe, limit, **kwargs)
+                candles = provider.get_completed_candles(provider_symbol, timeframe, limit, **kwargs)
+                self._effective_sources[(symbol, timeframe)] = self._provider_label(provider)
+                return candles
             except MarketDataUnavailable as exc:
                 failures.append(str(exc))
         raise MarketDataUnavailable(
@@ -277,6 +320,9 @@ class HybridMarketDataProvider:
 
     def _provider_label(self, provider) -> str:
         return "ig" if provider is self.ig else "twelvedata" if provider is self.twelve_data else "yfinance"
+
+    def _provider_for_label(self, label: str):
+        return self.ig if label == "ig" else self.twelve_data if label == "twelvedata" else self.yfinance
 
 
 def _ig_failure_reason(exc: Exception) -> str:

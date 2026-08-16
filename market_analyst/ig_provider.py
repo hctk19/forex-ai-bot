@@ -10,6 +10,7 @@ import json
 import logging
 import os
 import sqlite3
+import time
 from contextlib import closing
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
@@ -122,6 +123,10 @@ class IGMarketDataProvider:
         self._auth_provider_code = ""
         self._auth_provider_message = ""
         self._metrics = {"http_requests": 0, "cache_hits": 0, "cache_misses": 0, "reauth": 0}
+        self._historical_circuit_until = 0.0
+        self._historical_circuit_reason: str | None = None
+        self._historical_recovery_probe_used = False
+        self._historical_skip_logs: set[tuple[str, Timeframe]] = set()
         self._initialize()
 
     @property
@@ -310,12 +315,22 @@ class IGMarketDataProvider:
             raise exc
         resolution, seconds = self._SOURCE[timeframe]
         source_limit = _source_limit(timeframe, limit)
+        if not self._historical_network_permitted(symbol, timeframe):
+            raise IGUnavailable(
+                f"IG_HISTORICAL_UNAVAILABLE | symbol={symbol} | timeframe={timeframe.value} "
+                "| reason=ACCOUNT_HISTORICAL_ALLOWANCE_EXCEEDED",
+                category="IG_HISTORICAL_UNAVAILABLE",
+                error_code="error.public-api.exceeded-account-historical-data-allowance",
+                provider_message="IG historical allowance circuit is active.",
+            )
         try:
             payload = self._request(
                 "GET", f"/prices/{quote(market.ig_epic, safe='')}/{resolution}/{source_limit}",
                 version="2",
             )
         except IGUnavailable as exc:
+            if _is_historical_allowance_error(exc.error_code):
+                self._open_historical_circuit()
             self._log_price_error(symbol, market, timeframe, resolution, exc)
             raise
         candles = _parse_prices(payload.get("prices", ()), seconds, datetime.now(UTC))
@@ -337,6 +352,7 @@ class IGMarketDataProvider:
             self._log_price_error(symbol, market, timeframe, resolution, exc)
             raise exc
         self._write_candles(symbol, timeframe, limit, candles, minimum_refresh_seconds)
+        self._recover_historical_circuit()
         LOG.info(
             "IG_CANDLES | symbol=%s | timeframe=%s | epic=%s | rows=%s | "
             "latest_timestamp=%s | status=SUCCESS",
@@ -438,9 +454,51 @@ class IGMarketDataProvider:
 
     def reset_scan_metrics(self) -> None:
         self._metrics = {"http_requests": 0, "cache_hits": 0, "cache_misses": 0, "reauth": 0}
+        self._historical_recovery_probe_used = False
+        self._historical_skip_logs = set()
 
     def scan_metrics(self) -> Mapping[str, int]:
         return dict(self._metrics)
+
+    def _historical_network_permitted(self, symbol: str, timeframe: Timeframe) -> bool:
+        if not self._historical_circuit_reason:
+            return True
+        if time.monotonic() < self._historical_circuit_until or self._historical_recovery_probe_used:
+            key = (symbol, timeframe)
+            if len(self._historical_skip_logs) < 5 and key not in self._historical_skip_logs:
+                self._historical_skip_logs.add(key)
+                LOG.info(
+                    "IG_HISTORICAL_CIRCUIT_SKIP | symbol=%s | timeframe=%s | "
+                    "reason=ACCOUNT_HISTORICAL_ALLOWANCE_EXCEEDED",
+                    symbol, timeframe.value,
+                )
+            return False
+        self._historical_recovery_probe_used = True
+        return True
+
+    def _open_historical_circuit(self) -> None:
+        seconds = max(1, int(os.getenv("IG_HISTORICAL_CIRCUIT_SECONDS", "1800")))
+        already_open = (
+            self._historical_circuit_reason == "ACCOUNT_HISTORICAL_ALLOWANCE_EXCEEDED"
+            and time.monotonic() < self._historical_circuit_until
+        )
+        self._historical_circuit_reason = "ACCOUNT_HISTORICAL_ALLOWANCE_EXCEEDED"
+        self._historical_circuit_until = time.monotonic() + seconds
+        self._historical_recovery_probe_used = True
+        if not already_open:
+            LOG.warning(
+                "IG_HISTORICAL_CIRCUIT_OPEN | "
+                "reason=ACCOUNT_HISTORICAL_ALLOWANCE_EXCEEDED | cooldown_seconds=%s",
+                seconds,
+            )
+
+    def _recover_historical_circuit(self) -> None:
+        if not self._historical_circuit_reason:
+            return
+        self._historical_circuit_reason = None
+        self._historical_circuit_until = 0.0
+        self._historical_recovery_probe_used = False
+        LOG.info("IG_HISTORICAL_CIRCUIT_RECOVERED | reason=SUCCESSFUL_FETCH")
 
     def _request(
         self, method: str, path: str, *, version: str, params: Mapping[str, object] | None = None,
@@ -751,6 +809,12 @@ def _provider_failure_reason(exc: Exception) -> str:
     if "MARKET_NOT_FOUND" in detail:
         return "IG_MARKET_NOT_FOUND"
     return "IG_DATA_UNAVAILABLE"
+
+
+def _is_historical_allowance_error(error_code: str) -> bool:
+    return error_code.strip().casefold() == (
+        "error.public-api.exceeded-account-historical-data-allowance"
+    )
 
 
 def _classify_ig_http_error(

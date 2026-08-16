@@ -101,15 +101,28 @@ class YFinanceProvider:
         self._metrics = _empty_metrics()
         self._sanitize_stats: dict[tuple[str, Timeframe], YFinanceSanitizeStats] = {}
         self._last_batch_failures: dict[str, str] = {}
+        self._rate_limit_until = 0.0
+        self._rate_limit_reason: str | None = None
+        self._recovery_probe_used = False
+        self._scan_refresh: dict[tuple[str, Timeframe], str] = {}
+        self._scan_cache_used: dict[tuple[str, Timeframe], bool] = {}
+        self._circuit_skip_logs: set[tuple[str, Timeframe]] = set()
         self._initialize()
 
     def get_completed_candles(
         self, symbol: str, timeframe: Timeframe, limit: int, *, minimum_refresh_seconds: int | None = None,
     ) -> Sequence[Candle]:
         minimum_valid = _minimum_valid(limit)
+        key = (symbol, timeframe)
         cached = self.cached_candles(symbol, timeframe, limit, allow_stale=False, minimum_refresh_seconds=minimum_refresh_seconds)
         if cached is not None and len(cached) >= minimum_valid:
+            self._scan_cache_used[key] = True
             return cached
+        if key in self._scan_refresh:
+            return self._stale_cache_or_unavailable(
+                symbol, timeframe, limit, minimum_valid,
+                reason=self._scan_refresh[key],
+            )
         if timeframe == Timeframe.H4:
             source_limit = max(H1_FOR_H4_HISTORY, limit) if limit >= 200 else max(limit * 4 + 8, limit)
             hourly = self.get_completed_candles(symbol, Timeframe.H1, source_limit, minimum_refresh_seconds=minimum_refresh_seconds)
@@ -118,6 +131,11 @@ class YFinanceProvider:
                 self._write_cache(symbol, Timeframe.H1, limit, tuple(hourly[-limit:]))
             candles = _aggregate(hourly, timeframe, 4)[-limit:]
         else:
+            if not self._network_permitted(symbol, timeframe):
+                return self._stale_cache_or_unavailable(
+                    symbol, timeframe, limit, minimum_valid,
+                    reason="SKIPPED_CIRCUIT",
+                )
             ticker = self.yahoo_symbol(symbol)
             interval, _ = self.INTERVALS[timeframe]
             period = self._history_period(symbol, timeframe, limit)
@@ -125,20 +143,22 @@ class YFinanceProvider:
             try:
                 frame = self._download(ticker, interval, period)
             except Exception as exc:
-                stale = self.cached_candles(symbol, timeframe, limit, allow_stale=True)
-                if stale is not None and len(stale) >= minimum_valid:
-                    LOG.info(
-                        "Yahoo request unavailable; stale cache retained symbol=%s timeframe=%s error=%s",
-                        symbol, timeframe.value, exc,
-                    )
-                    return stale
-                raise MarketDataUnavailable(
-                    f"Yahoo Finance request failed for {symbol} {timeframe.value}: {exc}"
-                ) from None
+                if _is_yahoo_rate_limit_error(exc):
+                    self._open_rate_limit_circuit()
+                    self._scan_refresh[key] = "RATE_LIMITED"
+                else:
+                    self._scan_refresh[key] = "UNAVAILABLE"
+                return self._stale_cache_or_unavailable(
+                    symbol, timeframe, limit, minimum_valid,
+                    reason=self._scan_refresh[key], detail=exc,
+                )
             candles = self._normalize_frame(symbol, timeframe, frame, required_rows=limit)[-limit:]
         if len(candles) < minimum_valid:
             raise MarketDataUnavailable(f"{symbol} {timeframe.value} has no completed Yahoo Finance candles.")
         self._write_cache(symbol, timeframe, limit, tuple(candles))
+        self._scan_refresh[key] = "SUCCESS"
+        self._scan_cache_used[key] = False
+        self._recover_rate_limit_circuit()
         return tuple(candles)
 
     def prepare_scan(self, refresh_policies: Mapping[str, Mapping[Timeframe, int]], *, limit: int | None = None) -> None:
@@ -163,6 +183,10 @@ class YFinanceProvider:
             for period, due in due_by_period.items():
                 for offset in range(0, len(due), batch_size):
                     self._refresh_batch(due[offset:offset + batch_size], timeframe, target_limit, period=period)
+                    if self._network_blocked():
+                        break
+                if self._network_blocked():
+                    break
             stage_name = {
                 Timeframe.WEEKLY: "yfinance_weekly", Timeframe.DAILY: "yfinance_daily",
                 Timeframe.H1: "yfinance_h1", Timeframe.M15: "yfinance_m15", Timeframe.M5: "yfinance_m5",
@@ -189,6 +213,10 @@ class YFinanceProvider:
     ) -> None:
         if not symbols:
             return
+        if not self._network_permitted(symbols[0], timeframe):
+            for symbol in symbols:
+                self._mark_circuit_skip(symbol, timeframe)
+            return
         tickers = tuple(self.yahoo_symbol(symbol) for symbol in symbols)
         interval, default_period = self.INTERVALS[timeframe]
         period = period or self._history_period(symbols[0], timeframe, limit) or default_period
@@ -199,13 +227,44 @@ class YFinanceProvider:
             self._last_batch_failures = {}
             frame = self._download_batch(tickers, interval, period)
         except Exception as exc:
+            result = "RATE_LIMITED" if _is_yahoo_rate_limit_error(exc) else "UNAVAILABLE"
+            if result == "RATE_LIMITED":
+                self._open_rate_limit_circuit()
+            for symbol in symbols:
+                self._scan_refresh[(symbol, timeframe)] = result
             LOG.warning("Yahoo batch unavailable interval=%s assets=%s error=%s", interval, len(symbols), exc)
             return
+        rate_limited_tickers = {
+            ticker for ticker, reason in self._last_batch_failures.items()
+            if _is_yahoo_rate_limit_error(reason)
+        }
+        if rate_limited_tickers:
+            self._open_rate_limit_circuit()
+            for symbol, ticker in zip(symbols, tickers):
+                if ticker.upper() in rate_limited_tickers:
+                    self._scan_refresh[(symbol, timeframe)] = "RATE_LIMITED"
+                    continue
+                try:
+                    self._store_downloaded_frame(
+                        symbol, ticker, timeframe, limit, frame, ticker_count=len(tickers),
+                    )
+                    self._scan_refresh[(symbol, timeframe)] = "SUCCESS"
+                    self._scan_cache_used[(symbol, timeframe)] = False
+                except Exception:
+                    self._scan_refresh[(symbol, timeframe)] = "UNAVAILABLE"
+            return
+        stored_any = False
         for symbol, ticker in zip(symbols, tickers):
             try:
                 self._store_downloaded_frame(
                     symbol, ticker, timeframe, limit, frame, ticker_count=len(tickers),
                 )
+                self._scan_refresh[(symbol, timeframe)] = "SUCCESS"
+                self._scan_cache_used[(symbol, timeframe)] = False
+                if timeframe == Timeframe.H1:
+                    self._scan_refresh[(symbol, Timeframe.H4)] = "SUCCESS"
+                    self._scan_cache_used[(symbol, Timeframe.H4)] = False
+                stored_any = True
             except Exception as exc:
                 transient = self._last_batch_failures.get(ticker.upper())
                 if transient and _is_transient_yahoo_error(transient):
@@ -213,7 +272,10 @@ class YFinanceProvider:
                         symbol, ticker, timeframe, limit, period, transient,
                     )
                 else:
+                    self._scan_refresh[(symbol, timeframe)] = "UNAVAILABLE"
                     LOG.warning("Yahoo batch asset unavailable symbol=%s interval=%s error=%s", symbol, interval, exc)
+        if stored_any:
+            self._recover_rate_limit_circuit()
 
     def _store_downloaded_frame(
         self, symbol: str, ticker: str, timeframe: Timeframe, limit: int,
@@ -248,6 +310,10 @@ class YFinanceProvider:
         self, symbol: str, ticker: str, timeframe: Timeframe, limit: int,
         period: str, reason: str,
     ) -> bool:
+        if _is_yahoo_rate_limit_error(reason):
+            self._open_rate_limit_circuit()
+            self._scan_refresh[(symbol, timeframe)] = "RATE_LIMITED"
+            return False
         retries = max(0, int(os.getenv("YFINANCE_MAX_RETRIES", "1")))
         backoff = max(0.0, float(os.getenv("YFINANCE_RETRY_BACKOFF_SEC", "3")))
         interval = self.INTERVALS[timeframe][0]
@@ -265,9 +331,16 @@ class YFinanceProvider:
                 self._store_downloaded_frame(
                     symbol, ticker, timeframe, limit, frame, ticker_count=1,
                 )
+                self._scan_refresh[(symbol, timeframe)] = "SUCCESS"
+                self._scan_cache_used[(symbol, timeframe)] = False
+                self._recover_rate_limit_circuit()
                 return True
             except Exception as exc:
                 reason = str(exc)
+                if _is_yahoo_rate_limit_error(exc):
+                    self._open_rate_limit_circuit()
+                    self._scan_refresh[(symbol, timeframe)] = "RATE_LIMITED"
+                    break
                 if not _is_transient_yahoo_error(exc):
                     break
         source_limit = (
@@ -275,8 +348,9 @@ class YFinanceProvider:
             if timeframe == Timeframe.H1 and limit >= REQUIRED_HISTORY[Timeframe.H1]
             else limit
         )
-        cached = self.cached_candles(symbol, timeframe, source_limit, allow_stale=False)
+        cached = self.cached_candles(symbol, timeframe, source_limit, allow_stale=True)
         if cached is not None and len(cached) >= _minimum_valid(source_limit):
+            self._scan_cache_used[(symbol, timeframe)] = True
             LOG.info("YF_CACHE_FALLBACK | symbol=%s | timeframe=%s", symbol, timeframe.value)
             return True
         LOG.warning(
@@ -284,6 +358,101 @@ class YFinanceProvider:
             symbol, timeframe.value,
         )
         return False
+
+    def _stale_cache_or_unavailable(
+        self, symbol: str, timeframe: Timeframe, limit: int, minimum_valid: int,
+        *, reason: str, detail: object | None = None,
+    ) -> tuple[Candle, ...]:
+        cached = self.cached_candles(symbol, timeframe, limit, allow_stale=True)
+        if cached is not None and len(cached) >= minimum_valid:
+            self._scan_cache_used[(symbol, timeframe)] = True
+            LOG.info(
+                "YF_CACHE_FALLBACK | symbol=%s | timeframe=%s | reason=%s",
+                symbol, timeframe.value, reason,
+            )
+            return cached
+        suffix = f" | detail={detail}" if detail is not None else ""
+        raise MarketDataUnavailable(
+            f"YF_DATA_UNAVAILABLE | symbol={symbol} | timeframe={timeframe.value} "
+            f"| reason={reason}{suffix}"
+        )
+
+    def _network_blocked(self) -> bool:
+        if not self._rate_limit_reason:
+            return False
+        return time.monotonic() < self._rate_limit_until or self._recovery_probe_used
+
+    def _network_permitted(self, symbol: str, timeframe: Timeframe) -> bool:
+        if not self._rate_limit_reason:
+            return True
+        if time.monotonic() < self._rate_limit_until or self._recovery_probe_used:
+            self._mark_circuit_skip(symbol, timeframe)
+            return False
+        # Cooldown elapsed: permit exactly one probe during this scan.
+        self._recovery_probe_used = True
+        return True
+
+    def _open_rate_limit_circuit(self) -> None:
+        seconds = max(1, int(os.getenv("YF_RATE_LIMIT_CIRCUIT_SECONDS", "300")))
+        already_open = self._rate_limit_reason == "RATE_LIMITED" and time.monotonic() < self._rate_limit_until
+        self._rate_limit_reason = "RATE_LIMITED"
+        self._rate_limit_until = time.monotonic() + seconds
+        self._recovery_probe_used = True
+        if not already_open:
+            LOG.warning(
+                "YF_CIRCUIT_OPEN | reason=RATE_LIMITED | cooldown_seconds=%s",
+                seconds,
+            )
+
+    def _recover_rate_limit_circuit(self) -> None:
+        if not self._rate_limit_reason:
+            return
+        self._rate_limit_reason = None
+        self._rate_limit_until = 0.0
+        self._recovery_probe_used = False
+        LOG.info("YF_CIRCUIT_RECOVERED | reason=SUCCESSFUL_FETCH")
+
+    def _mark_circuit_skip(self, symbol: str, timeframe: Timeframe) -> None:
+        self._scan_refresh[(symbol, timeframe)] = "SKIPPED_CIRCUIT"
+        self._metrics["circuit_skips"] += 1
+        key = (symbol, timeframe)
+        if len(self._circuit_skip_logs) < 5 and key not in self._circuit_skip_logs:
+            self._circuit_skip_logs.add(key)
+            LOG.info(
+                "YF_CIRCUIT_SKIP | symbol=%s | timeframe=%s | reason=RATE_LIMITED",
+                symbol, timeframe.value,
+            )
+
+    def freshness_metadata(
+        self, symbol: str, timeframe: Timeframe, limit: int,
+        *, freshness_limit_seconds: int | None = None,
+    ) -> Mapping[str, object]:
+        now = datetime.now(UTC)
+        with closing(sqlite3.connect(self.cache_path)) as connection:
+            row = connection.execute(
+                "SELECT payload FROM yfinance_cache WHERE symbol=? AND timeframe=? AND candle_limit=?",
+                (symbol, timeframe.value, limit),
+            ).fetchone()
+        latest = None
+        if row:
+            try:
+                items = json.loads(row[0])
+                if items:
+                    latest = datetime.fromisoformat(items[-1]["timestamp"])
+            except (KeyError, TypeError, ValueError, json.JSONDecodeError):
+                latest = None
+        expected = _expected_latest_completed_candle(symbol, timeframe, now)
+        result = self._scan_refresh.get((symbol, timeframe), "NOT_NEEDED")
+        return {
+            "latest_candle_timestamp": latest,
+            "expected_latest_completed_candle": expected,
+            "candle_age_seconds": max(0.0, (now - latest).total_seconds()) if latest else None,
+            "freshness_limit_seconds": freshness_limit_seconds,
+            "effective_provider": "yfinance",
+            "cache_used": self._scan_cache_used.get((symbol, timeframe), False),
+            "refresh_attempted": result not in {"NOT_NEEDED", "SKIPPED_CIRCUIT"},
+            "refresh_result": result,
+        }
 
     def yahoo_symbol(self, symbol: str) -> str:
         try:
@@ -420,13 +589,15 @@ class YFinanceProvider:
             self._metrics["cache_misses"] += 1
             return None
         fetched_at, expires_at = datetime.fromisoformat(row[0]), datetime.fromisoformat(row[1])
-        usable = allow_stale or expires_at > now or (minimum_refresh_seconds is not None and now - fetched_at < timedelta(seconds=minimum_refresh_seconds))
-        if not usable:
-            self._metrics["cache_misses"] += 1
-            return None
         try:
             candles = tuple(Candle(datetime.fromisoformat(item["timestamp"]), item["open"], item["high"], item["low"], item["close"], item["volume"]) for item in json.loads(row[2]))
         except (KeyError, TypeError, ValueError, json.JSONDecodeError):
+            self._metrics["cache_misses"] += 1
+            return None
+        if not allow_stale and _cached_dataset_requires_refresh(
+            symbol, timeframe, candles, fetched_at, expires_at,
+            minimum_refresh_seconds=minimum_refresh_seconds, now=now,
+        ):
             self._metrics["cache_misses"] += 1
             return None
         self._metrics["cache_hits"] += 1
@@ -474,6 +645,10 @@ class YFinanceProvider:
 
     def reset_scan_metrics(self) -> None:
         self._metrics = _empty_metrics()
+        self._scan_refresh = {}
+        self._scan_cache_used = {}
+        self._circuit_skip_logs = set()
+        self._recovery_probe_used = False
 
     def scan_metrics(self) -> Mapping[str, int | float]:
         return dict(self._metrics)
@@ -526,6 +701,76 @@ def _minimum_valid(limit: int) -> int:
     return min(limit, 260) if limit >= 200 else max(1, min(limit, 2))
 
 
+def _cached_dataset_requires_refresh(
+    symbol: str, timeframe: Timeframe, candles: Sequence[Candle],
+    fetched_at: datetime, expires_at: datetime, *,
+    minimum_refresh_seconds: int | None, now: datetime,
+) -> bool:
+    if not candles:
+        return True
+    expected = _expected_latest_completed_candle(symbol, timeframe, now)
+    if expected is not None:
+        return candles[-1].timestamp < expected
+    # During a known closed session no new completed candle is expected.
+    if not _yahoo_market_is_open(symbol, now):
+        return False
+    return expires_at <= now and (
+        minimum_refresh_seconds is None
+        or now - fetched_at >= timedelta(seconds=minimum_refresh_seconds)
+    )
+
+
+def _expected_latest_completed_candle(
+    symbol: str, timeframe: Timeframe, now: datetime,
+) -> datetime | None:
+    now = now.astimezone(UTC)
+    if not _yahoo_market_is_open(symbol, now):
+        return None
+    if timeframe == Timeframe.WEEKLY:
+        current_week = (now - timedelta(days=now.weekday())).replace(
+            hour=0, minute=0, second=0, microsecond=0,
+        )
+        return current_week - timedelta(days=7)
+    if timeframe == Timeframe.DAILY:
+        candidate = now.replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=1)
+        if (YFINANCE_SYMBOLS.get(symbol) or YFINANCE_COMMODITY_PROXIES.get(symbol)) not in {"BTC-USD", "ETH-USD"}:
+            while candidate.weekday() >= 5:
+                candidate -= timedelta(days=1)
+        return candidate
+    seconds = YFinanceProvider.SECONDS[timeframe]
+    boundary = (int(now.timestamp()) // seconds) * seconds
+    return datetime.fromtimestamp(boundary - seconds, tz=UTC)
+
+
+def _yahoo_market_is_open(symbol: str, now: datetime) -> bool:
+    ticker = YFINANCE_SYMBOLS.get(symbol) or YFINANCE_COMMODITY_PROXIES.get(symbol, "")
+    weekday = now.weekday()
+    minute = now.hour * 60 + now.minute
+    if ticker in {"BTC-USD", "ETH-USD"}:
+        return True
+    if ticker.endswith("=X"):
+        return (
+            weekday < 4 or weekday == 4 and minute < 22 * 60
+            or weekday == 6 and minute >= 22 * 60
+        )
+    if ticker.startswith("^"):
+        if weekday >= 5:
+            return False
+        windows = {
+            "^DJI": (13 * 60, 22 * 60), "^NDX": (13 * 60, 22 * 60),
+            "^GSPC": (13 * 60, 22 * 60), "^TNX": (13 * 60, 22 * 60),
+            "^VIX": (13 * 60, 22 * 60),
+            "^GDAXI": (7 * 60, 17 * 60), "^FTSE": (7 * 60, 17 * 60),
+            "^FCHI": (7 * 60, 17 * 60), "^STOXX50E": (7 * 60, 17 * 60),
+            "^N225": (0, 7 * 60), "^AXJO": (0, 7 * 60), "^HSI": (1 * 60, 9 * 60),
+        }
+        start, end = windows.get(ticker, (0, 24 * 60))
+        return start <= minute < end
+    if ticker.endswith("=F") or ticker == "DX-Y.NYB":
+        return weekday < 5
+    return weekday < 5
+
+
 def _empty_metrics() -> dict[str, int | float]:
     return {
         "cache_hits": 0, "cache_misses": 0, "downloads": 0, "batches": 0,
@@ -535,6 +780,7 @@ def _empty_metrics() -> dict[str, int | float]:
         "raw_rows": 0, "market_missing_removed": 0, "invalid_dropped": 0,
         "repaired": 0, "cleaned_valid_rows": 0, "rows_cached": 0, "max_rows_cached": 0,
         "rows_passed_to_analyzer": 0, "max_rows_per_analyzer_series": 0,
+        "circuit_skips": 0,
         "cold_start_seconds": 0.0,
         "yfinance_weekly_seconds": 0.0, "yfinance_daily_seconds": 0.0,
         "yfinance_h1_seconds": 0.0, "yfinance_m15_seconds": 0.0,
@@ -564,6 +810,13 @@ def _is_transient_yahoo_error(error: object) -> bool:
         "yfratelimiterror", "too many requests", "rate limit", "429",
         "timeout", "timed out", "connection reset", "connection error",
         "temporarily unavailable", "temporary failure",
+    ))
+
+
+def _is_yahoo_rate_limit_error(error: object) -> bool:
+    text = f"{type(error).__name__} {error}".lower()
+    return any(token in text for token in (
+        "yfratelimiterror", "too many requests", "rate limited", "rate limit", "429",
     ))
 
 

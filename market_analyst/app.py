@@ -175,6 +175,9 @@ def scan_once(
             diagnostic = _candidate_diagnostic(
                 analysis, raw_direction=raw_direction, execution=execution,
                 provider_name=_provider_name_for_diagnostic(provider, profile.symbol),
+                freshness=_freshness_diagnostic(
+                    provider, profile.symbol, snapshot, refresh_seconds,
+                ),
             )
             if diagnostic is not None:
                 candidate_blockers[diagnostic["blocked_at"]] += 1
@@ -182,12 +185,19 @@ def scan_once(
                     LOG.info(
                         "CANDIDATE_TRACE | symbol=%s | raw_direction=%s | confidence=%s | "
                         "quality=%s | blocked_at=%s | reason=%s | provider=%s | "
-                        "market_open=%s | data_fresh=%s",
+                        "reference_provider=%s | market_open=%s | data_fresh=%s | "
+                        "latest_candle=%s | expected_latest_completed_candle=%s | "
+                        "candle_age_seconds=%s | freshness_limit_seconds=%s | "
+                        "cache_used=%s | refresh_attempted=%s | refresh_result=%s",
                         diagnostic["symbol"], diagnostic["raw_direction"],
                         diagnostic["confidence"], diagnostic["quality"],
                         diagnostic["blocked_at"], diagnostic["reason"],
-                        diagnostic["provider"], diagnostic["market_open"],
-                        diagnostic["data_fresh"],
+                        diagnostic["provider"], diagnostic["reference_provider"],
+                        diagnostic["market_open"], diagnostic["data_fresh"],
+                        diagnostic["latest_candle"], diagnostic["expected_latest_completed_candle"],
+                        diagnostic["candle_age_seconds"], diagnostic["freshness_limit_seconds"],
+                        diagnostic["cache_used"], diagnostic["refresh_attempted"],
+                        diagnostic["refresh_result"],
                     )
             reviewed_candidate = None
             review = None
@@ -342,12 +352,17 @@ def _ai_block_code(review, *, required: bool) -> str | None:
 
 def _provider_name_for_diagnostic(provider, symbol: str) -> str:
     try:
-        return str(provider.provider_name(symbol)) if hasattr(provider, "provider_name") else "unknown"
+        if hasattr(provider, "effective_provider_name"):
+            return str(provider.effective_provider_name(symbol))
+        return str(provider.provider_name(symbol)) if hasattr(provider, "provider_name") else ""
     except Exception:
-        return "unknown"
+        return ""
 
 
-def _candidate_diagnostic(analysis, *, raw_direction: str | None, execution, provider_name: str):
+def _candidate_diagnostic(
+    analysis, *, raw_direction: str | None, execution, provider_name: str,
+    freshness: dict[str, object] | None = None,
+):
     """Describe an existing non-actionable result without changing that result."""
     if analysis.decision in {Decision.BUY, Decision.SELL} and analysis.setup_quality in {
         SetupQuality.A, SetupQuality.A_PLUS,
@@ -357,6 +372,7 @@ def _candidate_diagnostic(analysis, *, raw_direction: str | None, execution, pro
     reason = _candidate_reason(analysis)
     market_open = getattr(execution, "market_open", None)
     data_fresh = bool(getattr(execution, "data_is_fresh", False)) and blocked_at != "FRESHNESS_GATE"
+    freshness = freshness or {}
     return {
         "symbol": analysis.asset,
         "raw_direction": raw_direction or "NONE",
@@ -364,10 +380,51 @@ def _candidate_diagnostic(analysis, *, raw_direction: str | None, execution, pro
         "quality": analysis.setup_quality.value,
         "blocked_at": blocked_at,
         "reason": _safe_log_value(reason),
-        "provider": getattr(execution, "provider", None) or provider_name,
+        "provider": provider_name or getattr(execution, "provider", None) or "unknown",
+        "reference_provider": getattr(execution, "provider", None) or "unknown",
         "market_open": "unknown" if market_open is None else str(bool(market_open)).lower(),
         "data_fresh": str(data_fresh).lower(),
+        "latest_candle": _metadata_log_value(freshness.get("latest_candle_timestamp")),
+        "expected_latest_completed_candle": _metadata_log_value(freshness.get("expected_latest_completed_candle")),
+        "candle_age_seconds": _metadata_log_value(freshness.get("candle_age_seconds")),
+        "freshness_limit_seconds": _metadata_log_value(freshness.get("freshness_limit_seconds")),
+        "cache_used": str(bool(freshness.get("cache_used", False))).lower(),
+        "refresh_attempted": str(bool(freshness.get("refresh_attempted", False))).lower(),
+        "refresh_result": str(freshness.get("refresh_result") or "UNKNOWN"),
     }
+
+
+def _freshness_diagnostic(provider, symbol, snapshot, refresh_seconds) -> dict[str, object]:
+    timeframe = next(
+        (item for item in (Timeframe.M5, Timeframe.M15, Timeframe.H1) if item in snapshot.series),
+        None,
+    )
+    if timeframe is None:
+        return {}
+    limit = analysis_history_limit(provider, symbol, timeframe)
+    if hasattr(provider, "freshness_metadata"):
+        try:
+            return dict(provider.freshness_metadata(
+                symbol, timeframe, limit,
+                freshness_limit_seconds=refresh_seconds.get(timeframe),
+            ))
+        except Exception:
+            pass
+    latest = snapshot.get(timeframe).latest.timestamp
+    return {
+        "latest_candle_timestamp": latest,
+        "candle_age_seconds": max(0.0, (datetime.now(UTC) - latest).total_seconds()),
+        "freshness_limit_seconds": refresh_seconds.get(timeframe),
+        "effective_provider": _provider_name_for_diagnostic(provider, symbol),
+    }
+
+
+def _metadata_log_value(value: object) -> str:
+    if isinstance(value, datetime):
+        return value.isoformat()
+    if isinstance(value, float):
+        return f"{value:.0f}"
+    return "unknown" if value is None else str(value)
 
 
 def _candidate_raw_direction(analysis) -> str | None:

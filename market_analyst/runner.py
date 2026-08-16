@@ -102,7 +102,12 @@ def build_provider_snapshot(
                 raise AssertionError(f"Analyzer candle bound exceeded for {symbol} {timeframe.value}.")
             if hasattr(provider, "record_analyzer_rows"):
                 provider.record_analyzer_rows(symbol, len(candles))
-            series[timeframe] = CandleSeries(symbol, timeframe, candles, provider.__class__.__name__, fetched_at)
+            effective_provider = (
+                provider.effective_provider_name(symbol, timeframe)
+                if hasattr(provider, "effective_provider_name")
+                else provider.__class__.__name__
+            )
+            series[timeframe] = CandleSeries(symbol, timeframe, candles, effective_provider, fetched_at)
     missing = [timeframe.value for timeframe in timeframes if timeframe not in series]
     if missing:
         raise MarketDataUnavailable(f"{symbol} incomplete snapshot; missing {', '.join(missing)}")
