@@ -65,7 +65,10 @@ def test_candidate_diagnostic_is_read_only_and_identifies_quality_gate():
         provider_name="yfinance",
     )
     assert blocked == before
-    assert diagnostic == {
+    assert {key: diagnostic[key] for key in (
+        "symbol", "raw_direction", "confidence", "quality", "blocked_at",
+        "reason", "provider", "market_open", "data_fresh",
+    )} == {
         "symbol": "NAS100", "raw_direction": "BUY", "confidence": 81,
         "quality": "B", "blocked_at": "QUALITY_THRESHOLD",
         "reason": "Kurulum oluşuyor ancak A/A+ işlem kalitesi için ek teyit gerekiyor.",

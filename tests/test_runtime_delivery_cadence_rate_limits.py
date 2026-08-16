@@ -168,7 +168,7 @@ def test_signal_cooldown_starts_only_after_confirmed_delivery(
     assert saved_rows == saved
 
 
-def test_yahoo_rate_limited_symbol_only_is_retried_and_healthy_batch_survives():
+def test_yahoo_rate_limited_symbol_opens_global_circuit_and_healthy_batch_data_survives():
     with TemporaryDirectory(dir=Path.cwd()) as directory, patch.dict(os.environ, {
         "YFINANCE_MAX_RETRIES": "1", "YFINANCE_RETRY_BACKOFF_SEC": "0",
     }):
@@ -187,17 +187,18 @@ def test_yahoo_rate_limited_symbol_only_is_retried_and_healthy_batch_survives():
         provider._refresh_batch(("EUR/USD", "AUD/NZD"), Timeframe.DAILY, 2, period="5d")
 
         assert len(provider.cached_candles("EUR/USD", Timeframe.DAILY, 2)) == 2
-        assert len(provider.cached_candles("AUD/NZD", Timeframe.DAILY, 2)) == 2
-        assert retries == ["AUDNZD=X"]
+        assert provider.cached_candles("AUD/NZD", Timeframe.DAILY, 2) is None
+        assert retries == []
+        assert provider._rate_limit_reason == "RATE_LIMITED"
 
 
-def test_yahoo_retry_is_bounded_and_uses_fresh_cache(caplog):
+def test_yahoo_rate_limit_circuit_prevents_single_retry_and_uses_cached_context(caplog):
     with TemporaryDirectory(dir=Path.cwd()) as directory, patch.dict(os.environ, {
         "YFINANCE_MAX_RETRIES": "1", "YFINANCE_RETRY_BACKOFF_SEC": "0",
     }):
         provider = YFinanceProvider(cache_path=Path(directory) / "yf.db")
         cached = tuple(
-            Candle(datetime.now(UTC) - timedelta(days=offset + 2), 100, 101, 99, 100)
+            Candle(datetime.now(UTC) - timedelta(days=offset + 10), 100, 101, 99, 100)
             for offset in reversed(range(2))
         )
         provider._write_cache("AUD/NZD", Timeframe.DAILY, 2, cached)
@@ -218,7 +219,10 @@ def test_yahoo_retry_is_bounded_and_uses_fresh_cache(caplog):
         provider._download = failed_retry
         with caplog.at_level(logging.INFO, logger="market_analyst.yfinance"):
             provider._refresh_batch(("AUD/NZD",), Timeframe.DAILY, 2, period="5d")
-        assert retries == ["AUDNZD=X"]
+            retained = provider.get_completed_candles("AUD/NZD", Timeframe.DAILY, 2)
+        assert retries == []
+        assert retained == cached
+        assert any("YF_CIRCUIT_OPEN" in record.getMessage() for record in caplog.records)
         assert any("YF_CACHE_FALLBACK" in record.getMessage() for record in caplog.records)
 
 
