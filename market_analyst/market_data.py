@@ -48,6 +48,87 @@ class TwelveDataBudgetExhausted(TwelveDataUnavailable):
     """Raised before HTTP when the persistent daily budget is unavailable."""
 
 
+@dataclass(frozen=True)
+class FreshnessEvaluation:
+    """One decision/telemetry truth for closed-candle freshness."""
+
+    data_fresh: bool
+    latest_completed_candle: datetime | None
+    expected_latest_completed_candle: datetime | None
+    candle_age_seconds: float | None
+    freshness_limit_seconds: int | None
+    market_open: bool | None
+    cache_used: bool
+    refresh_result: str
+    reason: str
+
+    def metadata(self) -> dict[str, object]:
+        return {
+            "data_fresh": self.data_fresh,
+            "latest_candle_timestamp": self.latest_completed_candle,
+            "expected_latest_completed_candle": self.expected_latest_completed_candle,
+            "candle_age_seconds": self.candle_age_seconds,
+            "freshness_limit_seconds": self.freshness_limit_seconds,
+            "market_open": self.market_open,
+            "cache_used": self.cache_used,
+            "refresh_result": self.refresh_result,
+            "freshness_reason": self.reason,
+        }
+
+
+def evaluate_freshness(
+    latest_completed_candle: datetime | None,
+    expected_latest_completed_candle: datetime | None,
+    freshness_limit_seconds: int | None,
+    market_open: bool | None,
+    refresh_result: str = "NOT_NEEDED",
+    cache_used: bool = False,
+    *,
+    now: datetime | None = None,
+) -> FreshnessEvaluation:
+    """Evaluate the exact candle data used by both execution and telemetry."""
+
+    now = (now or datetime.now(UTC)).astimezone(UTC)
+    result = str(refresh_result or "NOT_NEEDED").upper()
+    limit = None if freshness_limit_seconds is None else max(0, int(freshness_limit_seconds))
+    if latest_completed_candle is None:
+        return FreshnessEvaluation(
+            False, None, expected_latest_completed_candle, None, limit,
+            market_open, bool(cache_used), result, "LATEST_CANDLE_MISSING",
+        )
+    latest = latest_completed_candle.astimezone(UTC)
+    expected = (
+        expected_latest_completed_candle.astimezone(UTC)
+        if expected_latest_completed_candle is not None else None
+    )
+    age = max(0.0, (now - latest).total_seconds())
+
+    # A closed session does not create a newer expected candle. Its last valid
+    # completed candle remains usable regardless of wall-clock weekend age.
+    if market_open is False:
+        return FreshnessEvaluation(
+            True, latest, expected, age, limit, market_open,
+            bool(cache_used), result, "MARKET_CLOSED_LAST_COMPLETED_VALID",
+        )
+
+    if expected is not None and latest < expected:
+        expected_gap = (expected - latest).total_seconds()
+        if limit is None or expected_gap > limit:
+            return FreshnessEvaluation(
+                False, latest, expected, age, limit, market_open,
+                bool(cache_used), result, "EXPECTED_COMPLETED_CANDLE_MISSING",
+            )
+    if limit is not None and age > limit:
+        return FreshnessEvaluation(
+            False, latest, expected, age, limit, market_open,
+            bool(cache_used), result, "CANDLE_AGE_LIMIT_EXCEEDED",
+        )
+    return FreshnessEvaluation(
+        True, latest, expected, age, limit, market_open,
+        bool(cache_used), result, "FRESH",
+    )
+
+
 class HistoricalDataProvider(Protocol):
     """Interface which every future live or historical provider must implement."""
 

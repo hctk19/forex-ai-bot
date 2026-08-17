@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Mapping, Sequence
 
 from .decision import ExecutionQuality
-from .market_data import MarketDataUnavailable, normalize_candles
+from .market_data import MarketDataUnavailable, evaluate_freshness, normalize_candles
 from .models import Candle, Timeframe
 
 
@@ -441,17 +441,17 @@ class YFinanceProvider:
                     latest = datetime.fromisoformat(items[-1]["timestamp"])
             except (KeyError, TypeError, ValueError, json.JSONDecodeError):
                 latest = None
+        market_open = _yahoo_market_is_open(symbol, now)
         expected = _expected_latest_completed_candle(symbol, timeframe, now)
         result = self._scan_refresh.get((symbol, timeframe), "NOT_NEEDED")
+        evaluation = evaluate_freshness(
+            latest, expected, freshness_limit_seconds, market_open, result,
+            self._scan_cache_used.get((symbol, timeframe), False), now=now,
+        )
         return {
-            "latest_candle_timestamp": latest,
-            "expected_latest_completed_candle": expected,
-            "candle_age_seconds": max(0.0, (now - latest).total_seconds()) if latest else None,
-            "freshness_limit_seconds": freshness_limit_seconds,
+            **evaluation.metadata(),
             "effective_provider": "yfinance",
-            "cache_used": self._scan_cache_used.get((symbol, timeframe), False),
             "refresh_attempted": result not in {"NOT_NEEDED", "SKIPPED_CIRCUIT"},
-            "refresh_result": result,
         }
 
     def yahoo_symbol(self, symbol: str) -> str:

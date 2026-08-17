@@ -14,7 +14,9 @@ from .analyst import analyze_market
 from .assets import list_asset_profiles
 from .context import CalendarEvent, MacroFactor, NewsItem, Sentiment
 from .cooldown import PersistentCooldown
-from .market_data import MarketDataUnavailable
+from .market_data import (
+    FreshnessEvaluation, MarketDataUnavailable, evaluate_freshness,
+)
 from .memory import AnalysisMemory
 from .models import (
     AnalysisReason, Decision, SetupQuality, Timeframe, TradeAIVerdict,
@@ -43,6 +45,7 @@ _CANDIDATE_BLOCKERS = (
     "TRADE_PLAN", "STOP_VALIDATION", "TARGET_VALIDATION", "MIN_RR",
     "EXECUTION_GATE", "OTHER",
 )
+_PERSISTENCE_STATUS_LOGGED: set[str] = set()
 
 
 def main() -> None:
@@ -67,6 +70,30 @@ def main() -> None:
         wait_seconds = _next_scan_wait(interval, elapsed)
         LOG.info("NEXT_SCAN | wait_seconds=%.2f | cadence_seconds=%s", wait_seconds, interval)
         _sleep("SCAN_INTERVAL", wait_seconds)
+
+
+def _state_database_path() -> Path:
+    """Resolve SQLite independently of the process working directory."""
+    project_root = Path(__file__).resolve().parent.parent
+    configured = os.getenv("V2_STATE_DIR", "").strip()
+    state_dir = Path(configured).expanduser() if configured else project_root
+    if not state_dir.is_absolute():
+        state_dir = project_root / state_dir
+    return state_dir.resolve() / "market_analyst.db"
+
+
+def _log_persistence_status(memory: AnalysisMemory, database_path: Path) -> None:
+    resolved = str(database_path.resolve())
+    if resolved in _PERSISTENCE_STATUS_LOGGED:
+        return
+    _PERSISTENCE_STATUS_LOGGED.add(resolved)
+    counts = memory.persistence_counts()
+    persistent = os.getenv("V2_PERSISTENT_STORAGE", "false").lower() == "true"
+    LOG.info(
+        "PERSISTENCE_STATUS | db_path=%s | signals_count=%s | realized_count=%s | persistent=%s",
+        resolved, counts["signals_count"], counts["realized_count"],
+        str(persistent).lower(),
+    )
 
 
 def scan_once(
@@ -102,10 +129,11 @@ def scan_once(
         )
     observations = tuple(observations) if observations is not None else _macro_observations(provider)
     intelligence = NewsMacroIntelligence()
-    state_dir = Path(os.getenv("V2_STATE_DIR", "."))
+    database_path = _state_database_path()
+    state_dir = database_path.parent
     state_dir.mkdir(parents=True, exist_ok=True)
-    database_path = state_dir / "market_analyst.db"
     memory = AnalysisMemory(database_path)
+    _log_persistence_status(memory, database_path)
     cooldown = PersistentCooldown(database_path, int(os.getenv("SYMBOL_SIGNAL_COOLDOWN_MINUTES", "60")))
     counts = {
         "BUY": 0, "SELL": 0, "WAIT": 0, "NO_TRADE": 0,
@@ -158,25 +186,36 @@ def scan_once(
             events, news, macro = _decision_context(news_macro)
             # The first pass is cache-only. A TwelveData quote is fetched only
             # when every other gate has produced an actionable recommendation.
-            execution = provider.execution_quality(snapshot, allow_http=False)
+            freshness = _evaluate_snapshot_freshness(
+                provider, profile.symbol, snapshot, refresh_seconds, now,
+            )
+            execution = _execution_with_freshness(
+                provider.execution_quality(snapshot, allow_http=False), freshness,
+            )
             analysis = analyze_market(
                 snapshot, created_at=now, events=events, news=news, macro_factors=macro,
                 execution=execution, news_macro=news_macro, macro_observations=observations,
             )
-            analysis = _apply_data_freshness_gate(analysis, profile, provider, snapshot, now)
+            analysis = _apply_data_freshness_gate(
+                analysis, profile, provider, snapshot, now, freshness,
+            )
             raw_direction = _candidate_raw_direction(analysis)
             if analysis.decision.value in {"BUY", "SELL"}:
-                execution = provider.execution_quality(snapshot, allow_http=True)
+                execution = _execution_with_freshness(
+                    provider.execution_quality(snapshot, allow_http=True), freshness,
+                )
                 analysis = analyze_market(
                     snapshot, created_at=now, events=events, news=news, macro_factors=macro,
                     execution=execution, news_macro=news_macro, macro_observations=observations,
                 )
-                analysis = _apply_data_freshness_gate(analysis, profile, provider, snapshot, now)
+                analysis = _apply_data_freshness_gate(
+                    analysis, profile, provider, snapshot, now, freshness,
+                )
             diagnostic = _candidate_diagnostic(
                 analysis, raw_direction=raw_direction, execution=execution,
                 provider_name=_provider_name_for_diagnostic(provider, profile.symbol),
                 freshness=_freshness_diagnostic(
-                    provider, profile.symbol, snapshot, refresh_seconds,
+                    provider, profile.symbol, snapshot, refresh_seconds, freshness,
                 ),
             )
             if diagnostic is not None:
@@ -388,9 +427,15 @@ def _candidate_diagnostic(
         return None
     blocked_at = _candidate_blocker(analysis)
     reason = _candidate_reason(analysis)
-    market_open = getattr(execution, "market_open", None)
-    data_fresh = bool(getattr(execution, "data_is_fresh", False)) and blocked_at != "FRESHNESS_GATE"
     freshness = freshness or {}
+    market_open = freshness.get("market_open")
+    if market_open is None:
+        market_open = getattr(execution, "market_open", None)
+    central_fresh = freshness.get("data_fresh")
+    data_fresh = (
+        bool(central_fresh) if central_fresh is not None
+        else bool(getattr(execution, "data_is_fresh", False))
+    ) and blocked_at != "FRESHNESS_GATE"
     return {
         "symbol": analysis.asset,
         "raw_direction": raw_direction or "NONE",
@@ -412,29 +457,68 @@ def _candidate_diagnostic(
     }
 
 
-def _freshness_diagnostic(provider, symbol, snapshot, refresh_seconds) -> dict[str, object]:
-    timeframe = next(
-        (item for item in (Timeframe.M5, Timeframe.M15, Timeframe.H1) if item in snapshot.series),
-        None,
+def _evaluate_snapshot_freshness(
+    provider, symbol, snapshot, refresh_seconds, now: datetime,
+) -> dict[str, object]:
+    evaluations: dict[Timeframe, FreshnessEvaluation] = {}
+    metadata_by_timeframe: dict[Timeframe, dict[str, object]] = {}
+    ordered = (Timeframe.M5, Timeframe.M15, Timeframe.H1)
+    for timeframe in ordered:
+        metadata: dict[str, object] = {}
+        limit = analysis_history_limit(provider, symbol, timeframe)
+        if hasattr(provider, "freshness_metadata"):
+            try:
+                metadata = dict(provider.freshness_metadata(
+                    symbol, timeframe, limit,
+                    freshness_limit_seconds=refresh_seconds.get(timeframe),
+                ))
+            except Exception:
+                metadata = {}
+        latest = (
+            snapshot.get(timeframe).latest.timestamp
+            if timeframe in snapshot.series else None
+        )
+        evaluation = evaluate_freshness(
+            latest,
+            metadata.get("expected_latest_completed_candle"),
+            refresh_seconds.get(timeframe),
+            metadata.get("market_open"),
+            str(metadata.get("refresh_result") or "NOT_NEEDED"),
+            bool(metadata.get("cache_used", False)),
+            now=now,
+        )
+        evaluations[timeframe] = evaluation
+        metadata_by_timeframe[timeframe] = {**metadata, **evaluation.metadata()}
+    data_fresh = all(item.data_fresh for item in evaluations.values())
+    reference_timeframe = next(
+        (item for item in ordered if not evaluations[item].data_fresh),
+        Timeframe.M5,
     )
-    if timeframe is None:
-        return {}
-    limit = analysis_history_limit(provider, symbol, timeframe)
-    if hasattr(provider, "freshness_metadata"):
-        try:
-            return dict(provider.freshness_metadata(
-                symbol, timeframe, limit,
-                freshness_limit_seconds=refresh_seconds.get(timeframe),
-            ))
-        except Exception:
-            pass
-    latest = snapshot.get(timeframe).latest.timestamp
+    reference = dict(metadata_by_timeframe[reference_timeframe])
+    reference["data_fresh"] = data_fresh
+    reference["timeframe"] = reference_timeframe.value
     return {
-        "latest_candle_timestamp": latest,
-        "candle_age_seconds": max(0.0, (datetime.now(UTC) - latest).total_seconds()),
-        "freshness_limit_seconds": refresh_seconds.get(timeframe),
-        "effective_provider": _provider_name_for_diagnostic(provider, symbol),
+        "data_fresh": data_fresh,
+        "evaluations": evaluations,
+        "reference": reference,
     }
+
+
+def _execution_with_freshness(execution, freshness: dict[str, object]):
+    """Bind execution's data flag to the same assessment used by telemetry."""
+    return replace(execution, data_is_fresh=bool(freshness["data_fresh"]))
+
+
+def _freshness_diagnostic(
+    provider, symbol, snapshot, refresh_seconds,
+    snapshot_freshness: dict[str, object] | None = None,
+) -> dict[str, object]:
+    if snapshot_freshness is not None:
+        return dict(snapshot_freshness["reference"])
+    combined = _evaluate_snapshot_freshness(
+        provider, symbol, snapshot, refresh_seconds, datetime.now(UTC),
+    )
+    return dict(combined["reference"])
 
 
 def _metadata_log_value(value: object) -> str:
@@ -674,27 +758,32 @@ def _seconds(name: str, default: int) -> int:
     return max(1, int(os.getenv(name, str(default))))
 
 
-def _apply_data_freshness_gate(analysis, profile, provider, snapshot, now: datetime):
-    """Block new entries when either the cache fetch or latest closed candle is stale."""
+def _apply_data_freshness_gate(
+    analysis, profile, provider, snapshot, now: datetime,
+    freshness: dict[str, object] | None = None,
+):
+    """Apply the same closed-candle truth used by execution and telemetry."""
     if analysis.decision not in {Decision.BUY, Decision.SELL}:
         return analysis
     policy = _refresh_policy(profile, provider, now)
-    stale = []
-    durations = {Timeframe.M5: 300, Timeframe.M15: 900, Timeframe.H1: 3600}
-    for timeframe in (Timeframe.M5, Timeframe.M15, Timeframe.H1):
-        if timeframe not in snapshot.series:
-            stale.append(f"{timeframe.value} verisi mevcut değil")
-            continue
-        maximum_age = policy[timeframe]
-        latest = snapshot.get(timeframe).latest.timestamp
-        history_limit = analysis_history_limit(provider, profile.symbol, timeframe)
-        fetched_at = provider.cache_fetched_at(profile.symbol, timeframe, history_limit) if hasattr(provider, "cache_fetched_at") else snapshot.get(timeframe).fetched_at
-        candle_age = max(0.0, (now - latest).total_seconds() - durations[timeframe])
-        fetch_age = max(0.0, (now - fetched_at).total_seconds()) if fetched_at else float("inf")
-        if candle_age > maximum_age or fetch_age > maximum_age:
-            stale.append(f"{timeframe.value} kapanmış mum/cache yaşı {maximum_age // 60} dakikayı aşıyor")
-    if not stale:
+    freshness = freshness or _evaluate_snapshot_freshness(
+        provider, profile.symbol, snapshot, policy, now,
+    )
+    if freshness["data_fresh"]:
         return analysis
+    stale = []
+    evaluations = freshness["evaluations"]
+    for timeframe in (Timeframe.M5, Timeframe.M15, Timeframe.H1):
+        evaluation = evaluations[timeframe]
+        if evaluation.data_fresh:
+            continue
+        if evaluation.latest_completed_candle is None:
+            stale.append(f"{timeframe.value} verisi mevcut değil")
+        else:
+            stale.append(
+                f"{timeframe.value} kapanmış mum yaşı/expected candle kontrolü "
+                f"{policy[timeframe] // 60} dakikalık limiti karşılamıyor"
+            )
     reason = "Yeni bir işlem girişi için kısa vadeli piyasa verisi yeterince güncel değil. " + "; ".join(stale) + "."
     evidence = AnalysisReason("data_freshness", reason, -100, "provider closed-candle freshness")
     return replace(

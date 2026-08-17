@@ -17,8 +17,24 @@ class AnalysisMemory:
     """Stores analysis context and manually-entered outcomes in SQLite."""
 
     def __init__(self, database_path: str | Path = "market_analyst.db") -> None:
-        self.database_path = str(database_path)
+        path = Path(database_path).expanduser()
+        if not path.is_absolute():
+            path = Path(__file__).resolve().parent.parent / path
+        path = path.resolve()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self.database_path = str(path)
         self._initialize()
+
+    def persistence_counts(self) -> dict[str, int]:
+        with closing(sqlite3.connect(self.database_path)) as connection:
+            signals = connection.execute(
+                "SELECT COUNT(*) FROM analyses WHERE decision IN ('BUY','SELL')"
+            ).fetchone()[0]
+            realized = connection.execute(
+                """SELECT COUNT(*) FROM signal_snapshots
+                WHERE horizon='4h' AND outcome IN ('WIN','LOSS','BREAKEVEN')"""
+            ).fetchone()[0]
+        return {"signals_count": int(signals), "realized_count": int(realized)}
 
     def record(self, analysis: MarketAnalysis) -> str:
         analysis_id = str(uuid4())
