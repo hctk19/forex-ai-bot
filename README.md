@@ -11,6 +11,15 @@
 
 Render başlangıç komutu: `python main.py`
 
+## Kalıcı durum
+
+Signal memory, rolling signal rate, realized winrate ve cooldown aynı SQLite durum
+dizinini kullanır. Render üzerinde deploy/restart sonrasında bu kayıtların korunması
+için persistent disk bağlayın, `V2_STATE_DIR` değerini diskin mutlak mount yoluna
+(örneğin `/var/data`) ayarlayın ve `V2_PERSISTENT_STORAGE=true` kullanın. Persistent
+disk olmadan Render'ın yerel dosya sistemi geçicidir; kod mevcut olmayan geçmiş
+kayıtları yeniden üretmez.
+
 ## Piyasa verisi
 
 `XAU/USD`, `XAG/USD`, `WTI`, `BRENT` ve `NATGAS` için öncelikli kaynak, geçerli market discovery sonucu varsa IG REST API'dir. IG entegrasyonu yalnızca oturum, market arama, market snapshot ve tarihsel fiyat endpointlerini kullanır; emir/pozisyon/dealing endpointi içermez. IG kullanılamazsa mevcut TwelveData rotaları, ardından açıkça `proxy_type=futures` olarak işaretlenen Yahoo vadeli kontratları devreye girer.
