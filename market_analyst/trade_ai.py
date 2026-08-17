@@ -18,6 +18,7 @@ from .models import (
     MarketAnalysis, SetupQuality, TradeAIReview, TradeAIVerdict, TradeWebBias,
     TradeWebResearch, TradeWebResearchStatus, TradeWebSourceItem, TradeWebStance,
 )
+from .openai_usage import TokenUsageAccumulator
 
 
 LOG = logging.getLogger("market_analyst.trade_ai")
@@ -43,9 +44,7 @@ class OpenAITradeReviewer:
     ) -> None:
         self.database_path = str(database_path)
         self.api_key = api_key if api_key is not None else os.getenv("OPENAI_API_KEY", "").strip()
-        self.model = model or os.getenv(
-            "OPENAI_TRADE_REVIEW_MODEL", os.getenv("OPENAI_NEWS_MODEL", "gpt-5"),
-        )
+        self.model = model or os.getenv("OPENAI_TRADE_REVIEW_MODEL", "gpt-5")
         self.enabled = os.getenv("AI_TRADE_REVIEW_ENABLED", "true").lower() == "true"
         self.cache_seconds = max(1, int(os.getenv("AI_TRADE_REVIEW_CACHE_SEC", "900")))
         self._client_override = client
@@ -53,6 +52,7 @@ class OpenAITradeReviewer:
             "candidates": 0, "cache_hits": 0, "openai_calls": 0,
             "approved": 0, "rejected": 0, "no_opinion": 0, "unavailable": 0,
         }
+        self._usage = TokenUsageAccumulator()
         self._initialize()
 
     def review_candidate(self, analysis: MarketAnalysis) -> TradeReviewResult:
@@ -77,6 +77,7 @@ class OpenAITradeReviewer:
             self._count(review)
             return TradeReviewResult(review, False, False)
 
+        response = None
         try:
             client = self._client_override or self._create_client()
             self._metrics["openai_calls"] += 1
@@ -91,10 +92,13 @@ class OpenAITradeReviewer:
                     },
                 },
             )
+            self._usage.record(response)
             payload = json.loads(response.output_text)
             review = _review_from_payload(payload, self.model, analysis.web_research)
             self._write_cache(fingerprint, review)
         except Exception as exc:
+            if response is None:
+                self._usage.record(None)
             LOG.warning(
                 "AI_TRADE_REVIEW_ERROR | error_type=%s | model=%s",
                 type(exc).__name__, self.model,
@@ -104,7 +108,14 @@ class OpenAITradeReviewer:
         return TradeReviewResult(review, False, review.available)
 
     def metrics(self) -> Mapping[str, int]:
-        return dict(self._metrics)
+        metrics = dict(self._metrics)
+        usage = self._usage.totals(api_calls=metrics["openai_calls"])
+        metrics.update({
+            "input_tokens": usage.input_tokens,
+            "cached_input_tokens": usage.cached_input_tokens,
+            "output_tokens": usage.output_tokens,
+        })
+        return metrics
 
     def _create_client(self):
         from openai import OpenAI

@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
 from math import isfinite
+import os
 from typing import Mapping, Sequence
 
 from .assets import AssetProfile
@@ -17,7 +18,9 @@ from .models import (
     AnalysisReason, ConfidenceBreakdown, Decision, MarketAnalysis, MarketRegime,
     PriceZone, SetupQuality, Timeframe, WaitSeverity,
 )
-from .multi_timeframe import AlignmentState, MultiTimeframeTrend, TrendDirection
+from .multi_timeframe import (
+    AlignmentState, MultiTimeframeTrend, TrendDirection, _TIMEFRAME_WEIGHTS,
+)
 from .news_macro import Direction, NewsMacroContext
 from .price_action import PriceActionAssessment
 from .technical_evidence import AdxState, EvidenceDirection, TechnicalAssessment
@@ -71,6 +74,21 @@ class ExecutionQuality:
         return SpreadState.UNKNOWN
 
 
+class TrendPath(str, Enum):
+    STRICT = "STRICT"
+    PULLBACK_CONTINUATION = "PULLBACK_CONTINUATION"
+    BLOCK = "BLOCK"
+
+
+@dataclass(frozen=True)
+class TrendPathAssessment:
+    path: TrendPath
+    alignment_score: int
+    dominant_weight: int
+    opposing_weight: int
+    reason: str
+
+
 def decide(
     *, symbol: str, created_at: datetime, price: float, trend: MultiTimeframeTrend,
     structure: MarketStructureAnalysis, regime: RegimeAssessment, context: ContextAssessment,
@@ -100,7 +118,8 @@ def decide(
         return _wait(symbol, created_at, breakdown, regime, positive, negative, adx.rationale, profile, WaitSeverity.HARD_BLOCK)
     if trend.state == AlignmentState.INSUFFICIENT_DATA:
         return _wait(symbol, created_at, breakdown, regime, positive, negative, "Çoklu zaman dilimi trend uyumunun oluşması beklenmeli.", profile, WaitSeverity.NOT_READY)
-    if trend.state == AlignmentState.MIXED and not _intraday_aligned(trend, direction):
+    trend_path = assess_trend_path(trend, direction)
+    if trend.state == AlignmentState.MIXED and trend_path.path == TrendPath.BLOCK:
         return _wait(symbol, created_at, breakdown, regime, positive, negative, "Çoklu zaman dilimi trend uyumunun oluşması beklenmeli.", profile, WaitSeverity.SOFT_CONFLICT)
     if regime.regime == MarketRegime.MANIPULATION:
         return _no_trade(symbol, created_at, breakdown, regime, negative, "Manipülasyon rejiminde yeni giriş için risk kabul edilemez.", profile)
@@ -318,6 +337,124 @@ def _intraday_setup_direction(trend) -> TrendDirection | None:
 
 def _intraday_aligned(trend, direction) -> bool:
     return direction is not None and _intraday_setup_direction(trend) == direction
+
+
+def assess_trend_path(
+    trend: MultiTimeframeTrend, direction: TrendDirection | None,
+) -> TrendPathAssessment:
+    directions = {
+        timeframe: assessment.direction
+        for timeframe, assessment in trend.assessments.items()
+    }
+    return assess_trend_path_directions(directions, direction)
+
+
+def assess_trend_path_directions(
+    directions: Mapping[Timeframe, TrendDirection],
+    direction: TrendDirection | None,
+) -> TrendPathAssessment:
+    """Preserve the strict gate and add one conservative mixed-trend path."""
+    if direction not in {TrendDirection.BULLISH, TrendDirection.BEARISH}:
+        return TrendPathAssessment(TrendPath.BLOCK, 0, 0, 0, "DIRECTION_UNAVAILABLE")
+    normalized = {
+        timeframe: directions.get(timeframe, TrendDirection.INSUFFICIENT_DATA)
+        for timeframe in _TIMEFRAME_WEIGHTS
+    }
+    opposite = (
+        TrendDirection.BEARISH
+        if direction == TrendDirection.BULLISH else TrendDirection.BULLISH
+    )
+    dominant_weight = sum(
+        _TIMEFRAME_WEIGHTS[timeframe]
+        for timeframe, value in normalized.items() if value == direction
+    )
+    opposing_weight = sum(
+        _TIMEFRAME_WEIGHTS[timeframe]
+        for timeframe, value in normalized.items() if value == opposite
+    )
+    directional_weight = dominant_weight + opposing_weight
+    alignment_score = (
+        round(dominant_weight / directional_weight * 100)
+        if directional_weight else 0
+    )
+
+    primary = normalized[Timeframe.H1]
+    intraday = (normalized[Timeframe.M15], normalized[Timeframe.M5])
+    matching = sum(value == primary for value in intraday)
+    intraday_opposing = sum(
+        value in {TrendDirection.BULLISH, TrendDirection.BEARISH}
+        and value != primary for value in intraday
+    )
+    strict_intraday = (
+        primary == direction and matching >= 1 and intraday_opposing <= 1
+    )
+    if opposing_weight == 0 or strict_intraday:
+        return TrendPathAssessment(
+            TrendPath.STRICT, alignment_score, dominant_weight,
+            opposing_weight, "EXISTING_STRICT_ALIGNMENT",
+        )
+
+    minimum_alignment = _env_int("HTF_CONTINUATION_ALIGNMENT_MIN", 90, 0, 100)
+    maximum_opposing = _env_int(
+        "HTF_CONTINUATION_MAX_OPPOSING_WEIGHT", 10, 0, 100,
+    )
+    if alignment_score < minimum_alignment:
+        return TrendPathAssessment(
+            TrendPath.BLOCK, alignment_score, dominant_weight, opposing_weight,
+            "ALIGNMENT_BELOW_CONTINUATION_MINIMUM",
+        )
+    if opposing_weight > maximum_opposing:
+        return TrendPathAssessment(
+            TrendPath.BLOCK, alignment_score, dominant_weight, opposing_weight,
+            "OPPOSING_WEIGHT_ABOVE_CONTINUATION_MAXIMUM",
+        )
+    if normalized[Timeframe.H1] != direction:
+        return TrendPathAssessment(
+            TrendPath.BLOCK, alignment_score, dominant_weight, opposing_weight,
+            "H1_NOT_WITH_CANDIDATE",
+        )
+    if normalized[Timeframe.H4] != direction:
+        return TrendPathAssessment(
+            TrendPath.BLOCK, alignment_score, dominant_weight, opposing_weight,
+            "H4_NOT_WITH_CANDIDATE",
+        )
+    allowed_htf = {direction, TrendDirection.NEUTRAL}
+    daily = normalized[Timeframe.DAILY]
+    weekly = normalized[Timeframe.WEEKLY]
+    if daily not in allowed_htf or weekly not in allowed_htf:
+        return TrendPathAssessment(
+            TrendPath.BLOCK, alignment_score, dominant_weight, opposing_weight,
+            "D1_OR_W1_OPPOSES_OR_IS_UNAVAILABLE",
+        )
+    if direction not in {daily, weekly}:
+        return TrendPathAssessment(
+            TrendPath.BLOCK, alignment_score, dominant_weight, opposing_weight,
+            "D1_AND_W1_LACK_CANDIDATE_CONFIRMATION",
+        )
+    if normalized[Timeframe.M15] not in {direction, TrendDirection.NEUTRAL}:
+        return TrendPathAssessment(
+            TrendPath.BLOCK, alignment_score, dominant_weight, opposing_weight,
+            "M15_OPPOSES_OR_IS_UNAVAILABLE",
+        )
+    if normalized[Timeframe.M5] not in {
+        direction, opposite, TrendDirection.NEUTRAL,
+    }:
+        return TrendPathAssessment(
+            TrendPath.BLOCK, alignment_score, dominant_weight, opposing_weight,
+            "M5_IS_UNAVAILABLE",
+        )
+    return TrendPathAssessment(
+        TrendPath.PULLBACK_CONTINUATION, alignment_score, dominant_weight,
+        opposing_weight, "HTF_DOMINANCE_WITH_M5_PULLBACK",
+    )
+
+
+def _env_int(name: str, default: int, minimum: int, maximum: int) -> int:
+    try:
+        value = int(os.getenv(name, str(default)))
+    except ValueError:
+        value = default
+    return max(minimum, min(maximum, value))
 
 
 def _strong_structure_contradiction(trend, structure) -> bool:

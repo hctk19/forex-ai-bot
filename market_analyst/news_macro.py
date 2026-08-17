@@ -20,6 +20,8 @@ from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 from xml.etree import ElementTree as ET
 
+from .openai_usage import TokenUsageAccumulator
+
 
 class Direction(str, Enum):
     BULLISH = "bullish"
@@ -197,6 +199,11 @@ class SemanticInterpreter(Protocol):
     def assess(self, article: SourceArticle, assets: Sequence[str]) -> SemanticAssessment | None:
         """Return structured semantic evidence; None means no trustworthy interpretation."""
 
+    def assess_batch(
+        self, articles: Sequence[SourceArticle], assets: Sequence[str],
+    ) -> Sequence[SemanticAssessment]:
+        """Return one independently structured result per trustworthy article."""
+
 
 # Every URL below is published from the named institution's own RSS directory
 # or RSS subscription page. Environment feeds extend these defaults unless
@@ -304,64 +311,177 @@ class FinancialModelingPrepCalendarSource:
 class OpenAISemanticInterpreter:
     """Optional structured interpreter.  It is never a data source or risk override."""
 
-    def __init__(self, api_key: str | None = None, model: str | None = None) -> None:
+    def __init__(
+        self, api_key: str | None = None, model: str | None = None, *, client=None,
+    ) -> None:
         self.api_key = api_key or os.getenv("OPENAI_API_KEY", "").strip()
-        self.model = model or os.getenv("OPENAI_NEWS_MODEL", "gpt-5")
+        self.model = model or os.getenv(
+            "NEWS_AI_MODEL", os.getenv("OPENAI_NEWS_MODEL", "gpt-5-mini"),
+        )
+        self._client_override = client
+        self._usage = TokenUsageAccumulator()
 
     def assess(self, article: SourceArticle, assets: Sequence[str]) -> SemanticAssessment | None:
         if not self.api_key:
             return None
-        from openai import OpenAI
-
-        schema = {
-            "type": "object",
-            "additionalProperties": False,
-            "required": ["event_type", "summary", "confidence", "impacts"],
-            "properties": {
-                "event_type": {"type": "string"},
-                "summary": {"type": "string"},
-                "confidence": {"type": "integer", "minimum": 0, "maximum": 100},
-                "impacts": {
-                    "type": "array",
-                    "items": {
-                        "type": "object", "additionalProperties": False,
-                        "required": ["asset", "direction", "strength", "rationale"],
-                        "properties": {
-                            "asset": {"type": "string", "enum": list(assets)},
-                            "direction": {"type": "string", "enum": [item.value for item in Direction]},
-                            "strength": {"type": "integer", "minimum": 0, "maximum": 100},
-                            "rationale": {"type": "string"},
-                        },
-                    },
-                },
-            },
-        }
         prompt = build_semantic_prompt(article, assets)
+        response = None
         try:
-            client = OpenAI(api_key=self.api_key)
+            client = self._client()
             response = client.responses.create(
                 model=self.model,
                 input=prompt,
                 store=False,
-                text={"format": {"type": "json_schema", "name": "news_assessment", "strict": True, "schema": schema}},
+                text={"format": {"type": "json_schema", "name": "news_assessment", "strict": True, "schema": _semantic_item_schema(assets)}},
             )
+            self._usage.record(response)
             payload = json.loads(response.output_text)
-            impacts = tuple(AssetImpact(item["asset"], Direction(item["direction"]), item["strength"], item["rationale"]) for item in payload["impacts"])
-            return SemanticAssessment(article, payload["event_type"], payload["summary"], impacts, payload["confidence"])
+            return _semantic_assessment(article, payload)
         except Exception:
+            if response is None:
+                self._usage.record(None)
             return None
+
+    def assess_batch(
+        self, articles: Sequence[SourceArticle], assets: Sequence[str],
+    ) -> Sequence[SemanticAssessment]:
+        """Interpret all new articles in one Responses API request."""
+        articles = tuple(articles)
+        if not self.api_key or not articles:
+            return ()
+        response = None
+        try:
+            response = self._client().responses.create(
+                model=self.model,
+                input=build_semantic_batch_prompt(articles, assets),
+                store=False,
+                text={
+                    "format": {
+                        "type": "json_schema", "name": "news_assessment_batch",
+                        "strict": True, "schema": _semantic_batch_schema(assets, len(articles)),
+                    },
+                },
+            )
+            self._usage.record(response)
+            payload = json.loads(response.output_text)
+            results: list[SemanticAssessment] = []
+            seen: set[int] = set()
+            for item in payload:
+                index = int(item["article_index"])
+                if index in seen or not 0 <= index < len(articles):
+                    continue
+                seen.add(index)
+                results.append(_semantic_assessment(articles[index], item))
+            return tuple(results)
+        except Exception:
+            if response is None:
+                self._usage.record(None)
+            return ()
+
+    def usage_checkpoint(self):
+        return self._usage.checkpoint()
+
+    def usage_since(self, checkpoint, *, api_calls: int):
+        return self._usage.since(checkpoint, api_calls=api_calls)
+
+    def _client(self):
+        if self._client_override is not None:
+            return self._client_override
+        from openai import OpenAI
+        return OpenAI(api_key=self.api_key)
 
 
 def build_semantic_prompt(article: SourceArticle, assets: Sequence[str]) -> str:
     return (
-        "Interpret only the supplied news article. Do not invent facts, prices, or events. "
-        "Return UNKNOWN/NEUTRAL if the impact cannot be justified. The output is evidence for "
-        "a human market analyst, never an instruction to trade. "
-        "Respond in Turkish. Use concise, professional trading language. "
-        "Do not translate instrument symbols, indicator names, timeframe names, "
-        "or standard market abbreviations unnecessarily.\n\n"
+        _semantic_prompt_prefix(assets) + "\n\n"
         f"Source: {article.source}\nPublished: {article.published_at.isoformat()}\n"
-        f"Headline: {article.headline}\nSummary: {article.summary}\nAssets: {', '.join(assets)}"
+        f"Headline: {article.headline}\nSummary: {article.summary}"
+    )
+
+
+def build_semantic_batch_prompt(
+    articles: Sequence[SourceArticle], assets: Sequence[str],
+) -> str:
+    dynamic_payload = [
+        {
+            "article_index": index,
+            "source": article.source,
+            "published_at": article.published_at.isoformat(),
+            "headline": article.headline,
+            "summary": article.summary,
+        }
+        for index, article in enumerate(articles)
+    ]
+    return (
+        _semantic_prompt_prefix(assets)
+        + " Return exactly one result for each supplied article_index.\n\nARTICLES_JSON:\n"
+        + json.dumps(dynamic_payload, ensure_ascii=False, separators=(",", ":"))
+    )
+
+
+def _semantic_prompt_prefix(assets: Sequence[str]) -> str:
+    return (
+        "Interpret only the supplied news articles. Do not invent facts, prices, or events. "
+        "Assess every article independently and return UNKNOWN/NEUTRAL if an impact cannot be "
+        "justified. The output is evidence for a human market analyst, never an instruction "
+        "to trade. Respond in Turkish. Use concise, professional trading language. "
+        "Do not translate instrument symbols, indicator names, timeframe names, or standard "
+        f"market abbreviations unnecessarily. Allowed assets: {', '.join(assets)}."
+    )
+
+
+def _semantic_item_schema(assets: Sequence[str]) -> dict[str, object]:
+    return {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["event_type", "summary", "confidence", "impacts"],
+        "properties": {
+            "event_type": {"type": "string"},
+            "summary": {"type": "string"},
+            "confidence": {"type": "integer", "minimum": 0, "maximum": 100},
+            "impacts": {
+                "type": "array",
+                "items": {
+                    "type": "object", "additionalProperties": False,
+                    "required": ["asset", "direction", "strength", "rationale"],
+                    "properties": {
+                        "asset": {"type": "string", "enum": list(assets)},
+                        "direction": {"type": "string", "enum": [item.value for item in Direction]},
+                        "strength": {"type": "integer", "minimum": 0, "maximum": 100},
+                        "rationale": {"type": "string"},
+                    },
+                },
+            },
+        },
+    }
+
+
+def _semantic_batch_schema(assets: Sequence[str], article_count: int) -> dict[str, object]:
+    item = _semantic_item_schema(assets)
+    item["required"] = ["article_index", *item["required"]]
+    item["properties"] = {
+        "article_index": {"type": "integer", "enum": list(range(article_count))},
+        **item["properties"],
+    }
+    return {
+        "type": "array", "minItems": article_count, "maxItems": article_count,
+        "items": item,
+    }
+
+
+def _semantic_assessment(
+    article: SourceArticle, payload: Mapping[str, object],
+) -> SemanticAssessment:
+    impacts = tuple(
+        AssetImpact(
+            str(item["asset"]), Direction(str(item["direction"])),
+            int(item["strength"]), str(item["rationale"]),
+        )
+        for item in payload["impacts"]
+    )
+    return SemanticAssessment(
+        article, str(payload["event_type"]), str(payload["summary"]),
+        impacts, int(payload["confidence"]),
     )
 
 

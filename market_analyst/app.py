@@ -14,6 +14,7 @@ from .analyst import analyze_market
 from .assets import list_asset_profiles
 from .context import CalendarEvent, MacroFactor, NewsItem, Sentiment
 from .cooldown import PersistentCooldown
+from .decision import assess_trend_path_directions
 from .market_data import (
     FreshnessEvaluation, MarketDataUnavailable, evaluate_freshness,
 )
@@ -22,6 +23,7 @@ from .models import (
     AnalysisReason, Decision, SetupQuality, Timeframe, TradeAIVerdict,
     TradeWebBias, TradeWebResearchStatus, WaitSeverity,
 )
+from .multi_timeframe import TrendDirection
 from .news_macro import (
     Direction, FinancialModelingPrepCalendarSource, IntradayMarketState, MacroObservation,
     NewsFetchMetrics, NewsHealthState, NewsMacroContext, NewsMacroIntelligence, NewsSourceBatch,
@@ -31,6 +33,9 @@ from .reporting import render_telegram_analysis
 from .provider_router import HybridMarketDataProvider
 from .runner import DEEP_REFRESH_SECONDS, analysis_history_limit, build_provider_snapshot
 from .semantic_news_cache import PersistentSemanticNewsCache
+from .openai_usage import (
+    OpenAIUsageStore, combine_usage, log_token_value, token_usage_from_metrics,
+)
 from .contextual_evidence import assess_session
 from .trade_ai import OpenAITradeReviewer
 from .web_research import OpenAITradeWebResearcher
@@ -216,6 +221,18 @@ def scan_once(
                 analysis = _apply_data_freshness_gate(
                     analysis, profile, provider, snapshot, now, freshness,
                 )
+            trend_path = _trend_path_diagnostic(analysis, raw_direction)
+            if trend_path is not None:
+                LOG.info(
+                    "TREND_PATH | symbol=%s | candidate=%s | path=%s | "
+                    "alignment_score=%s | dominant_weight=%s | opposing_weight=%s | "
+                    "M5=%s | M15=%s | H1=%s | H4=%s | D1=%s | W1=%s | reason=%s",
+                    trend_path["symbol"], trend_path["candidate"], trend_path["path"],
+                    trend_path["alignment_score"], trend_path["dominant_weight"],
+                    trend_path["opposing_weight"], trend_path["M5"], trend_path["M15"],
+                    trend_path["H1"], trend_path["H4"], trend_path["D1"],
+                    trend_path["W1"], trend_path["reason"],
+                )
             diagnostic = _candidate_diagnostic(
                 analysis, raw_direction=raw_direction, execution=execution,
                 provider_name=_provider_name_for_diagnostic(provider, profile.symbol),
@@ -352,8 +369,10 @@ def scan_once(
     _log_market_data_summary(provider)
     metrics = semantic_batch.metrics
     LOG.info(
-        "NEWS_AI | articles=%s | unique_articles=%s | cache_hits=%s | openai_calls=%s",
-        metrics.articles, metrics.unique_articles, metrics.cache_hits, metrics.openai_calls,
+        "NEWS_AI | articles=%s | unique_articles=%s | relevant_articles=%s | "
+        "articles_analyzed=%s | cache_hits=%s | openai_calls=%s",
+        metrics.articles, metrics.unique_articles, metrics.relevant_articles,
+        metrics.articles_analyzed, metrics.cache_hits, metrics.openai_calls,
     )
     trade_metrics = reviewer.metrics() if hasattr(reviewer, "metrics") else {}
     LOG.info(
@@ -372,6 +391,9 @@ def scan_once(
         web_metrics.get("search_calls", 0), web_metrics.get("supportive", 0),
         web_metrics.get("contradictory", 0), web_metrics.get("mixed", 0),
         web_metrics.get("no_relevant_info", 0), web_metrics.get("unavailable", 0),
+    )
+    _log_openai_usage(
+        database_path, scan_started_at, metrics, trade_metrics, web_metrics,
     )
     LOG.info(json.dumps({"event": "scan_complete", "assets": len(profiles), **counts}))
     LOG.info(
@@ -392,6 +414,46 @@ def scan_once(
 def _sleep(reason: str, seconds: float) -> None:
     LOG.info("SLEEP | reason=%s | seconds=%s", reason, seconds)
     time.sleep(seconds)
+
+
+def _log_openai_usage(
+    database_path: Path, scan_started_at: datetime, news_metrics,
+    trade_metrics: dict[str, object], web_metrics: dict[str, object],
+) -> None:
+    news_calls = int(news_metrics.openai_calls)
+    trade_calls = int(trade_metrics.get("openai_calls", 0) or 0)
+    web_calls = int(web_metrics.get("search_calls", 0) or 0)
+    usage = combine_usage((
+        token_usage_from_metrics({
+            "input_tokens": news_metrics.input_tokens,
+            "cached_input_tokens": news_metrics.cached_input_tokens,
+            "output_tokens": news_metrics.output_tokens,
+        }, calls=news_calls),
+        token_usage_from_metrics(trade_metrics, calls=trade_calls),
+        token_usage_from_metrics(web_metrics, calls=web_calls),
+    ))
+    LOG.info(
+        "OPENAI_USAGE | news_calls=%s | news_articles_analyzed=%s | "
+        "news_cache_hits=%s | trade_ai_calls=%s | web_research_calls=%s | "
+        "input_tokens=%s | cached_input_tokens=%s | output_tokens=%s",
+        news_calls, news_metrics.articles_analyzed, news_metrics.cache_hits,
+        trade_calls, web_calls, log_token_value(usage.input_tokens),
+        log_token_value(usage.cached_input_tokens),
+        log_token_value(usage.output_tokens),
+    )
+    daily = OpenAIUsageStore(database_path).record(
+        scan_started_at.date(), news_calls=news_calls,
+        trade_ai_calls=trade_calls, web_research_calls=web_calls, usage=usage,
+    )
+    LOG.info(
+        "OPENAI_USAGE_DAILY | date=%s | news_calls=%s | trade_ai_calls=%s | "
+        "web_research_calls=%s | input_tokens=%s | cached_input_tokens=%s | "
+        "output_tokens=%s",
+        daily.day, daily.news_calls, daily.trade_ai_calls,
+        daily.web_research_calls, log_token_value(daily.input_tokens),
+        log_token_value(daily.cached_input_tokens),
+        log_token_value(daily.output_tokens),
+    )
 
 
 def _m5_expected_boundary(now: datetime) -> datetime:
@@ -606,6 +668,45 @@ def _trend_value(value) -> str:
     if isinstance(value, dict):
         value = value.get("direction")
     return _enum_text(value)
+
+
+def _trend_path_diagnostic(analysis, candidate: str | None) -> dict[str, object] | None:
+    if candidate not in {"BUY", "SELL"}:
+        return None
+    context = analysis.review_context if isinstance(analysis.review_context, dict) else {}
+    trends = context.get("timeframe_trends")
+    if not isinstance(trends, dict):
+        return None
+    keys = {
+        Timeframe.WEEKLY: "1w", Timeframe.DAILY: "1d", Timeframe.H4: "4h",
+        Timeframe.H1: "1h", Timeframe.M15: "15m", Timeframe.M5: "5m",
+    }
+    directions: dict[Timeframe, TrendDirection] = {}
+    for timeframe, key in keys.items():
+        raw = _trend_value(trends.get(key))
+        try:
+            directions[timeframe] = TrendDirection(raw)
+        except ValueError:
+            directions[timeframe] = TrendDirection.INSUFFICIENT_DATA
+    candidate_direction = (
+        TrendDirection.BULLISH if candidate == "BUY" else TrendDirection.BEARISH
+    )
+    assessment = assess_trend_path_directions(directions, candidate_direction)
+
+    def display(timeframe: Timeframe) -> str:
+        return directions[timeframe].value.upper()
+
+    return {
+        "symbol": analysis.asset, "candidate": candidate,
+        "path": assessment.path.value,
+        "alignment_score": assessment.alignment_score,
+        "dominant_weight": assessment.dominant_weight,
+        "opposing_weight": assessment.opposing_weight,
+        "M5": display(Timeframe.M5), "M15": display(Timeframe.M15),
+        "H1": display(Timeframe.H1), "H4": display(Timeframe.H4),
+        "D1": display(Timeframe.DAILY), "W1": display(Timeframe.WEEKLY),
+        "reason": assessment.reason,
+    }
 
 
 def _trend_trace_diagnostic(analysis, candidate: str) -> dict[str, object] | None:
@@ -1054,8 +1155,10 @@ def _log_telegram_status() -> None:
 
 def _log_ai_status() -> None:
     feeds = configured_news_feeds()
-    news_model = os.getenv("OPENAI_NEWS_MODEL", "gpt-5")
-    trade_model = os.getenv("OPENAI_TRADE_REVIEW_MODEL", news_model)
+    news_model = os.getenv(
+        "NEWS_AI_MODEL", os.getenv("OPENAI_NEWS_MODEL", "gpt-5-mini"),
+    )
+    trade_model = os.getenv("OPENAI_TRADE_REVIEW_MODEL", "gpt-5")
     LOG.info("NEWS_SOURCE_STATUS | configured_feeds=%s | defaults_active=%s", len(feeds), str(bool(feeds)).lower())
     LOG.info(
         "OPENAI_STATUS | key_present=%s | news_model=%s | trade_review_enabled=%s | "

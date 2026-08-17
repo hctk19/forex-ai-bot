@@ -19,6 +19,7 @@ from .models import (
     Decision, MarketAnalysis, SetupQuality, TradeWebBias, TradeWebResearch,
     TradeWebResearchStatus, TradeWebSourceItem, TradeWebStance,
 )
+from .openai_usage import TokenUsageAccumulator
 
 
 LOG = logging.getLogger("market_analyst.web_research")
@@ -42,7 +43,7 @@ class OpenAITradeWebResearcher:
         self.api_key = api_key if api_key is not None else os.getenv("OPENAI_API_KEY", "").strip()
         self.model = model or os.getenv(
             "OPENAI_WEB_RESEARCH_MODEL",
-            os.getenv("OPENAI_TRADE_REVIEW_MODEL", os.getenv("OPENAI_NEWS_MODEL", "gpt-5")),
+            os.getenv("OPENAI_TRADE_REVIEW_MODEL", "gpt-5"),
         )
         self.enabled = _enabled("AI_WEB_RESEARCH_ENABLED", True)
         self.for_a = _enabled("AI_WEB_RESEARCH_FOR_A", True)
@@ -54,6 +55,7 @@ class OpenAITradeWebResearcher:
             "supportive": 0, "contradictory": 0, "mixed": 0,
             "no_relevant_info": 0, "unavailable": 0,
         }
+        self._usage = TokenUsageAccumulator()
         self._initialize()
 
     def should_research(self, analysis: MarketAnalysis) -> bool:
@@ -82,6 +84,7 @@ class OpenAITradeWebResearcher:
             research = unavailable_research("Güncel web araştırması kullanılamadı.")
             self._count(research)
             return TradeWebResearchResult(research, False, False)
+        response = None
         try:
             client = self._client_override or self._create_client()
             self._metrics["search_calls"] += 1
@@ -99,18 +102,28 @@ class OpenAITradeWebResearcher:
                     },
                 },
             )
+            self._usage.record(response)
             payload = json.loads(response.output_text)
             retrieved = _retrieved_sources(response)
             research = _research_from_payload(payload, retrieved)
             self._write_cache(fingerprint, research)
         except Exception as exc:
+            if response is None:
+                self._usage.record(None)
             LOG.warning("WEB_RESEARCH_ERROR | error_type=%s | model=%s", type(exc).__name__, self.model)
             research = unavailable_research("Güncel web araştırmasına erişilemedi.")
         self._count(research)
         return TradeWebResearchResult(research, False, True)
 
     def metrics(self) -> Mapping[str, int]:
-        return dict(self._metrics)
+        metrics = dict(self._metrics)
+        usage = self._usage.totals(api_calls=metrics["search_calls"])
+        metrics.update({
+            "input_tokens": usage.input_tokens,
+            "cached_input_tokens": usage.cached_input_tokens,
+            "output_tokens": usage.output_tokens,
+        })
+        return metrics
 
     def _create_client(self):
         from openai import OpenAI
