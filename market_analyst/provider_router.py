@@ -9,6 +9,7 @@ from typing import Mapping
 
 from .ig_provider import IGMarketDataProvider, IGRateLimited, IGUnavailable
 from .market_data import MarketDataUnavailable, TwelveDataV2Provider
+from .models import Timeframe
 from .yfinance_provider import YFINANCE_COMMODITY_PROXIES, YFINANCE_SYMBOLS, YFinanceProvider
 
 
@@ -64,6 +65,8 @@ class HybridMarketDataProvider:
         self._route_logs: set[str] = set()
         self._fallback_logs: set[tuple[str, str, str]] = set()
         self._effective_sources: dict[tuple[str, object], str] = {}
+        self._pre_analysis_refresh: dict[tuple[str, object], str] = {}
+        self._pre_analysis_expected: dict[tuple[str, object], object] = {}
 
     def startup(self) -> None:
         if self._started:
@@ -190,6 +193,12 @@ class HybridMarketDataProvider:
             metadata = {}
         metadata["primary_provider"] = self.provider_name(symbol)
         metadata["effective_provider"] = effective
+        pre_analysis = self._pre_analysis_refresh.get((symbol, timeframe))
+        if pre_analysis is not None:
+            metadata["expected_latest_completed_candle"] = self._pre_analysis_expected.get((symbol, timeframe))
+            metadata["refresh_result"] = pre_analysis
+            metadata["refresh_attempted"] = pre_analysis != "SKIPPED_CIRCUIT"
+            metadata["cache_used"] = pre_analysis != "SUCCESS"
         return metadata
 
     def execution_quality(self, snapshot, **kwargs):
@@ -239,11 +248,107 @@ class HybridMarketDataProvider:
         self.yfinance.prepare_scan(yahoo_policies)
         self.yfinance.prepare_macro_scan(("DXY", "US10Y", "VIX"))
 
+    def refresh_m5(self, symbols, expected, *, limit: int = 260):
+        """Refresh only M5 through the established route/fallback chain."""
+        requested: set[str] = set()
+        updated: set[str] = set()
+        failed: set[str] = set()
+        yahoo_symbols = tuple(
+            symbol for symbol in symbols if self.provider_for(symbol) is self.yfinance
+        )
+        yahoo_result = self.yfinance.prepare_m5_refresh(
+            yahoo_symbols, expected, limit=limit,
+        )
+        requested.update(yahoo_result["requested"])
+        updated.update(yahoo_result["updated"])
+        failed.update(yahoo_result["failed"])
+        for symbol in yahoo_result["requested"]:
+            result = "SUCCESS" if symbol in updated else self.yfinance._scan_refresh.get(
+                (symbol, Timeframe.M5), "UNAVAILABLE",
+            )
+            if result == "SUCCESS" and symbol not in updated:
+                result = "PRE_ANALYSIS_REFRESH_FAILED"
+            self._record_pre_analysis_refresh(symbol, expected, result)
+
+        for symbol in symbols:
+            primary = self.provider_for(symbol)
+            if primary is self.yfinance:
+                continue
+            requested.add(symbol)
+            if self._refresh_non_yahoo_m5(symbol, primary, expected, limit):
+                updated.add(symbol)
+            else:
+                failed.add(symbol)
+        return {
+            "requested": tuple(sorted(requested)),
+            "updated": tuple(sorted(updated)),
+            "failed": tuple(sorted(failed)),
+        }
+
+    def _refresh_non_yahoo_m5(self, symbol, primary, expected, limit: int) -> bool:
+        candidates = [primary]
+        if primary is self.ig and symbol in TWELVEDATA_ASSETS:
+            candidates.append(self.twelve_data)
+        if symbol in YFINANCE_COMMODITY_PROXIES:
+            candidates.append(self.yfinance)
+        failure_reason = "PRE_ANALYSIS_REFRESH_FAILED"
+        for candidate in candidates:
+            try:
+                if candidate is self.yfinance:
+                    result = self.yfinance.prepare_m5_refresh(
+                        (symbol,), expected, limit=limit,
+                    )
+                    if symbol not in result["updated"]:
+                        failure_reason = self.yfinance._scan_refresh.get(
+                            (symbol, Timeframe.M5), "UNAVAILABLE",
+                        )
+                        if failure_reason == "SUCCESS":
+                            failure_reason = "PRE_ANALYSIS_REFRESH_FAILED"
+                        continue
+                    candles = self.yfinance.cached_candles(
+                        symbol, Timeframe.M5, limit, allow_stale=True,
+                    )
+                elif candidate is self.twelve_data:
+                    candles = candidate.get_completed_candles(
+                        self._twelvedata_symbol(symbol), Timeframe.M5, limit,
+                        minimum_refresh_seconds=0, force_refresh=True,
+                    )
+                else:
+                    candles = candidate.get_completed_candles(
+                        symbol, Timeframe.M5, limit, minimum_refresh_seconds=0,
+                    )
+                if candles and candles[-1].timestamp >= expected:
+                    self._effective_sources[(symbol, Timeframe.M5)] = self._provider_label(candidate)
+                    self._record_pre_analysis_refresh(symbol, expected, "SUCCESS")
+                    return True
+                failure_reason = "UNAVAILABLE"
+            except MarketDataUnavailable as exc:
+                failure_reason = (
+                    "SKIPPED_CIRCUIT" if "CIRCUIT" in str(exc).upper()
+                    else "RATE_LIMITED" if "RATE_LIMIT" in str(exc).upper()
+                    else "UNAVAILABLE"
+                )
+            if candidate is not candidates[-1]:
+                next_provider = candidates[candidates.index(candidate) + 1]
+                self._log_fallback(
+                    symbol, next_provider, failure_reason,
+                    source_provider=candidate,
+                )
+        self._record_pre_analysis_refresh(symbol, expected, failure_reason)
+        return False
+
+    def _record_pre_analysis_refresh(self, symbol, expected, result: str) -> None:
+        key = (symbol, Timeframe.M5)
+        self._pre_analysis_refresh[key] = result
+        self._pre_analysis_expected[key] = expected
+
     def reset_scan_metrics(self) -> None:
         self.twelve_data.reset_scan_metrics()
         self.yfinance.reset_scan_metrics()
         self.ig.reset_scan_metrics()
         self._effective_sources = {}
+        self._pre_analysis_refresh = {}
+        self._pre_analysis_expected = {}
 
     def scan_metrics(self) -> Mapping[str, int]:
         td = self.twelve_data.scan_metrics()

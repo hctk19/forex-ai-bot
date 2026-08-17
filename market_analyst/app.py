@@ -112,6 +112,7 @@ def scan_once(
     if isinstance(provider, HybridMarketDataProvider):
         refresh_policies = {profile.symbol: _refresh_policy(profile, provider, scan_started_at) for profile in profiles}
         provider.prepare_scan(refresh_policies)
+    initial_expected_m5 = _m5_expected_boundary(datetime.now(UTC))
     news_macro_started = time.monotonic()
     calendar = tuple(calendar) if calendar is not None else _calendar_events()
     if articles is None:
@@ -158,6 +159,10 @@ def scan_once(
         semantic_cache_path or database_path, interpreter, global_assets,
     ).interpret(articles)
     LOG.info("SCAN_STAGE | stage=news_macro | seconds=%.4f", time.monotonic() - news_macro_started)
+    _pre_analysis_m5_check(
+        provider, tuple(profile.symbol for profile in profiles),
+        initial_expected_m5, datetime.now(UTC),
+    )
     twelvedata_seconds = 0.0
     analysis_seconds = 0.0
     for profile in profiles:
@@ -387,6 +392,41 @@ def scan_once(
 def _sleep(reason: str, seconds: float) -> None:
     LOG.info("SLEEP | reason=%s | seconds=%s", reason, seconds)
     time.sleep(seconds)
+
+
+def _m5_expected_boundary(now: datetime) -> datetime:
+    """Return the opening timestamp of the latest completed UTC M5 bar."""
+    now = now.astimezone(UTC)
+    boundary = (int(now.timestamp()) // 300) * 300
+    return datetime.fromtimestamp(boundary - 300, tz=UTC)
+
+
+def _pre_analysis_m5_check(
+    provider, symbols, initial_expected: datetime, now: datetime,
+):
+    current_expected = _m5_expected_boundary(now)
+    new_candle_closed = current_expected > initial_expected
+    refresh_required = new_candle_closed
+    LOG.info(
+        "M5_PRE_ANALYSIS_CHECK | initial_expected=%s | current_expected=%s | "
+        "new_candle_closed=%s | refresh_required=%s",
+        initial_expected.isoformat(), current_expected.isoformat(),
+        str(new_candle_closed).lower(), str(refresh_required).lower(),
+    )
+    if not refresh_required:
+        return {"requested": (), "updated": (), "failed": ()}
+    started = time.monotonic()
+    if hasattr(provider, "refresh_m5"):
+        result = provider.refresh_m5(symbols, current_expected)
+    else:
+        result = {"requested": (), "updated": (), "failed": tuple(symbols)}
+    LOG.info(
+        "M5_PRE_ANALYSIS_REFRESH | symbols_requested=%s | symbols_updated=%s | "
+        "symbols_failed=%s | seconds=%.4f",
+        len(result["requested"]), len(result["updated"]), len(result["failed"]),
+        time.monotonic() - started,
+    )
+    return result
 
 
 def _next_scan_wait(interval_seconds: float, elapsed_seconds: float) -> float:

@@ -113,6 +113,15 @@ def evaluate_freshness(
 
     if expected is not None and latest < expected:
         expected_gap = (expected - latest).total_seconds()
+        failed_refresh = result in {
+            "UNAVAILABLE", "RATE_LIMITED", "FAILED", "SKIPPED_CIRCUIT",
+            "PRE_ANALYSIS_REFRESH_FAILED",
+        }
+        if cache_used and failed_refresh:
+            return FreshnessEvaluation(
+                False, latest, expected, age, limit, market_open,
+                bool(cache_used), result, "EXPECTED_CANDLE_REFRESH_FAILED",
+            )
         if limit is None or expected_gap > limit:
             return FreshnessEvaluation(
                 False, latest, expected, age, limit, market_open,
@@ -194,9 +203,12 @@ class TwelveDataV2Provider:
         limit: int,
         *,
         minimum_refresh_seconds: int | None = None,
+        force_refresh: bool = False,
     ) -> Sequence[Candle]:
         key = (symbol, timeframe, limit)
-        cached = self._read_cache(key, minimum_refresh_seconds=minimum_refresh_seconds)
+        cached = None if force_refresh else self._read_cache(
+            key, minimum_refresh_seconds=minimum_refresh_seconds,
+        )
         if cached is not None:
             if self._cooldown_remaining() > 0:
                 LOG.info("TD_CACHE_FALLBACK | symbol=%s | timeframe=%s", symbol, timeframe.value)
@@ -243,7 +255,7 @@ class TwelveDataV2Provider:
                 candles = tuple(normalize_candles(closed, symbol=symbol, timeframe=timeframe, provider="twelvedata-v2").candles)
         except TwelveDataRateLimited:
             self._open_route_circuit(symbol, timeframe, "RATE_LIMITED")
-            fallback = self._read_cache(key, minimum_refresh_seconds=minimum_refresh_seconds)
+            fallback = self._read_cache(key, allow_stale=True)
             if fallback is not None:
                 LOG.info("TD_CACHE_FALLBACK | symbol=%s | timeframe=%s", symbol, timeframe.value)
                 return fallback

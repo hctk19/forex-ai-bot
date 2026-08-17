@@ -196,6 +196,43 @@ class YFinanceProvider:
             LOG.info("SCAN_STAGE | stage=%s | seconds=%.4f", stage_name, seconds)
         self._metrics["cold_start_seconds"] = round(time.monotonic() - started, 4)
 
+    def prepare_m5_refresh(
+        self, symbols: Sequence[str], expected: datetime, *, limit: int | None = None,
+    ) -> Mapping[str, tuple[str, ...]]:
+        """Batch-refresh only M5 after a new in-scan candle boundary."""
+        now = datetime.now(UTC)
+        requested = tuple(
+            symbol for symbol in symbols if _yahoo_market_is_open(symbol, now)
+        )
+        target_limit = limit or REQUIRED_HISTORY[Timeframe.M5]
+        batch_size = max(1, int(os.getenv("YFINANCE_BATCH_SIZE", "8")))
+        by_period: dict[str, list[str]] = {}
+        for symbol in requested:
+            by_period.setdefault(
+                self._history_period(symbol, Timeframe.M5, target_limit), [],
+            ).append(symbol)
+        for period, due in by_period.items():
+            for offset in range(0, len(due), batch_size):
+                self._refresh_batch(
+                    due[offset:offset + batch_size], Timeframe.M5,
+                    target_limit, period=period,
+                )
+        updated = []
+        failed = []
+        for symbol in requested:
+            cached = self.cached_candles(
+                symbol, Timeframe.M5, target_limit, allow_stale=True,
+            )
+            if cached and cached[-1].timestamp >= expected:
+                updated.append(symbol)
+            else:
+                failed.append(symbol)
+        return {
+            "requested": requested,
+            "updated": tuple(updated),
+            "failed": tuple(failed),
+        }
+
     def prepare_macro_scan(self, symbols: Sequence[str]) -> None:
         refresh_seconds = int(os.getenv("YFINANCE_MACRO_CACHE_SEC", "7200"))
         due = [
