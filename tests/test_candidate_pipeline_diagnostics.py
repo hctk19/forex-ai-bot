@@ -13,7 +13,7 @@ from urllib.error import HTTPError
 
 import pytest
 
-from market_analyst.app import _candidate_diagnostic, scan_once
+from market_analyst.app import _candidate_diagnostic, _trend_trace_diagnostic, scan_once
 from market_analyst.decision import ExecutionQuality
 from market_analyst.ig_provider import (
     IGMarket, IGMarketDataProvider, IGUnavailable, _classify_ig_http_error,
@@ -97,6 +97,39 @@ def test_candidate_trace_and_aggregate_are_in_live_scan_without_decision_change(
     assert "quality=B | blocked_at=QUALITY_THRESHOLD" in caplog.text
     assert "CANDIDATE_BLOCKERS | NO_DIRECTION=0" in caplog.text
     assert "QUALITY_THRESHOLD=1" in caplog.text
+
+
+def test_trend_trace_explains_existing_block_without_changing_trade_output(caplog):
+    candidate = _candidate(Decision.SELL)
+    context = dict(candidate.review_context)
+    context["timeframe_trends"] = {
+        "1w": "bearish", "1d": "bearish", "4h": "bearish",
+        "1h": "bearish", "15m": "bullish", "5m": "bullish",
+    }
+    context["market_structure"] = {"context": {"bias": "bearish"}}
+    reason = "Çoklu zaman dilimi trend uyumunun oluşması beklenmeli."
+    blocked = replace(
+        candidate, decision=Decision.WAIT, trade_idea=None, setup_quality=SetupQuality.B,
+        summary=f"WAIT: {reason}", waiting_conditions=(reason,), review_context=context,
+    )
+    before = blocked
+    trace = _trend_trace_diagnostic(blocked, "SELL")
+
+    with TemporaryDirectory() as directory, patch.dict("os.environ", {
+        "V2_STATE_DIR": directory, "AI_TRADE_REVIEW_REQUIRED": "true",
+    }), _single_asset_runtime(blocked), caplog.at_level(logging.INFO):
+        counts = scan_once(
+            provider=_Provider(), articles=(), calendar=(), observations=(),
+            trade_reviewer=Mock(metrics=lambda: {}),
+        )
+
+    assert blocked == before
+    assert counts["WAIT"] == 1 and counts["BUY"] == 0 and counts["SELL"] == 0
+    assert trace["bull_weight"] == 15 and trace["bear_weight"] == 85
+    assert "TREND_TRACE | symbol=NAS100 | candidate=SELL" in caplog.text
+    assert "M5=BULLISH | M15=BULLISH | H1=BEARISH | H4=BEARISH | D1=BEARISH" in caplog.text
+    assert "bull_weight=15 | bear_weight=85" in caplog.text
+    assert "required_alignment=ALIGNED_OR_H1+M15/M5 | actual_alignment=MIXED_85 | result=BLOCK" in caplog.text
 
 
 def test_ig_candle_success_emits_safe_telemetry(caplog):

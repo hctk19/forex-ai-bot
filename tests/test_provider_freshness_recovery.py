@@ -16,7 +16,10 @@ import pytest
 
 from market_analyst.decision import ExecutionQuality
 from market_analyst.ig_provider import IGMarket, IGMarketDataProvider, IGUnavailable
-from market_analyst.market_data import CandleSeries, MarketDataUnavailable, MultiTimeframeData
+from market_analyst.market_data import (
+    CandleSeries, MarketDataUnavailable, MultiTimeframeData,
+    TwelveDataUnavailable, TwelveDataV2Provider,
+)
 from market_analyst.models import Candle, Timeframe
 from market_analyst.provider_router import HybridMarketDataProvider
 from market_analyst.runner import build_provider_snapshot
@@ -32,6 +35,42 @@ IG_ENV = {
     "IG_API_KEY": "safe-api-key", "IG_IDENTIFIER": "safe-identifier",
     "IG_PASSWORD": "safe-password", "IG_ENVIRONMENT": "DEMO",
 }
+
+
+def test_twelvedata_plan_restriction_is_symbol_wide_persistent_and_falls_back(caplog):
+    with TemporaryDirectory() as directory, patch.dict("os.environ", {
+        "TWELVEDATA_REQUEST_DELAY_SEC": "0", "TWELVEDATA_MAX_RETRIES": "0",
+    }), caplog.at_level(logging.INFO):
+        path = Path(directory) / "td.db"
+        twelve = TwelveDataV2Provider("key", cache_path=path)
+        twelve._perform_http_request = Mock(return_value={
+            "status": "error", "message": "premium plan required",
+        })
+        yahoo = Mock()
+        fallback = (
+            _candle(datetime.now(UTC) - timedelta(minutes=10), 100),
+            _candle(datetime.now(UTC) - timedelta(minutes=5), 101),
+        )
+        yahoo.get_completed_candles.return_value = fallback
+        ig = Mock(configured=False)
+        router = HybridMarketDataProvider(twelve, yahoo, ig)
+
+        assert router.get_completed_candles("XAG/USD", Timeframe.M5, 2) == fallback
+        twelve.reset_scan_metrics()
+        assert router.get_completed_candles("XAG/USD", Timeframe.M15, 2) == fallback
+        assert twelve._perform_http_request.call_count == 1
+        assert yahoo.get_completed_candles.call_count == 2
+        assert router.effective_provider_name("XAG/USD", Timeframe.M15) == "yfinance"
+
+        restarted = TwelveDataV2Provider("key", cache_path=path)
+        restarted._perform_http_request = Mock()
+        with pytest.raises(TwelveDataUnavailable, match="PLAN_RESTRICTION_ACTIVE"):
+            restarted.get_completed_candles("XAG/USD", Timeframe.H1, 2)
+        restarted._perform_http_request.assert_not_called()
+
+    assert "TD_PLAN_RESTRICTION_OPEN | symbol=XAG/USD" in caplog.text
+    assert "TD_PLAN_RESTRICTION_SKIP | symbol=XAG/USD | timeframe=15m" in caplog.text
+    assert "MARKET_DATA_FALLBACK | symbol=XAG/USD | from=twelvedata | to=yfinance" in caplog.text
 
 
 def test_yahoo_batch_rate_limit_opens_global_circuit_and_stops_batch_and_single_storm():
