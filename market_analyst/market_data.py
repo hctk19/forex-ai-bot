@@ -101,8 +101,10 @@ class TwelveDataV2Provider:
         self.budget = RequestBudget(self.cache_path)
         self._metrics = {"cache_hits": 0, "cache_misses": 0, "http_requests": 0, "429_count": 0}
         self._circuit_logs: set[tuple[str, str, str]] = set()
+        self._plan_restriction_logs: set[tuple[str, str]] = set()
         self._initialize_cache()
         self._unusable_routes = self._load_unusable_routes()
+        self._plan_restrictions = self._load_plan_restrictions()
 
     def get_completed_candles(
         self,
@@ -120,10 +122,14 @@ class TwelveDataV2Provider:
             return cached
         if not self.api_key:
             raise TwelveDataUnavailable("TWELVE_KEY is required by the V2 market data provider.")
+        self._reject_plan_restriction(symbol, timeframe.value)
         route = (symbol, timeframe.value)
         circuit = self._active_route_circuit(symbol, timeframe)
         if circuit is not None:
             reason, expires_at = circuit
+            if reason == "PLAN_RESTRICTION":
+                self._open_plan_restriction(symbol)
+                self._reject_plan_restriction(symbol, timeframe.value)
             log_key = (symbol, timeframe.value, expires_at.isoformat())
             if log_key not in self._circuit_logs:
                 self._circuit_logs.add(log_key)
@@ -164,8 +170,12 @@ class TwelveDataV2Provider:
             raise
         except TwelveDataUnavailable as exc:
             if _permanent_twelvedata_failure(str(exc)):
-                self._open_route_circuit(symbol, timeframe, _twelvedata_failure_code(str(exc)))
-                self._mark_unusable_route(symbol, timeframe, str(exc))
+                failure_code = _twelvedata_failure_code(str(exc))
+                if failure_code == "PLAN_RESTRICTION":
+                    self._open_plan_restriction(symbol)
+                else:
+                    self._open_route_circuit(symbol, timeframe, failure_code)
+                    self._mark_unusable_route(symbol, timeframe, str(exc))
             raise
         self._write_cache(key, candles)
         return candles
@@ -370,12 +380,63 @@ class TwelveDataV2Provider:
                 reason TEXT NOT NULL,expires_at TEXT NOT NULL,
                 PRIMARY KEY(provider,symbol,timeframe))"""
             )
+            connection.execute(
+                """CREATE TABLE IF NOT EXISTS provider_symbol_restrictions (
+                provider TEXT NOT NULL,symbol TEXT NOT NULL,reason TEXT NOT NULL,
+                opened_at TEXT NOT NULL,PRIMARY KEY(provider,symbol))"""
+            )
 
     def _load_unusable_routes(self) -> set[tuple[str, str]]:
         with closing(sqlite3.connect(self.cache_path)) as connection:
             return {(row[0], row[1]) for row in connection.execute(
                 "SELECT symbol,timeframe FROM unusable_routes"
             ).fetchall()}
+
+    def _load_plan_restrictions(self) -> dict[str, str]:
+        with closing(sqlite3.connect(self.cache_path)) as connection:
+            restrictions = {
+                str(row[0]): str(row[1]) for row in connection.execute(
+                    """SELECT symbol,reason FROM provider_symbol_restrictions
+                    WHERE provider=?""", ("twelvedata",),
+                ).fetchall()
+            }
+            # Upgrade prior timeframe-level records without another provider call.
+            for symbol, _reason in connection.execute(
+                """SELECT DISTINCT symbol,reason FROM unusable_routes
+                WHERE reason LIKE '%TWELVEDATA_PLAN_RESTRICTION%'"""
+            ).fetchall():
+                restrictions.setdefault(str(symbol), "PLAN_RESTRICTION")
+        return restrictions
+
+    def _open_plan_restriction(self, symbol: str) -> None:
+        if symbol in self._plan_restrictions:
+            return
+        reason = "PLAN_RESTRICTION"
+        self._plan_restrictions[symbol] = reason
+        with closing(sqlite3.connect(self.cache_path)) as connection, connection:
+            connection.execute(
+                """INSERT INTO provider_symbol_restrictions
+                (provider,symbol,reason,opened_at) VALUES(?,?,?,?)
+                ON CONFLICT(provider,symbol) DO UPDATE SET
+                reason=excluded.reason,opened_at=excluded.opened_at""",
+                ("twelvedata", symbol, reason, datetime.now(UTC).isoformat()),
+            )
+        LOG.warning("TD_PLAN_RESTRICTION_OPEN | symbol=%s", symbol)
+
+    def _reject_plan_restriction(self, symbol: str, timeframe: str) -> None:
+        reason = self._plan_restrictions.get(symbol)
+        if reason is None:
+            return
+        log_key = (symbol, timeframe)
+        if log_key not in self._plan_restriction_logs:
+            self._plan_restriction_logs.add(log_key)
+            LOG.warning(
+                "TD_PLAN_RESTRICTION_SKIP | symbol=%s | timeframe=%s",
+                symbol, timeframe,
+            )
+        raise TwelveDataUnavailable(
+            f"TWELVEDATA_PLAN_RESTRICTION_ACTIVE | symbol={symbol} | timeframe={timeframe}"
+        )
 
     def _mark_unusable_route(self, symbol: str, timeframe: Timeframe, reason: str) -> None:
         self._unusable_routes.add((symbol, timeframe.value))
@@ -513,6 +574,7 @@ class TwelveDataV2Provider:
         self._metrics["cache_misses"] += 1
         if not allow_http:
             raise TwelveDataUnavailable("Güncel execution quote cache kaydı mevcut değil.")
+        self._reject_plan_restriction(symbol, "quote")
         if not self.api_key:
             raise TwelveDataUnavailable("TWELVE_KEY is required by the V2 market data provider.")
         try:

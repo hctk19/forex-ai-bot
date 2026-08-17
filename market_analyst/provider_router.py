@@ -124,6 +124,12 @@ class HybridMarketDataProvider:
             self._effective_sources[(symbol, timeframe)] = self._provider_label(provider)
             return candles
         except MarketDataUnavailable as exc:
+            if provider is self.twelve_data and _is_twelvedata_plan_restriction(exc):
+                return self._fallback_candles(
+                    symbol, timeframe, limit, reason="TWELVEDATA_PLAN_RESTRICTION",
+                    excluded_provider=self.twelve_data, source_provider=self.twelve_data,
+                    **kwargs,
+                )
             if provider is not self.ig:
                 raise
             return self._fallback_candles(
@@ -189,6 +195,9 @@ class HybridMarketDataProvider:
     def execution_quality(self, snapshot, **kwargs):
         provider = self.provider_for(snapshot.symbol)
         if provider is self.twelve_data:
+            effective = self.effective_provider_name(snapshot.symbol)
+            if effective == "yfinance":
+                return self.yfinance.execution_quality(snapshot, **kwargs)
             kwargs["provider_symbol"] = self._twelvedata_symbol(snapshot.symbol)
         try:
             quality = provider.execution_quality(snapshot, **kwargs)
@@ -281,11 +290,18 @@ class HybridMarketDataProvider:
             fallbacks.append((self.yfinance, symbol))
         return tuple(fallbacks)
 
-    def _fallback_candles(self, symbol, timeframe, limit, *, reason, **kwargs):
+    def _fallback_candles(
+        self, symbol, timeframe, limit, *, reason, excluded_provider=None,
+        source_provider=None, **kwargs,
+    ):
         failures = []
         for provider, provider_symbol in self._fallbacks(symbol):
+            if provider is excluded_provider:
+                continue
             try:
-                self._log_fallback(symbol, provider, reason)
+                self._log_fallback(
+                    symbol, provider, reason, source_provider=source_provider,
+                )
                 candles = provider.get_completed_candles(provider_symbol, timeframe, limit, **kwargs)
                 self._effective_sources[(symbol, timeframe)] = self._provider_label(provider)
                 return candles
@@ -307,15 +323,16 @@ class HybridMarketDataProvider:
             self._log_fallback(symbol, provider, fallback_reason)
         return provider
 
-    def _log_fallback(self, symbol: str, provider, reason: str) -> None:
+    def _log_fallback(self, symbol: str, provider, reason: str, *, source_provider=None) -> None:
         destination = self._provider_label(provider)
+        source = self._provider_label(source_provider or self.ig)
         key = (symbol, destination, reason)
         if key in self._fallback_logs:
             return
         self._fallback_logs.add(key)
         LOG.warning(
-            "MARKET_DATA_FALLBACK | symbol=%s | from=ig | to=%s | reason=%s",
-            symbol, destination, reason,
+            "MARKET_DATA_FALLBACK | symbol=%s | from=%s | to=%s | reason=%s",
+            symbol, source, destination, reason,
         )
 
     def _provider_label(self, provider) -> str:
@@ -337,3 +354,7 @@ def _ig_failure_reason(exc: Exception) -> str:
     if "MARKET_NOT_FOUND" in detail:
         return "IG_MARKET_NOT_FOUND"
     return "IG_DATA_UNAVAILABLE"
+
+
+def _is_twelvedata_plan_restriction(exc: Exception) -> bool:
+    return "TWELVEDATA_PLAN_RESTRICTION" in str(exc).upper()

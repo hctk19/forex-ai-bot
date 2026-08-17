@@ -199,6 +199,24 @@ def scan_once(
                         diagnostic["cache_used"], diagnostic["refresh_attempted"],
                         diagnostic["refresh_result"],
                     )
+                    if diagnostic["blocked_at"] == "TREND_ALIGNMENT":
+                        trend_trace = _trend_trace_diagnostic(
+                            analysis, diagnostic["raw_direction"],
+                        )
+                        if trend_trace is not None:
+                            LOG.info(
+                                "TREND_TRACE | symbol=%s | candidate=%s | M5=%s | M15=%s | "
+                                "H1=%s | H4=%s | D1=%s | W1=%s | bull_weight=%s | "
+                                "bear_weight=%s | required_alignment=%s | "
+                                "actual_alignment=%s | result=BLOCK",
+                                trend_trace["symbol"], trend_trace["candidate"],
+                                trend_trace["M5"], trend_trace["M15"],
+                                trend_trace["H1"], trend_trace["H4"],
+                                trend_trace["D1"], trend_trace["W1"],
+                                trend_trace["bull_weight"], trend_trace["bear_weight"],
+                                trend_trace["required_alignment"],
+                                trend_trace["actual_alignment"],
+                            )
             reviewed_candidate = None
             review = None
             review_persisted = False
@@ -464,6 +482,45 @@ def _trend_value(value) -> str:
     if isinstance(value, dict):
         value = value.get("direction")
     return _enum_text(value)
+
+
+def _trend_trace_diagnostic(analysis, candidate: str) -> dict[str, object] | None:
+    """Expose existing trend evidence without participating in the decision."""
+    context = analysis.review_context if isinstance(analysis.review_context, dict) else {}
+    trends = context.get("timeframe_trends")
+    if not isinstance(trends, dict):
+        return None
+    directions = {
+        timeframe: _trend_value(trends.get(timeframe))
+        for timeframe in ("1w", "1d", "4h", "1h", "15m", "5m")
+    }
+    weights = {"1w": 25, "1d": 25, "4h": 20, "1h": 15, "15m": 10, "5m": 5}
+    bullish = sum(weights[item] for item, value in directions.items() if value == "bullish")
+    bearish = sum(weights[item] for item, value in directions.items() if value == "bearish")
+    total = bullish + bearish
+    score = round(max(bullish, bearish) / total * 100) if total else 0
+    if bullish and bearish:
+        state = "MIXED"
+    elif bullish:
+        state = "ALIGNED_BULLISH"
+    elif bearish:
+        state = "ALIGNED_BEARISH"
+    else:
+        state = "INSUFFICIENT_DATA"
+
+    def display(timeframe: str) -> str:
+        return (directions[timeframe] or "missing").upper()
+
+    return {
+        "symbol": analysis.asset,
+        "candidate": candidate,
+        "M5": display("5m"), "M15": display("15m"),
+        "H1": display("1h"), "H4": display("4h"),
+        "D1": display("1d"), "W1": display("1w"),
+        "bull_weight": bullish, "bear_weight": bearish,
+        "required_alignment": "ALIGNED_OR_H1+M15/M5",
+        "actual_alignment": f"{state}_{score}",
+    }
 
 
 def _enum_text(value) -> str:
