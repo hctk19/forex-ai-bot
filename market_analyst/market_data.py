@@ -531,6 +531,22 @@ class TwelveDataV2Provider:
             f"TWELVEDATA_PLAN_RESTRICTION_ACTIVE | symbol={symbol} | timeframe={timeframe}"
         )
 
+    def plan_restriction_active(self, symbol: str) -> bool:
+        """Return known plan state without an HTTP request or pacing delay."""
+        return symbol in self._plan_restrictions
+
+    def log_plan_restriction_skip(self, symbol: str, timeframe: str) -> None:
+        """Emit the existing skip diagnostic without entering the HTTP path."""
+        if symbol not in self._plan_restrictions:
+            return
+        log_key = (symbol, timeframe)
+        if log_key not in self._plan_restriction_logs:
+            self._plan_restriction_logs.add(log_key)
+            LOG.warning(
+                "TD_PLAN_RESTRICTION_SKIP | symbol=%s | timeframe=%s",
+                symbol, timeframe,
+            )
+
     def _mark_unusable_route(self, symbol: str, timeframe: Timeframe, reason: str) -> None:
         self._unusable_routes.add((symbol, timeframe.value))
         with closing(sqlite3.connect(self.cache_path)) as connection, connection:

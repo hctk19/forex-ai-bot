@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import json
+import itertools
 import logging
 import os
+import threading
 import time
+import uuid
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -51,10 +54,17 @@ _CANDIDATE_BLOCKERS = (
     "EXECUTION_GATE", "OTHER",
 )
 _PERSISTENCE_STATUS_LOGGED: set[str] = set()
+_RUNTIME_INSTANCE_ID = uuid.uuid4().hex[:12]
+_RUNTIME_STARTED_AT = datetime.now(UTC)
+_RUNTIME_LOGGED = False
+_RUNTIME_LOG_LOCK = threading.Lock()
+_SCAN_SINGLE_FLIGHT = threading.Lock()
+_SCAN_IDS = itertools.count(1)
 
 
 def main() -> None:
     _configure_logging()
+    _log_runtime_instance()
     interval = int(os.getenv("SCAN_INTERVAL_SEC", "300"))
     once = os.getenv("RUN_ONCE", "false").lower() == "true"
     _log_telegram_status()
@@ -69,7 +79,6 @@ def main() -> None:
         cycle_started = time.monotonic()
         scan_once(provider=provider)
         elapsed = time.monotonic() - cycle_started
-        LOG.info("SCAN_COMPLETE | duration_seconds=%.2f", elapsed)
         if once:
             return
         wait_seconds = _next_scan_wait(interval, elapsed)
@@ -101,11 +110,66 @@ def _log_persistence_status(memory: AnalysisMemory, database_path: Path) -> None
     )
 
 
+def _empty_scan_counts() -> dict[str, int]:
+    return {
+        "BUY": 0, "SELL": 0, "WAIT": 0, "NO_TRADE": 0,
+        "DATA_UNAVAILABLE": 0, "COLD": 0, "COOLDOWN": 0, "ERROR": 0,
+        "AI_REJECTED": 0, "AI_NO_OPINION": 0, "AI_REVIEW_UNAVAILABLE": 0,
+        "WEB_RESEARCH_UNAVAILABLE": 0,
+    }
+
+
+def _log_runtime_instance() -> None:
+    global _RUNTIME_LOGGED
+    with _RUNTIME_LOG_LOCK:
+        if _RUNTIME_LOGGED:
+            return
+        _RUNTIME_LOGGED = True
+        LOG.info(
+            "RUNTIME_INSTANCE | instance_id=%s | pid=%s | started_at=%s",
+            _RUNTIME_INSTANCE_ID, os.getpid(), _RUNTIME_STARTED_AT.isoformat(),
+        )
+
+
 def scan_once(
     *, provider=None, articles=None, calendar=None, observations=None,
     semantic_interpreter=_DEFAULT_INTERPRETER, semantic_cache_path=None,
     trade_reviewer=_DEFAULT_TRADE_REVIEWER,
     web_researcher=_DEFAULT_WEB_RESEARCHER,
+) -> dict[str, int]:
+    """Run one single-flight production scan with process-stable telemetry."""
+    _log_runtime_instance()
+    scan_id = next(_SCAN_IDS)
+    if not _SCAN_SINGLE_FLIGHT.acquire(blocking=False):
+        LOG.warning(
+            "SCAN_SKIPPED | instance_id=%s | scan_id=%s | reason=PREVIOUS_SCAN_STILL_RUNNING",
+            _RUNTIME_INSTANCE_ID, scan_id,
+        )
+        return _empty_scan_counts()
+    started = time.monotonic()
+    LOG.info("SCAN_START | instance_id=%s | scan_id=%s", _RUNTIME_INSTANCE_ID, scan_id)
+    try:
+        return _scan_once_impl(
+            provider=provider, articles=articles, calendar=calendar,
+            observations=observations, semantic_interpreter=semantic_interpreter,
+            semantic_cache_path=semantic_cache_path, trade_reviewer=trade_reviewer,
+            web_researcher=web_researcher, _instance_id=_RUNTIME_INSTANCE_ID,
+            _scan_id=scan_id,
+        )
+    finally:
+        LOG.info(
+            "SCAN_COMPLETE | instance_id=%s | scan_id=%s | duration_seconds=%.2f",
+            _RUNTIME_INSTANCE_ID, scan_id, time.monotonic() - started,
+        )
+        _SCAN_SINGLE_FLIGHT.release()
+
+
+def _scan_once_impl(
+    *, provider=None, articles=None, calendar=None, observations=None,
+    semantic_interpreter=_DEFAULT_INTERPRETER, semantic_cache_path=None,
+    trade_reviewer=_DEFAULT_TRADE_REVIEWER,
+    web_researcher=_DEFAULT_WEB_RESEARCHER,
+    _instance_id: str, _scan_id: int,
 ) -> dict[str, int]:
     """Run provider -> technical -> semantic news/macro -> decision -> delivery."""
     full_scan_started = time.monotonic()
@@ -141,12 +205,7 @@ def scan_once(
     memory = AnalysisMemory(database_path)
     _log_persistence_status(memory, database_path)
     cooldown = PersistentCooldown(database_path, int(os.getenv("SYMBOL_SIGNAL_COOLDOWN_MINUTES", "60")))
-    counts = {
-        "BUY": 0, "SELL": 0, "WAIT": 0, "NO_TRADE": 0,
-        "DATA_UNAVAILABLE": 0, "COLD": 0, "COOLDOWN": 0, "ERROR": 0,
-        "AI_REJECTED": 0, "AI_NO_OPINION": 0, "AI_REVIEW_UNAVAILABLE": 0,
-        "WEB_RESEARCH_UNAVAILABLE": 0,
-    }
+    counts = _empty_scan_counts()
     quality_counts = {"A+": 0, "A": 0, "B": 0}
     candidate_blockers = {name: 0 for name in _CANDIDATE_BLOCKERS}
     unavailable_causes: dict[str, str] = {}
@@ -167,6 +226,7 @@ def scan_once(
     _pre_analysis_m5_check(
         provider, tuple(profile.symbol for profile in profiles),
         initial_expected_m5, datetime.now(UTC),
+        instance_id=_instance_id, scan_id=_scan_id,
     )
     twelvedata_seconds = 0.0
     analysis_seconds = 0.0
@@ -366,13 +426,16 @@ def scan_once(
         "CANDIDATE_BLOCKERS | %s",
         " ".join(f"{name}={candidate_blockers[name]}" for name in _CANDIDATE_BLOCKERS),
     )
-    _log_market_data_summary(provider)
+    _log_market_data_summary(provider, instance_id=_instance_id, scan_id=_scan_id)
     metrics = semantic_batch.metrics
     LOG.info(
         "NEWS_AI | articles=%s | unique_articles=%s | relevant_articles=%s | "
-        "articles_analyzed=%s | cache_hits=%s | openai_calls=%s",
-        metrics.articles, metrics.unique_articles, metrics.relevant_articles,
-        metrics.articles_analyzed, metrics.cache_hits, metrics.openai_calls,
+        "articles_analyzed=%s | articles_failed=%s | cache_hits=%s | openai_calls=%s | "
+        "successful_calls=%s | failed_calls=%s | instance_id=%s | scan_id=%s",
+        metrics.articles, metrics.unique_articles,
+        metrics.relevant_articles, metrics.articles_analyzed, metrics.articles_failed,
+        metrics.cache_hits, metrics.openai_calls, metrics.successful_calls,
+        metrics.failed_calls, _instance_id, _scan_id,
     )
     trade_metrics = reviewer.metrics() if hasattr(reviewer, "metrics") else {}
     LOG.info(
@@ -394,8 +457,12 @@ def scan_once(
     )
     _log_openai_usage(
         database_path, scan_started_at, metrics, trade_metrics, web_metrics,
+        instance_id=_instance_id, scan_id=_scan_id,
     )
-    LOG.info(json.dumps({"event": "scan_complete", "assets": len(profiles), **counts}))
+    LOG.info(json.dumps({
+        "event": "scan_complete", "instance_id": _instance_id,
+        "scan_id": _scan_id, "assets": len(profiles), **counts,
+    }))
     LOG.info(
         "SIGNAL_RATE | date=%s | BUY=%s | SELL=%s | actionable=%s | A_plus=%s | A=%s | B=%s",
         scan_started_at.date().isoformat(), counts["BUY"], counts["SELL"], counts["BUY"] + counts["SELL"],
@@ -419,6 +486,7 @@ def _sleep(reason: str, seconds: float) -> None:
 def _log_openai_usage(
     database_path: Path, scan_started_at: datetime, news_metrics,
     trade_metrics: dict[str, object], web_metrics: dict[str, object],
+    *, instance_id: str | None = None, scan_id: int | None = None,
 ) -> None:
     news_calls = int(news_metrics.openai_calls)
     trade_calls = int(trade_metrics.get("openai_calls", 0) or 0)
@@ -435,11 +503,12 @@ def _log_openai_usage(
     LOG.info(
         "OPENAI_USAGE | news_calls=%s | news_articles_analyzed=%s | "
         "news_cache_hits=%s | trade_ai_calls=%s | web_research_calls=%s | "
-        "input_tokens=%s | cached_input_tokens=%s | output_tokens=%s",
+        "input_tokens=%s | cached_input_tokens=%s | output_tokens=%s | instance_id=%s | scan_id=%s",
         news_calls, news_metrics.articles_analyzed, news_metrics.cache_hits,
         trade_calls, web_calls, log_token_value(usage.input_tokens),
         log_token_value(usage.cached_input_tokens),
         log_token_value(usage.output_tokens),
+        instance_id or _RUNTIME_INSTANCE_ID, scan_id if scan_id is not None else "unavailable",
     )
     daily = OpenAIUsageStore(database_path).record(
         scan_started_at.date(), news_calls=news_calls,
@@ -465,15 +534,17 @@ def _m5_expected_boundary(now: datetime) -> datetime:
 
 def _pre_analysis_m5_check(
     provider, symbols, initial_expected: datetime, now: datetime,
+    *, instance_id: str | None = None, scan_id: int | None = None,
 ):
     current_expected = _m5_expected_boundary(now)
     new_candle_closed = current_expected > initial_expected
     refresh_required = new_candle_closed
     LOG.info(
         "M5_PRE_ANALYSIS_CHECK | initial_expected=%s | current_expected=%s | "
-        "new_candle_closed=%s | refresh_required=%s",
+        "new_candle_closed=%s | refresh_required=%s | instance_id=%s | scan_id=%s",
         initial_expected.isoformat(), current_expected.isoformat(),
         str(new_candle_closed).lower(), str(refresh_required).lower(),
+        instance_id or _RUNTIME_INSTANCE_ID, scan_id if scan_id is not None else "unavailable",
     )
     if not refresh_required:
         return {"requested": (), "updated": (), "failed": ()}
@@ -935,7 +1006,9 @@ def _apply_data_freshness_gate(
     )
 
 
-def _log_market_data_summary(provider) -> None:
+def _log_market_data_summary(
+    provider, *, instance_id: str | None = None, scan_id: int | None = None,
+) -> None:
     if not hasattr(provider, "scan_metrics") or not hasattr(provider, "budget_snapshot"):
         return
     metrics = provider.scan_metrics()
@@ -953,6 +1026,24 @@ def _log_market_data_summary(provider) -> None:
             metrics.get("yfinance_repaired", 0), metrics.get("yfinance_invalid_dropped", 0),
             metrics.get("yfinance_max_rows_cached", 0), metrics.get("yfinance_max_rows_per_analyzer_series", 0),
             metrics.get("yfinance_cold_start_seconds", 0),
+        )
+    if "ig_historical_requests" in metrics:
+        affected = metrics.get("ig_historical_symbols_affected", ())
+        LOG.info(
+            "IG_HISTORICAL_STATUS | circuit_open=%s | reason=%s | seconds_remaining=%s | ig_historical_requests=%s | "
+            "ig_historical_skips=%s | ig_historical_403=%s | fallback_twelvedata=%s | "
+            "fallback_yfinance=%s | symbols_affected=%s | instance_id=%s | scan_id=%s",
+            str(bool(metrics.get("ig_historical_circuit_open", False))).lower(),
+            metrics.get("ig_historical_circuit_reason", "NONE"),
+            metrics.get("ig_historical_circuit_seconds_remaining", 0),
+            metrics.get("ig_historical_requests", 0),
+            metrics.get("ig_historical_skips", 0),
+            metrics.get("ig_historical_403", 0),
+            metrics.get("ig_fallback_twelvedata", 0),
+            metrics.get("ig_fallback_yfinance", 0),
+            ",".join(affected) if affected else "none",
+            instance_id or _RUNTIME_INSTANCE_ID,
+            scan_id if scan_id is not None else "unavailable",
         )
     LOG.info(
         "TD_BUDGET | used=%s | remaining=%s | operational_remaining=%s",

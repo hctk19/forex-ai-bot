@@ -29,6 +29,9 @@ class SemanticNewsMetrics:
     input_tokens: int | None = 0
     cached_input_tokens: int | None = 0
     output_tokens: int | None = 0
+    articles_failed: int = 0
+    successful_calls: int = 0
+    failed_calls: int = 0
 
 
 @dataclass(frozen=True)
@@ -59,6 +62,10 @@ class PersistentSemanticNewsCache:
         assessments: list[SemanticAssessment] = []
         cache_hits = 0
         openai_calls = 0
+        articles_analyzed = 0
+        articles_failed = 0
+        successful_calls = 0
+        failed_calls = 0
         relevant_articles = 0
         configured = bool(self.interpreter and getattr(self.interpreter, "api_key", ""))
         pending: list[tuple[str, SourceArticle]] = []
@@ -83,22 +90,44 @@ class PersistentSemanticNewsCache:
         if pending and hasattr(self.interpreter, "assess_batch"):
             openai_calls = 1
             try:
-                batch_results = tuple(
-                    self.interpreter.assess_batch(
+                if hasattr(self.interpreter, "assess_batch_result"):
+                    result = self.interpreter.assess_batch_result(
                         tuple(article for _, article in pending), self.assets,
+                        tuple(identifier for identifier, _ in pending),
                     )
-                )
+                    batch_results = tuple(result.assessments)
+                    declared_success = bool(result.successful)
+                else:
+                    batch_results = tuple(self.interpreter.assess_batch(
+                        tuple(article for _, article in pending), self.assets,
+                    ))
+                    declared_success = True
             except Exception:
                 batch_results = ()
-            by_identifier = {
-                article_id(assessment.article): assessment
-                for assessment in batch_results
-            }
-            for identifier, article in pending:
-                assessment = by_identifier.get(identifier)
-                self._write(identifier, article, assessment)
-                if assessment is not None:
+                declared_success = False
+            returned_ids = tuple(article_id(assessment.article) for assessment in batch_results)
+            expected_ids = tuple(identifier for identifier, _ in pending)
+            batch_succeeded = (
+                declared_success
+                and len(returned_ids) == len(expected_ids)
+                and len(set(returned_ids)) == len(returned_ids)
+                and set(returned_ids) == set(expected_ids)
+            )
+            if batch_succeeded:
+                by_identifier = {
+                    article_id(assessment.article): assessment
+                    for assessment in batch_results
+                }
+                for identifier, article in pending:
+                    assessment = by_identifier[identifier]
+                    self._write(identifier, article, assessment)
                     assessments.append(assessment)
+                articles_analyzed = len(pending)
+                successful_calls = 1
+            else:
+                # Atomic batches are never partially cached or counted as analyzed.
+                articles_failed = len(pending)
+                failed_calls = 1
         else:
             for identifier, article in pending:
                 openai_calls += 1
@@ -109,14 +138,20 @@ class PersistentSemanticNewsCache:
                 self._write(identifier, article, assessment)
                 if assessment is not None:
                     assessments.append(assessment)
+                    articles_analyzed += 1
+                    successful_calls += 1
+                else:
+                    articles_failed += 1
+                    failed_calls += 1
 
         usage = self._usage_since(usage_checkpoint, openai_calls)
         return SemanticNewsBatch(
             tuple(assessments),
             SemanticNewsMetrics(
                 len(articles), len(unique), cache_hits, openai_calls,
-                len(pending), relevant_articles,
+                articles_analyzed, relevant_articles,
                 usage.input_tokens, usage.cached_input_tokens, usage.output_tokens,
+                articles_failed, successful_calls, failed_calls,
             ),
         )
 

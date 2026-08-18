@@ -67,6 +67,7 @@ class HybridMarketDataProvider:
         self._effective_sources: dict[tuple[str, object], str] = {}
         self._pre_analysis_refresh: dict[tuple[str, object], str] = {}
         self._pre_analysis_expected: dict[tuple[str, object], object] = {}
+        self._ig_historical_fallbacks = {"twelvedata": 0, "yfinance": 0}
 
     def startup(self) -> None:
         if self._started:
@@ -293,7 +294,19 @@ class HybridMarketDataProvider:
             candidates.append(self.yfinance)
         failure_reason = "PRE_ANALYSIS_REFRESH_FAILED"
         for candidate in candidates:
+            if (
+                candidate is self.twelve_data
+                and hasattr(candidate, "plan_restriction_active")
+                and candidate.plan_restriction_active(self._twelvedata_symbol(symbol)) is True
+            ):
+                candidate.log_plan_restriction_skip(
+                    self._twelvedata_symbol(symbol), Timeframe.M5.value,
+                )
+                failure_reason = "PLAN_RESTRICTION"
+                continue
             try:
+                if primary is self.ig and candidate is not self.ig:
+                    self._ig_historical_fallbacks[self._provider_label(candidate)] += 1
                 if candidate is self.yfinance:
                     result = self.yfinance.prepare_m5_refresh(
                         (symbol,), expected, limit=limit,
@@ -349,8 +362,9 @@ class HybridMarketDataProvider:
         self._effective_sources = {}
         self._pre_analysis_refresh = {}
         self._pre_analysis_expected = {}
+        self._ig_historical_fallbacks = {"twelvedata": 0, "yfinance": 0}
 
-    def scan_metrics(self) -> Mapping[str, int]:
+    def scan_metrics(self) -> Mapping[str, object]:
         td = self.twelve_data.scan_metrics()
         yf = self.yfinance.scan_metrics()
         ig = self.ig.scan_metrics()
@@ -360,6 +374,15 @@ class HybridMarketDataProvider:
             "ig_cache_hits": ig["cache_hits"],
             "ig_cache_misses": ig["cache_misses"],
             "ig_reauth": ig["reauth"],
+            "ig_historical_requests": ig.get("historical_requests", 0),
+            "ig_historical_skips": ig.get("historical_skips", 0),
+            "ig_historical_403": ig.get("historical_403", 0),
+            "ig_historical_circuit_open": ig.get("historical_circuit_open", False),
+            "ig_historical_circuit_reason": ig.get("historical_circuit_reason", "NONE"),
+            "ig_historical_circuit_seconds_remaining": ig.get("historical_circuit_seconds_remaining", 0),
+            "ig_historical_symbols_affected": ig.get("historical_symbols_affected", ()),
+            "ig_fallback_twelvedata": self._ig_historical_fallbacks["twelvedata"],
+            "ig_fallback_yfinance": self._ig_historical_fallbacks["yfinance"],
             "yfinance_downloads": yf["downloads"],
             "yfinance_batches": yf["batches"],
             "yfinance_batch_size": yf["batch_size"],
@@ -403,10 +426,22 @@ class HybridMarketDataProvider:
         for provider, provider_symbol in self._fallbacks(symbol):
             if provider is excluded_provider:
                 continue
+            if (
+                provider is self.twelve_data
+                and hasattr(provider, "plan_restriction_active")
+                and provider.plan_restriction_active(provider_symbol) is True
+            ):
+                provider.log_plan_restriction_skip(provider_symbol, timeframe.value)
+                failures.append(
+                    f"TWELVEDATA_PLAN_RESTRICTION_ACTIVE | symbol={provider_symbol} | timeframe={timeframe.value}"
+                )
+                continue
             try:
                 self._log_fallback(
                     symbol, provider, reason, source_provider=source_provider,
                 )
+                if source_provider is None or source_provider is self.ig:
+                    self._ig_historical_fallbacks[self._provider_label(provider)] += 1
                 candles = provider.get_completed_candles(provider_symbol, timeframe, limit, **kwargs)
                 self._effective_sources[(symbol, timeframe)] = self._provider_label(provider)
                 return candles

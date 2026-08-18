@@ -9,6 +9,7 @@ and never invents news when a source or semantic interpretation is unavailable.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 from dataclasses import dataclass, field
@@ -21,6 +22,9 @@ from urllib.request import Request, urlopen
 from xml.etree import ElementTree as ET
 
 from .openai_usage import TokenUsageAccumulator
+
+
+LOG = logging.getLogger("market_analyst.news_ai")
 
 
 class Direction(str, Enum):
@@ -104,6 +108,14 @@ class SemanticAssessment:
     def __post_init__(self) -> None:
         if not 0 <= self.confidence <= 100:
             raise ValueError("Semantic confidence must be in the range 0..100.")
+
+
+@dataclass(frozen=True)
+class SemanticBatchResult:
+    """One atomic semantic batch result; failed batches have no assessments."""
+
+    assessments: tuple[SemanticAssessment, ...]
+    successful: bool
 
 
 @dataclass(frozen=True)
@@ -346,37 +358,70 @@ class OpenAISemanticInterpreter:
         self, articles: Sequence[SourceArticle], assets: Sequence[str],
     ) -> Sequence[SemanticAssessment]:
         """Interpret all new articles in one Responses API request."""
+        return self.assess_batch_result(articles, assets).assessments
+
+    def assess_batch_result(
+        self,
+        articles: Sequence[SourceArticle],
+        assets: Sequence[str],
+        article_ids: Sequence[str] | None = None,
+    ) -> SemanticBatchResult:
+        """Interpret a strict, identity-addressed batch as one atomic request."""
         articles = tuple(articles)
         if not self.api_key or not articles:
-            return ()
+            return SemanticBatchResult((), False)
+        identifiers = tuple(article_ids or (str(index) for index in range(len(articles))))
+        if len(identifiers) != len(articles) or len(set(identifiers)) != len(identifiers):
+            LOG.warning(
+                "NEWS_AI_ERROR | model=%s | http_status=unavailable | "
+                "error_type=BatchIdentityError | error_code=INVALID_ARTICLE_IDS | "
+                "error_param=article_ids | error_message=Batch article IDs are not unique and complete. | "
+                "request_id=unavailable",
+                self.model,
+            )
+            return SemanticBatchResult((), False)
         response = None
         try:
             response = self._client().responses.create(
                 model=self.model,
-                input=build_semantic_batch_prompt(articles, assets),
+                input=build_semantic_batch_prompt(articles, assets, identifiers),
                 store=False,
                 text={
                     "format": {
                         "type": "json_schema", "name": "news_assessment_batch",
-                        "strict": True, "schema": _semantic_batch_schema(assets, len(articles)),
+                        "strict": True,
+                        "schema": _semantic_batch_schema(assets, identifiers),
                     },
                 },
             )
             self._usage.record(response)
             payload = json.loads(response.output_text)
-            results: list[SemanticAssessment] = []
-            seen: set[int] = set()
-            for item in payload:
-                index = int(item["article_index"])
-                if index in seen or not 0 <= index < len(articles):
-                    continue
-                seen.add(index)
-                results.append(_semantic_assessment(articles[index], item))
-            return tuple(results)
-        except Exception:
+            raw_articles = payload.get("articles") if isinstance(payload, Mapping) else None
+            if not isinstance(raw_articles, list):
+                raise ValueError("Structured response has no articles array.")
+            returned_ids = [
+                str(item.get("article_id", "")) if isinstance(item, Mapping) else ""
+                for item in raw_articles
+            ]
+            expected = set(identifiers)
+            if (
+                len(raw_articles) != len(identifiers)
+                or len(set(returned_ids)) != len(returned_ids)
+                or set(returned_ids) != expected
+            ):
+                raise ValueError("Structured response article IDs are missing, duplicate, or unexpected.")
+            articles_by_id = dict(zip(identifiers, articles))
+            payload_by_id = {str(item["article_id"]): item for item in raw_articles}
+            assessments = tuple(
+                _semantic_assessment(articles_by_id[identifier], payload_by_id[identifier])
+                for identifier in identifiers
+            )
+            return SemanticBatchResult(assessments, True)
+        except Exception as exc:
             if response is None:
                 self._usage.record(None)
-            return ()
+            _log_news_ai_error(self.model, exc)
+            return SemanticBatchResult((), False)
 
     def usage_checkpoint(self):
         return self._usage.checkpoint()
@@ -401,10 +446,12 @@ def build_semantic_prompt(article: SourceArticle, assets: Sequence[str]) -> str:
 
 def build_semantic_batch_prompt(
     articles: Sequence[SourceArticle], assets: Sequence[str],
+    article_ids: Sequence[str] | None = None,
 ) -> str:
+    identifiers = tuple(article_ids or (str(index) for index in range(len(articles))))
     dynamic_payload = [
         {
-            "article_index": index,
+            "article_id": identifiers[index],
             "source": article.source,
             "published_at": article.published_at.isoformat(),
             "headline": article.headline,
@@ -414,7 +461,7 @@ def build_semantic_batch_prompt(
     ]
     return (
         _semantic_prompt_prefix(assets)
-        + " Return exactly one result for each supplied article_index.\n\nARTICLES_JSON:\n"
+        + " Return exactly one result for each supplied article_id.\n\nARTICLES_JSON:\n"
         + json.dumps(dynamic_payload, ensure_ascii=False, separators=(",", ":"))
     )
 
@@ -456,17 +503,61 @@ def _semantic_item_schema(assets: Sequence[str]) -> dict[str, object]:
     }
 
 
-def _semantic_batch_schema(assets: Sequence[str], article_count: int) -> dict[str, object]:
+def _semantic_batch_schema(
+    assets: Sequence[str], article_ids: Sequence[str],
+) -> dict[str, object]:
+    identifiers = tuple(article_ids)
     item = _semantic_item_schema(assets)
-    item["required"] = ["article_index", *item["required"]]
+    item["required"] = ["article_id", *item["required"]]
     item["properties"] = {
-        "article_index": {"type": "integer", "enum": list(range(article_count))},
+        "article_id": {"type": "string", "enum": list(identifiers)},
         **item["properties"],
     }
     return {
-        "type": "array", "minItems": article_count, "maxItems": article_count,
-        "items": item,
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["articles"],
+        "properties": {
+            "articles": {
+                "type": "array", "minItems": len(identifiers),
+                "maxItems": len(identifiers), "items": item,
+            },
+        },
     }
+
+
+def _log_news_ai_error(model: str, exc: Exception) -> None:
+    body = getattr(exc, "body", None)
+    if isinstance(body, Mapping) and isinstance(body.get("error"), Mapping):
+        body = body["error"]
+    body = body if isinstance(body, Mapping) else {}
+    response = getattr(exc, "response", None)
+    headers = getattr(response, "headers", {}) or {}
+    status = getattr(exc, "status_code", None) or getattr(response, "status_code", None)
+    error_type = getattr(exc, "type", None) or body.get("type") or type(exc).__name__
+    error_code = getattr(exc, "code", None) or body.get("code") or "unavailable"
+    error_param = getattr(exc, "param", None) or body.get("param") or "unavailable"
+    message = getattr(exc, "message", None) or body.get("message") or str(exc)
+    request_id = (
+        getattr(exc, "request_id", None)
+        or (headers.get("x-request-id") if hasattr(headers, "get") else None)
+        or "unavailable"
+    )
+    LOG.warning(
+        "NEWS_AI_ERROR | model=%s | http_status=%s | error_type=%s | "
+        "error_code=%s | error_param=%s | error_message=%s | request_id=%s",
+        _safe_openai_diagnostic(model), status if status is not None else "unavailable",
+        _safe_openai_diagnostic(error_type), _safe_openai_diagnostic(error_code),
+        _safe_openai_diagnostic(error_param), _safe_openai_diagnostic(message, maximum=500),
+        _safe_openai_diagnostic(request_id),
+    )
+
+
+def _safe_openai_diagnostic(value: object, *, maximum: int = 160) -> str:
+    text = re.sub(r"[\r\n|]+", " ", str(value or "unavailable"))
+    text = re.sub(r"\bsk-[A-Za-z0-9_-]+", "[REDACTED]", text, flags=re.IGNORECASE)
+    text = re.sub(r"(?i)\b(authorization|api[_ -]?key)\s*[:=]\s*\S+", r"\1=[REDACTED]", text)
+    return re.sub(r"\s+", " ", text).strip()[:maximum] or "unavailable"
 
 
 def _semantic_assessment(
