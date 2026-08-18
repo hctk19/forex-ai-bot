@@ -88,7 +88,6 @@ class PersistentSemanticNewsCache:
                 pending.append((identifier, article))
 
         if pending and hasattr(self.interpreter, "assess_batch"):
-            openai_calls = 1
             try:
                 if hasattr(self.interpreter, "assess_batch_result"):
                     result = self.interpreter.assess_batch_result(
@@ -97,7 +96,9 @@ class PersistentSemanticNewsCache:
                     )
                     batch_results = tuple(result.assessments)
                     declared_success = bool(result.successful)
+                    openai_calls = int(getattr(result, "api_called", True))
                 else:
+                    openai_calls = 1
                     batch_results = tuple(self.interpreter.assess_batch(
                         tuple(article for _, article in pending), self.assets,
                     ))

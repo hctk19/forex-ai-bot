@@ -4,13 +4,18 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Mapping
 
 from .ig_provider import IGMarketDataProvider, IGRateLimited, IGUnavailable
-from .market_data import MarketDataUnavailable, TwelveDataV2Provider
+from .market_data import MarketDataUnavailable, TwelveDataV2Provider, evaluate_freshness
 from .models import Timeframe
-from .yfinance_provider import YFINANCE_COMMODITY_PROXIES, YFINANCE_SYMBOLS, YFinanceProvider
+from .yfinance_provider import (
+    YFINANCE_COMMODITY_PROXIES, YFINANCE_SYMBOLS, YFinanceProvider,
+    _expected_latest_completed_candle, _yahoo_market_is_open,
+    resample_completed_candles,
+)
 
 
 LOG = logging.getLogger("market_analyst.provider_router")
@@ -43,6 +48,11 @@ TWELVEDATA_SYMBOLS = {
 }
 TWELVEDATA_ASSETS = frozenset(TWELVEDATA_INSTRUMENTS)
 IG_COMMODITY_ASSETS = frozenset(YFINANCE_COMMODITY_PROXIES)
+COMMODITY_STATUS_ORDER = ("XAU/USD", "XAG/USD", "WTI", "BRENT", "NATGAS")
+COMMODITY_TIMEFRAMES = (
+    Timeframe.WEEKLY, Timeframe.DAILY, Timeframe.H4,
+    Timeframe.H1, Timeframe.M15, Timeframe.M5,
+)
 
 
 class HybridMarketDataProvider:
@@ -68,6 +78,21 @@ class HybridMarketDataProvider:
         self._pre_analysis_refresh: dict[tuple[str, object], str] = {}
         self._pre_analysis_expected: dict[tuple[str, object], object] = {}
         self._ig_historical_fallbacks = {"twelvedata": 0, "yfinance": 0}
+        self._scan_id: object | None = None
+        self._scan_candles: dict[tuple[str, Timeframe, int], tuple] = {}
+        self._commodity_tf: dict[tuple[str, Timeframe], dict[str, object]] = {}
+        self._commodity_reference: dict[str, dict[str, object]] = {}
+
+    def begin_scan(self, scan_id: object) -> None:
+        """Start a scan-scoped immutable commodity snapshot/cache."""
+        self._scan_id = scan_id
+        self._scan_candles = {}
+        self._commodity_tf = {}
+        self._commodity_reference = {}
+
+    @staticmethod
+    def is_commodity_symbol(symbol: str) -> bool:
+        return symbol in IG_COMMODITY_ASSETS
 
     def startup(self) -> None:
         if self._started:
@@ -121,24 +146,120 @@ class HybridMarketDataProvider:
         return instrument.api_symbol
 
     def get_completed_candles(self, symbol, timeframe, limit, **kwargs):
+        cached = self._scan_cached(symbol, timeframe, limit)
+        if cached is not None:
+            record = self._commodity_tf.get((symbol, timeframe))
+            if record is not None and kwargs.get("minimum_refresh_seconds") is not None:
+                record["freshness_limit_seconds"] = kwargs["minimum_refresh_seconds"]
+            return cached
         provider = self.provider_for(symbol)
         provider_symbol = self._twelvedata_symbol(symbol) if provider is self.twelve_data else symbol
         try:
-            candles = provider.get_completed_candles(provider_symbol, timeframe, limit, **kwargs)
+            candles = tuple(provider.get_completed_candles(provider_symbol, timeframe, limit, **kwargs))
             self._effective_sources[(symbol, timeframe)] = self._provider_label(provider)
+            self._store_scan_candles(symbol, timeframe, limit, candles, provider, kwargs)
             return candles
         except MarketDataUnavailable as exc:
-            if provider is self.twelve_data and _is_twelvedata_plan_restriction(exc):
-                return self._fallback_candles(
-                    symbol, timeframe, limit, reason="TWELVEDATA_PLAN_RESTRICTION",
-                    excluded_provider=self.twelve_data, source_provider=self.twelve_data,
-                    **kwargs,
-                )
-            if provider is not self.ig:
-                raise
-            return self._fallback_candles(
-                symbol, timeframe, limit, reason=_ig_failure_reason(exc), **kwargs,
+            reason = (
+                "TWELVEDATA_PLAN_RESTRICTION"
+                if provider is self.twelve_data and _is_twelvedata_plan_restriction(exc)
+                else _ig_failure_reason(exc) if provider is self.ig
+                else "TWELVEDATA_DATA_UNAVAILABLE"
             )
+            if provider in {self.ig, self.twelve_data} and symbol in IG_COMMODITY_ASSETS:
+                try:
+                    candles = tuple(self._fallback_candles(
+                        symbol, timeframe, limit, reason=reason,
+                        excluded_provider=provider if provider is self.twelve_data else None,
+                        source_provider=provider, **kwargs,
+                    ))
+                    effective = self._provider_for_label(self._effective_sources[(symbol, timeframe)])
+                    self._store_scan_candles(symbol, timeframe, limit, candles, effective, kwargs)
+                    return candles
+                except MarketDataUnavailable as fallback_exc:
+                    exc = fallback_exc
+            try:
+                candles, source_timeframe = self._safe_resample(symbol, timeframe, limit, **kwargs)
+                self._store_scan_candles(
+                    symbol, timeframe, limit, candles,
+                    self._provider_for_label(self._effective_sources[(symbol, source_timeframe)]),
+                    kwargs, source_timeframe=source_timeframe, resampled=True,
+                )
+                self._effective_sources[(symbol, timeframe)] = self._effective_sources[(symbol, source_timeframe)]
+                return candles
+            except MarketDataUnavailable:
+                self._record_unavailable(symbol, timeframe, limit, str(exc), kwargs)
+                raise exc
+
+    def _scan_cached(self, symbol: str, timeframe: Timeframe, limit: int):
+        if symbol not in IG_COMMODITY_ASSETS or self._scan_id is None:
+            return None
+        candidates = [
+            (cached_limit, candles)
+            for (cached_symbol, cached_tf, cached_limit), candles in self._scan_candles.items()
+            if cached_symbol == symbol and cached_tf == timeframe and cached_limit >= limit
+        ]
+        if not candidates:
+            return None
+        _, candles = min(candidates, key=lambda item: item[0])
+        return tuple(candles[-limit:])
+
+    def _store_scan_candles(
+        self, symbol, timeframe, limit, candles, provider, kwargs,
+        *, source_timeframe=None, resampled=False,
+    ) -> None:
+        if symbol not in IG_COMMODITY_ASSETS:
+            return
+        candles = tuple(candles)
+        provider_resamples = self._provider_resamples(provider, symbol, timeframe)
+        if source_timeframe is None and provider_resamples:
+            source_timeframe = Timeframe.H1 if timeframe == Timeframe.H4 else Timeframe.DAILY
+        self._scan_candles[(symbol, timeframe, limit)] = candles
+        self._commodity_tf[(symbol, timeframe)] = {
+            "provider": self._provider_label(provider),
+            "source_timeframe": source_timeframe or timeframe,
+            "latest_completed": getattr(candles[-1], "timestamp", None) if candles else None,
+            "rows": len(candles),
+            "resampled": bool(resampled or provider_resamples),
+            "limit": limit,
+            "freshness_limit_seconds": kwargs.get("minimum_refresh_seconds"),
+            "reason": "OK" if candles else "NO_COMPLETED_CANDLES",
+        }
+
+    def _record_unavailable(self, symbol, timeframe, limit, reason, kwargs) -> None:
+        if symbol in IG_COMMODITY_ASSETS:
+            self._commodity_tf[(symbol, timeframe)] = {
+                "provider": None, "source_timeframe": timeframe,
+                "latest_completed": None, "rows": 0, "resampled": False,
+                "limit": limit,
+                "freshness_limit_seconds": kwargs.get("minimum_refresh_seconds"),
+                "reason": reason,
+            }
+
+    def _safe_resample(self, symbol, timeframe, limit, **kwargs):
+        sources = {Timeframe.M15: Timeframe.M5, Timeframe.H4: Timeframe.H1}
+        source_timeframe = sources.get(timeframe)
+        if source_timeframe is None:
+            raise MarketDataUnavailable("No approved lower-timeframe resample path.")
+        factor = 3 if timeframe == Timeframe.M15 else 4
+        source = tuple(self.get_completed_candles(
+            symbol, source_timeframe, limit * factor + factor, **kwargs,
+        ))
+        candles = resample_completed_candles(source, source_timeframe, timeframe)[-limit:]
+        if not candles:
+            raise MarketDataUnavailable(
+                f"{symbol} {source_timeframe.value}->{timeframe.value} has no complete contiguous buckets."
+            )
+        return tuple(candles), source_timeframe
+
+    def _provider_resamples(self, provider, symbol, timeframe) -> bool:
+        if timeframe == Timeframe.H4 and provider in {self.yfinance, self.ig}:
+            return True
+        if timeframe == Timeframe.WEEKLY and provider is self.ig:
+            return True
+        if timeframe == Timeframe.WEEKLY and provider is self.twelve_data:
+            return TWELVEDATA_INSTRUMENTS.get(symbol, TwelveDataInstrument(None)).weekly_source == "daily_resampled"
+        return False
 
     def cached_candles(self, symbol, timeframe, limit, **kwargs):
         provider = self.provider_for(symbol)
@@ -185,9 +306,10 @@ class HybridMarketDataProvider:
     def freshness_metadata(self, symbol, timeframe, limit, *, freshness_limit_seconds=None):
         effective = self.effective_provider_name(symbol, timeframe)
         provider = self._provider_for_label(effective) if not effective.startswith("mixed:") else self.provider_for(symbol)
+        provider_symbol = self._twelvedata_symbol(symbol) if provider is self.twelve_data else symbol
         if hasattr(provider, "freshness_metadata"):
             metadata = dict(provider.freshness_metadata(
-                symbol, timeframe, limit,
+                provider_symbol, timeframe, limit,
                 freshness_limit_seconds=freshness_limit_seconds,
             ))
         else:
@@ -207,7 +329,9 @@ class HybridMarketDataProvider:
         if provider is self.twelve_data:
             effective = self.effective_provider_name(snapshot.symbol)
             if effective == "yfinance":
-                return self.yfinance.execution_quality(snapshot, **kwargs)
+                quality = self.yfinance.execution_quality(snapshot, **kwargs)
+                self._record_reference(snapshot.symbol, quality)
+                return quality
             kwargs["provider_symbol"] = self._twelvedata_symbol(snapshot.symbol)
         try:
             quality = provider.execution_quality(snapshot, **kwargs)
@@ -215,6 +339,7 @@ class HybridMarketDataProvider:
                 effective = self.effective_provider_name(snapshot.symbol)
                 if effective and not effective.startswith("mixed:") and effective != "ig":
                     quality = replace(quality, provider=effective)
+            self._record_reference(snapshot.symbol, quality)
             return quality
         except MarketDataUnavailable as exc:
             if provider is not self.ig:
@@ -227,7 +352,9 @@ class HybridMarketDataProvider:
                     fallback_kwargs = dict(kwargs)
                     if fallback is self.twelve_data:
                         fallback_kwargs["provider_symbol"] = self._twelvedata_symbol(snapshot.symbol)
-                    return fallback.execution_quality(snapshot, **fallback_kwargs)
+                    quality = fallback.execution_quality(snapshot, **fallback_kwargs)
+                    self._record_reference(snapshot.symbol, quality)
+                    return quality
                 except MarketDataUnavailable:
                     continue
             raise
@@ -251,6 +378,9 @@ class HybridMarketDataProvider:
 
     def refresh_m5(self, symbols, expected, *, limit: int = 260):
         """Refresh only M5 through the established route/fallback chain."""
+        for symbol in symbols:
+            if symbol in IG_COMMODITY_ASSETS:
+                self._invalidate_scan_timeframe(symbol, Timeframe.M5)
         requested: set[str] = set()
         updated: set[str] = set()
         failed: set[str] = set()
@@ -269,6 +399,16 @@ class HybridMarketDataProvider:
             )
             if result == "SUCCESS" and symbol not in updated:
                 result = "PRE_ANALYSIS_REFRESH_FAILED"
+            if result == "SUCCESS" and symbol in IG_COMMODITY_ASSETS:
+                candles = self.yfinance.cached_candles(
+                    symbol, Timeframe.M5, limit, allow_stale=True,
+                )
+                if candles:
+                    self._effective_sources[(symbol, Timeframe.M5)] = "yfinance"
+                    self._store_scan_candles(
+                        symbol, Timeframe.M5, limit, tuple(candles), self.yfinance,
+                        {"minimum_refresh_seconds": 0},
+                    )
             self._record_pre_analysis_refresh(symbol, expected, result)
 
         for symbol in symbols:
@@ -332,6 +472,10 @@ class HybridMarketDataProvider:
                     )
                 if candles and candles[-1].timestamp >= expected:
                     self._effective_sources[(symbol, Timeframe.M5)] = self._provider_label(candidate)
+                    self._store_scan_candles(
+                        symbol, Timeframe.M5, limit, tuple(candles), candidate,
+                        {"minimum_refresh_seconds": 0},
+                    )
                     self._record_pre_analysis_refresh(symbol, expected, "SUCCESS")
                     return True
                 failure_reason = "UNAVAILABLE"
@@ -355,6 +499,81 @@ class HybridMarketDataProvider:
         self._pre_analysis_refresh[key] = result
         self._pre_analysis_expected[key] = expected
 
+    def _invalidate_scan_timeframe(self, symbol: str, timeframe: Timeframe) -> None:
+        self._scan_candles = {
+            key: value for key, value in self._scan_candles.items()
+            if not (key[0] == symbol and key[1] == timeframe)
+        }
+        self._commodity_tf.pop((symbol, timeframe), None)
+
+    def _record_reference(self, symbol: str, quality) -> None:
+        if symbol not in IG_COMMODITY_ASSETS:
+            return
+        price = getattr(quality, "reference_price", None)
+        source = getattr(quality, "reference_price_source", None)
+        if price is None:
+            return
+        provider = getattr(quality, "provider", None) or self.effective_provider_name(symbol)
+        priority = 4 if source and any(item in str(source).lower() for item in ("mid", "bid", "ask", "canlı")) else 3 if "M5" in str(source) else 2 if "M15" in str(source) else 1
+        previous = self._commodity_reference.get(symbol)
+        if previous is None or priority >= int(previous["priority"]):
+            self._commodity_reference[symbol] = {
+                "price": price, "provider": provider, "source": source,
+                "priority": priority,
+            }
+
+    def commodity_data_status(self) -> tuple[dict[str, object], ...]:
+        """Return five deterministic end-of-scan commodity telemetry records."""
+        now = datetime.now(UTC)
+        statuses = []
+        for symbol in COMMODITY_STATUS_ORDER:
+            timeframes: dict[Timeframe, dict[str, object]] = {}
+            for timeframe in COMMODITY_TIMEFRAMES:
+                record = dict(self._commodity_tf.get((symbol, timeframe), {}))
+                latest = record.get("latest_completed")
+                expected = _expected_latest_completed_candle(symbol, timeframe, now)
+                fresh = evaluate_freshness(
+                    latest, expected, record.get("freshness_limit_seconds"),
+                    _yahoo_market_is_open(symbol, now),
+                    self._pre_analysis_refresh.get((symbol, timeframe), "NOT_NEEDED"),
+                    False, now=now,
+                )
+                provider = record.get("provider")
+                resampled = bool(record.get("resampled", False))
+                display_provider = (
+                    f"{provider}_resampled" if provider and resampled else provider
+                )
+                usable = bool(record.get("rows", 0)) and fresh.data_fresh
+                timeframes[timeframe] = {
+                    **record,
+                    "provider": provider,
+                    "display_provider": display_provider,
+                    "expected_completed": expected,
+                    "fresh": fresh.data_fresh,
+                    "usable": usable,
+                    "reason": record.get("reason") if usable else fresh.reason if latest else record.get("reason", "UNAVAILABLE"),
+                }
+            reference = self._commodity_reference.get(symbol)
+            if reference is None:
+                for timeframe in (Timeframe.M5, Timeframe.M15, Timeframe.H1):
+                    record = timeframes[timeframe]
+                    candles = self._scan_cached(symbol, timeframe, 1)
+                    if record["usable"] and candles:
+                        reference = {
+                            "price": candles[-1].close,
+                            "provider": record["provider"],
+                            "source": f"{timeframe.value} completed close",
+                            "priority": {Timeframe.M5: 3, Timeframe.M15: 2, Timeframe.H1: 1}[timeframe],
+                        }
+                        break
+            statuses.append({
+                "symbol": symbol,
+                "timeframes": timeframes,
+                "reference": reference,
+                "usable_for_analysis": all(timeframes[item]["usable"] for item in COMMODITY_TIMEFRAMES),
+            })
+        return tuple(statuses)
+
     def reset_scan_metrics(self) -> None:
         self.twelve_data.reset_scan_metrics()
         self.yfinance.reset_scan_metrics()
@@ -363,6 +582,10 @@ class HybridMarketDataProvider:
         self._pre_analysis_refresh = {}
         self._pre_analysis_expected = {}
         self._ig_historical_fallbacks = {"twelvedata": 0, "yfinance": 0}
+        self._scan_id = None
+        self._scan_candles = {}
+        self._commodity_tf = {}
+        self._commodity_reference = {}
 
     def scan_metrics(self) -> Mapping[str, object]:
         td = self.twelve_data.scan_metrics()

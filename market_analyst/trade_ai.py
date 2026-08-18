@@ -19,6 +19,7 @@ from .models import (
     TradeWebResearch, TradeWebResearchStatus, TradeWebSourceItem, TradeWebStance,
 )
 from .openai_usage import TokenUsageAccumulator
+from .openai_gateway import OpenAIBudgetBlocked, OpenAIGateway, OpenAIStage
 
 
 LOG = logging.getLogger("market_analyst.trade_ai")
@@ -41,6 +42,7 @@ class OpenAITradeReviewer:
         api_key: str | None = None,
         model: str | None = None,
         client=None,
+        gateway: OpenAIGateway | None = None,
     ) -> None:
         self.database_path = str(database_path)
         self.api_key = api_key if api_key is not None else os.getenv("OPENAI_API_KEY", "").strip()
@@ -48,6 +50,8 @@ class OpenAITradeReviewer:
         self.enabled = os.getenv("AI_TRADE_REVIEW_ENABLED", "true").lower() == "true"
         self.cache_seconds = max(1, int(os.getenv("AI_TRADE_REVIEW_CACHE_SEC", "900")))
         self._client_override = client
+        self._standalone_gateway = gateway is None
+        self.gateway = gateway or OpenAIGateway(self.database_path)
         self._metrics = {
             "candidates": 0, "cache_hits": 0, "openai_calls": 0,
             "approved": 0, "rejected": 0, "no_opinion": 0, "unavailable": 0,
@@ -60,6 +64,8 @@ class OpenAITradeReviewer:
             raise ValueError("Final trade review accepts BUY/SELL candidates only.")
         if analysis.setup_quality not in {SetupQuality.A, SetupQuality.A_PLUS}:
             raise ValueError("Final trade review accepts A/A+ candidates only.")
+        if self._standalone_gateway:
+            self.gateway.begin_scan("standalone", f"trade-{analysis.asset}-{analysis.created_at.isoformat()}")
         self._metrics["candidates"] += 1
         snapshot = trade_review_snapshot(analysis)
         fingerprint = _fingerprint(snapshot)
@@ -78,34 +84,43 @@ class OpenAITradeReviewer:
             return TradeReviewResult(review, False, False)
 
         response = None
+        before = self.gateway.stage_calls(OpenAIStage.TRADE_AI)
         try:
             client = self._client_override or self._create_client()
-            self._metrics["openai_calls"] += 1
-            response = client.responses.create(
-                model=self.model,
-                input=build_trade_review_prompt(snapshot),
-                store=False,
-                text={
-                    "format": {
+            response = self.gateway.responses_create(
+                stage=OpenAIStage.TRADE_AI, model=self.model,
+                operation="final_trade_review", client=client,
+                request_kwargs={
+                    "model": self.model,
+                    "input": build_trade_review_prompt(snapshot),
+                    "store": False,
+                    "text": {"format": {
                         "type": "json_schema", "name": "trade_ai_review",
                         "strict": True, "schema": trade_review_schema(),
-                    },
+                    }},
                 },
             )
+            self._metrics["openai_calls"] += 1
             self._usage.record(response)
             payload = json.loads(response.output_text)
             review = _review_from_payload(payload, self.model, analysis.web_research)
             self._write_cache(fingerprint, review)
         except Exception as exc:
-            if response is None:
+            api_called = self.gateway.stage_calls(OpenAIStage.TRADE_AI) > before
+            if response is None and api_called:
+                self._metrics["openai_calls"] += 1
                 self._usage.record(None)
-            LOG.warning(
-                "AI_TRADE_REVIEW_ERROR | error_type=%s | model=%s",
-                type(exc).__name__, self.model,
-            )
+            if not isinstance(exc, OpenAIBudgetBlocked):
+                LOG.warning(
+                    "AI_TRADE_REVIEW_ERROR | error_type=%s | model=%s",
+                    type(exc).__name__, self.model,
+                )
             review = self._unavailable("OpenAI servisine ulaşılamadığı için AI son kontrolü tamamlanamadı.")
         self._count(review)
-        return TradeReviewResult(review, False, review.available)
+        return TradeReviewResult(
+            review, False,
+            self.gateway.stage_calls(OpenAIStage.TRADE_AI) > before,
+        )
 
     def metrics(self) -> Mapping[str, int]:
         metrics = dict(self._metrics)

@@ -12,16 +12,20 @@ import json
 import logging
 import os
 import re
+import tempfile
+import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
 from enum import Enum
+from pathlib import Path
 from typing import Iterable, Mapping, Protocol, Sequence
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 from xml.etree import ElementTree as ET
 
 from .openai_usage import TokenUsageAccumulator
+from .openai_gateway import OpenAIBudgetBlocked, OpenAIGateway, OpenAIStage
 
 
 LOG = logging.getLogger("market_analyst.news_ai")
@@ -116,6 +120,7 @@ class SemanticBatchResult:
 
     assessments: tuple[SemanticAssessment, ...]
     successful: bool
+    api_called: bool = False
 
 
 @dataclass(frozen=True)
@@ -325,6 +330,7 @@ class OpenAISemanticInterpreter:
 
     def __init__(
         self, api_key: str | None = None, model: str | None = None, *, client=None,
+        gateway: OpenAIGateway | None = None,
     ) -> None:
         self.api_key = api_key or os.getenv("OPENAI_API_KEY", "").strip()
         self.model = model or os.getenv(
@@ -332,25 +338,37 @@ class OpenAISemanticInterpreter:
         )
         self._client_override = client
         self._usage = TokenUsageAccumulator()
+        self._standalone_gateway = gateway is None
+        # Production injects the scan-shared persistent gateway from app.py.
+        # Standalone/test callers still go through a gateway, isolated from the
+        # live daily budget database.
+        standalone_database = Path(tempfile.gettempdir()) / f"openai_gateway_{uuid.uuid4().hex}.db"
+        self.gateway = gateway or OpenAIGateway(standalone_database)
 
     def assess(self, article: SourceArticle, assets: Sequence[str]) -> SemanticAssessment | None:
         if not self.api_key:
             return None
+        if self._standalone_gateway:
+            self.gateway.begin_scan("standalone", f"news-single-{id(article)}")
         prompt = build_semantic_prompt(article, assets)
         response = None
+        before = self.gateway.stage_calls(OpenAIStage.NEWS_AI)
         try:
             client = self._client()
-            response = client.responses.create(
-                model=self.model,
-                input=prompt,
-                store=False,
-                text={"format": {"type": "json_schema", "name": "news_assessment", "strict": True, "schema": _semantic_item_schema(assets)}},
+            response = self.gateway.responses_create(
+                stage=OpenAIStage.NEWS_AI, model=self.model,
+                operation="semantic_news_single", client=client,
+                request_kwargs={
+                    "model": self.model, "input": prompt, "store": False,
+                    "reasoning": {"effort": "minimal"},
+                    "text": {"verbosity": "low", "format": {"type": "json_schema", "name": "news_assessment", "strict": True, "schema": _semantic_item_schema(assets)}},
+                },
             )
             self._usage.record(response)
             payload = json.loads(response.output_text)
             return _semantic_assessment(article, payload)
         except Exception:
-            if response is None:
+            if response is None and self.gateway.stage_calls(OpenAIStage.NEWS_AI) > before:
                 self._usage.record(None)
             return None
 
@@ -369,7 +387,9 @@ class OpenAISemanticInterpreter:
         """Interpret a strict, identity-addressed batch as one atomic request."""
         articles = tuple(articles)
         if not self.api_key or not articles:
-            return SemanticBatchResult((), False)
+            return SemanticBatchResult((), False, False)
+        if self._standalone_gateway:
+            self.gateway.begin_scan("standalone", f"news-batch-{id(articles)}")
         identifiers = tuple(article_ids or (str(index) for index in range(len(articles))))
         if len(identifiers) != len(articles) or len(set(identifiers)) != len(identifiers):
             LOG.warning(
@@ -379,19 +399,23 @@ class OpenAISemanticInterpreter:
                 "request_id=unavailable",
                 self.model,
             )
-            return SemanticBatchResult((), False)
+            return SemanticBatchResult((), False, False)
         response = None
+        before = self.gateway.stage_calls(OpenAIStage.NEWS_AI)
         try:
-            response = self._client().responses.create(
-                model=self.model,
-                input=build_semantic_batch_prompt(articles, assets, identifiers),
-                store=False,
-                text={
-                    "format": {
+            response = self.gateway.responses_create(
+                stage=OpenAIStage.NEWS_AI, model=self.model,
+                operation="semantic_news_batch", client=self._client(),
+                request_kwargs={
+                    "model": self.model,
+                    "input": build_semantic_batch_prompt(articles, assets, identifiers),
+                    "store": False,
+                    "reasoning": {"effort": "minimal"},
+                    "text": {"verbosity": "low", "format": {
                         "type": "json_schema", "name": "news_assessment_batch",
                         "strict": True,
                         "schema": _semantic_batch_schema(assets, identifiers),
-                    },
+                    }},
                 },
             )
             self._usage.record(response)
@@ -416,12 +440,14 @@ class OpenAISemanticInterpreter:
                 _semantic_assessment(articles_by_id[identifier], payload_by_id[identifier])
                 for identifier in identifiers
             )
-            return SemanticBatchResult(assessments, True)
+            return SemanticBatchResult(assessments, True, True)
         except Exception as exc:
-            if response is None:
+            api_called = self.gateway.stage_calls(OpenAIStage.NEWS_AI) > before
+            if response is None and api_called:
                 self._usage.record(None)
-            _log_news_ai_error(self.model, exc)
-            return SemanticBatchResult((), False)
+            if not isinstance(exc, OpenAIBudgetBlocked):
+                _log_news_ai_error(self.model, exc)
+            return SemanticBatchResult((), False, api_called)
 
     def usage_checkpoint(self):
         return self._usage.checkpoint()

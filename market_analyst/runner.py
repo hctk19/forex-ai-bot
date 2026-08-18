@@ -88,13 +88,23 @@ def build_provider_snapshot(
 ) -> MultiTimeframeData:
     fetched_at = datetime.now(UTC)
     series = {}
+    unavailable: dict[Timeframe, str] = {}
+    is_commodity = bool(
+        hasattr(provider, "is_commodity_symbol")
+        and provider.is_commodity_symbol(symbol)
+    )
     for timeframe in timeframes:
         try:
             requested_limit = analysis_history_limit(provider, symbol, timeframe, limit)
             kwargs = {"minimum_refresh_seconds": refresh_seconds[timeframe]} if refresh_seconds and timeframe in refresh_seconds else {}
             candles = tuple(provider.get_completed_candles(symbol, timeframe, requested_limit, **kwargs))[-requested_limit:]
-        except MarketDataUnavailable:
-            raise
+        except MarketDataUnavailable as exc:
+            if not is_commodity:
+                raise
+            # Complete the five-commodity coverage audit for this scan, but do
+            # not pass a partial snapshot to the analyzer.
+            unavailable[timeframe] = str(exc)
+            continue
         except Exception as exc:
             raise MarketDataUnavailable(f"{symbol} {timeframe.value} data unavailable: {exc}") from exc
         if candles:
@@ -110,7 +120,13 @@ def build_provider_snapshot(
             series[timeframe] = CandleSeries(symbol, timeframe, candles, effective_provider, fetched_at)
     missing = [timeframe.value for timeframe in timeframes if timeframe not in series]
     if missing:
-        raise MarketDataUnavailable(f"{symbol} incomplete snapshot; missing {', '.join(missing)}")
+        detail = " || ".join(
+            f"{timeframe.value}={reason}" for timeframe, reason in unavailable.items()
+        )
+        raise MarketDataUnavailable(
+            f"{symbol} incomplete snapshot; missing {', '.join(missing)}"
+            + (f" | detail={detail}" if detail else "")
+        )
     return MultiTimeframeData(symbol, series, fetched_at)
 
 

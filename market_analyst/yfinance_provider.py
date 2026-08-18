@@ -72,12 +72,23 @@ YFINANCE_SYMBOLS: Mapping[str, str] = {
     "DXY": "DX-Y.NYB", "US10Y": "^TNX", "VIX": "^VIX",
 }
 
-# Explicit final fallbacks for the five IG commodity routes.  These are
-# exchange-traded futures proxies and must never be presented as IG spot/CFD
-# pricing.
+@dataclass(frozen=True)
+class YFinanceCommodityProxy:
+    ticker: str
+    underlying: str
+
+
+# Audited Yahoo fallback catalogue.  Every series is an exchange-traded
+# futures proxy; none is presented as the IG spot/CFD instrument itself.
+YFINANCE_COMMODITY_CATALOGUE: Mapping[str, YFinanceCommodityProxy] = {
+    "XAU/USD": YFinanceCommodityProxy("GC=F", "COMEX Gold futures"),
+    "XAG/USD": YFinanceCommodityProxy("SI=F", "COMEX Silver futures"),
+    "WTI": YFinanceCommodityProxy("CL=F", "NYMEX WTI Crude Oil futures"),
+    "BRENT": YFinanceCommodityProxy("BZ=F", "ICE Brent Crude futures"),
+    "NATGAS": YFinanceCommodityProxy("NG=F", "NYMEX Henry Hub Natural Gas futures"),
+}
 YFINANCE_COMMODITY_PROXIES: Mapping[str, str] = {
-    "XAU/USD": "GC=F", "XAG/USD": "SI=F", "WTI": "CL=F",
-    "BRENT": "BZ=F", "NATGAS": "NG=F",
+    symbol: item.ticker for symbol, item in YFINANCE_COMMODITY_CATALOGUE.items()
 }
 
 
@@ -503,6 +514,12 @@ class YFinanceProvider:
             return "5d"
         ticker = self.yahoo_symbol(symbol)
         is_session_index = ticker.startswith("^")
+        # Five calendar days can contain too few completed futures bars after
+        # weekend/session gaps.  A bounded 10-day window gives BZ=F (and the
+        # other commodity proxies) enough real M5 history for the 260-row
+        # analyzer minimum; it does not synthesize missing five-minute bars.
+        if symbol == "BRENT" and timeframe == Timeframe.M5:
+            return "10d"
         if timeframe == Timeframe.H1 and is_session_index:
             return "15mo"
         if timeframe in {Timeframe.M15, Timeframe.M5} and is_session_index:
@@ -720,18 +737,51 @@ class YFinanceProvider:
             )
 
 
-def _aggregate(candles: Sequence[Candle], timeframe: Timeframe, size: int) -> tuple[Candle, ...]:
+def resample_completed_candles(
+    candles: Sequence[Candle], source_timeframe: Timeframe,
+    requested_timeframe: Timeframe,
+) -> tuple[Candle, ...]:
+    """Safely aggregate only exact, contiguous, completed lower-TF buckets."""
+    factors = {
+        (Timeframe.M5, Timeframe.M15): 3,
+        (Timeframe.H1, Timeframe.H4): 4,
+    }
+    factor = factors.get((source_timeframe, requested_timeframe))
+    if factor is None:
+        raise ValueError(
+            f"Unsafe resample requested: {source_timeframe.value}->{requested_timeframe.value}"
+        )
+    source_seconds = YFinanceProvider.SECONDS[source_timeframe]
+    target_seconds = YFinanceProvider.SECONDS[requested_timeframe]
     buckets: dict[datetime, list[Candle]] = {}
-    for candle in candles:
-        boundary = candle.timestamp.replace(hour=(candle.timestamp.hour // size) * size, minute=0, second=0, microsecond=0)
+    for candle in sorted(candles, key=lambda item: item.timestamp):
+        timestamp = candle.timestamp.astimezone(UTC)
+        boundary = datetime.fromtimestamp(
+            (int(timestamp.timestamp()) // target_seconds) * target_seconds, UTC,
+        )
         buckets.setdefault(boundary, []).append(candle)
-    result = []
+    result: list[Candle] = []
     for boundary in sorted(buckets):
-        group = buckets[boundary]
-        if len(group) != size:
+        group = sorted(buckets[boundary], key=lambda item: item.timestamp)
+        actual = tuple(item.timestamp.astimezone(UTC) for item in group)
+        expected = tuple(
+            actual[0] + timedelta(seconds=source_seconds * offset)
+            for offset in range(factor)
+        ) if actual else ()
+        if actual != expected:
             continue
-        result.append(Candle(boundary, group[0].open, max(item.high for item in group), min(item.low for item in group), group[-1].close, sum(item.volume or 0 for item in group)))
+        result.append(Candle(
+            boundary, group[0].open, max(item.high for item in group),
+            min(item.low for item in group), group[-1].close,
+            sum(item.volume or 0 for item in group),
+        ))
     return tuple(result)
+
+
+def _aggregate(candles: Sequence[Candle], timeframe: Timeframe, size: int) -> tuple[Candle, ...]:
+    if timeframe != Timeframe.H4 or size != 4:
+        raise ValueError("Yahoo aggregation only supports contiguous H1->H4 buckets.")
+    return resample_completed_candles(candles, Timeframe.H1, Timeframe.H4)
 
 
 def _minimum_valid(limit: int) -> int:

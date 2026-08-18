@@ -39,6 +39,7 @@ from .semantic_news_cache import PersistentSemanticNewsCache
 from .openai_usage import (
     OpenAIUsageStore, combine_usage, log_token_value, token_usage_from_metrics,
 )
+from .openai_gateway import OpenAIGateway
 from .contextual_evidence import assess_session
 from .trade_ai import OpenAITradeReviewer
 from .web_research import OpenAITradeWebResearcher
@@ -115,7 +116,7 @@ def _empty_scan_counts() -> dict[str, int]:
         "BUY": 0, "SELL": 0, "WAIT": 0, "NO_TRADE": 0,
         "DATA_UNAVAILABLE": 0, "COLD": 0, "COOLDOWN": 0, "ERROR": 0,
         "AI_REJECTED": 0, "AI_NO_OPINION": 0, "AI_REVIEW_UNAVAILABLE": 0,
-        "WEB_RESEARCH_UNAVAILABLE": 0,
+        "WEB_RESEARCH_UNAVAILABLE": 0, "AI_REVIEW_BUDGET_NOT_SELECTED": 0,
     }
 
 
@@ -176,6 +177,8 @@ def _scan_once_impl(
     provider = provider or HybridMarketDataProvider()
     if hasattr(provider, "reset_scan_metrics"):
         provider.reset_scan_metrics()
+    if hasattr(provider, "begin_scan"):
+        provider.begin_scan(_scan_id)
     profiles = tuple(list_asset_profiles())
     scan_started_at = datetime.now(UTC)
     if isinstance(provider, HybridMarketDataProvider):
@@ -204,15 +207,17 @@ def _scan_once_impl(
     state_dir.mkdir(parents=True, exist_ok=True)
     memory = AnalysisMemory(database_path)
     _log_persistence_status(memory, database_path)
+    openai_gateway = OpenAIGateway(database_path)
+    openai_gateway.begin_scan(_instance_id, _scan_id)
     cooldown = PersistentCooldown(database_path, int(os.getenv("SYMBOL_SIGNAL_COOLDOWN_MINUTES", "60")))
     counts = _empty_scan_counts()
     quality_counts = {"A+": 0, "A": 0, "B": 0}
     candidate_blockers = {name: 0 for name in _CANDIDATE_BLOCKERS}
     unavailable_causes: dict[str, str] = {}
-    interpreter = OpenAISemanticInterpreter() if semantic_interpreter is _DEFAULT_INTERPRETER else semantic_interpreter
-    reviewer = OpenAITradeReviewer(database_path) if trade_reviewer is _DEFAULT_TRADE_REVIEWER else trade_reviewer
+    interpreter = OpenAISemanticInterpreter(gateway=openai_gateway) if semantic_interpreter is _DEFAULT_INTERPRETER else semantic_interpreter
+    reviewer = OpenAITradeReviewer(database_path, gateway=openai_gateway) if trade_reviewer is _DEFAULT_TRADE_REVIEWER else trade_reviewer
     researcher = (
-        OpenAITradeWebResearcher(database_path)
+        OpenAITradeWebResearcher(database_path, gateway=openai_gateway)
         if web_researcher is _DEFAULT_WEB_RESEARCHER and trade_reviewer is _DEFAULT_TRADE_REVIEWER
         else None if web_researcher is _DEFAULT_WEB_RESEARCHER else web_researcher
     )
@@ -230,6 +235,7 @@ def _scan_once_impl(
     )
     twelvedata_seconds = 0.0
     analysis_seconds = 0.0
+    pending_analyses: list[dict[str, object]] = []
     for profile in profiles:
         data_started = time.monotonic()
         data_finished = False
@@ -338,71 +344,10 @@ def _scan_once_impl(
                                 trend_trace["required_alignment"],
                                 trend_trace["actual_alignment"],
                             )
-            reviewed_candidate = None
-            review = None
-            review_persisted = False
-            if (
-                analysis.decision in {Decision.BUY, Decision.SELL}
-                and analysis.setup_quality in {SetupQuality.A, SetupQuality.A_PLUS}
-            ):
-                web_research = None
-                if researcher is not None and researcher.should_research(analysis):
-                    web_result = researcher.research_candidate(analysis)
-                    web_research = web_result.research
-                    analysis = replace(analysis, web_research=web_research)
-                reviewed_candidate = analysis
-                review_result = reviewer.review_candidate(analysis)
-                review = review_result.review
-                analysis = replace(analysis, ai_review=review)
-                LOG.info(
-                    "AI_TRADE_REVIEW | symbol=%s | candidate=%s | quality=%s | "
-                    "verdict=%s | confidence=%s | reason=%s",
-                    profile.symbol, analysis.decision.value, analysis.setup_quality.value,
-                    review.verdict.value, review.confidence, _trade_review_log_reason(review, web_research),
-                )
-                block_code = (
-                    "WEB_RESEARCH_UNAVAILABLE"
-                    if web_required and web_research is not None
-                    and web_research.status == TradeWebResearchStatus.UNAVAILABLE
-                    else _ai_block_code(review, required=ai_required)
-                )
-                if block_code:
-                    counts[block_code] += 1
-                    memory.record_ai_review(
-                        reviewed_candidate, review, final_decision="WAIT",
-                    )
-                    review_persisted = True
-                    analysis = _ai_review_wait(analysis, block_code)
-            quality_counts[analysis.setup_quality.value] += 1
-            counts[analysis.decision.value] += 1
-            LOG.info(json.dumps({"symbol": profile.symbol, "decision": analysis.decision.value, "confidence": analysis.confidence, "news_macro": news_macro.narrative}))
-            if analysis.decision.value in {"BUY", "SELL"}:
-                cooldown_status = cooldown.status(profile.symbol, now=now)
-                if not cooldown_status.allowed:
-                    counts["COOLDOWN"] += 1
-                    if reviewed_candidate is not None and review is not None and not review_persisted:
-                        memory.record_ai_review(
-                            reviewed_candidate, review, final_decision="COOLDOWN",
-                        )
-                    LOG.info(
-                        "SIGNAL_COOLDOWN | symbol=%s | candidate=%s | last_alert=%s | remaining_seconds=%s | action=BLOCK_TELEGRAM",
-                        profile.symbol, analysis.decision.value, cooldown_status.last_direction,
-                        cooldown_status.remaining_seconds,
-                    )
-                    continue
-                analysis_id = memory.record(analysis)
-                if reviewed_candidate is not None and review is not None and not review_persisted:
-                    memory.record_ai_review(
-                        reviewed_candidate, review, analysis_id=analysis_id,
-                        final_decision=analysis.decision.value,
-                    )
-                memory.register_pending_signal(analysis_id, analysis)
-                delivered = _notify(
-                    render_telegram_analysis(analysis), symbol=profile.symbol,
-                    decision=analysis.decision.value, confidence=analysis.confidence,
-                )
-                if delivered:
-                    cooldown.mark_sent(profile.symbol, analysis.decision.value, now=now)
+            pending_analyses.append({
+                "profile": profile, "analysis": analysis,
+                "news_macro": news_macro, "now": now,
+            })
         except MarketDataUnavailable as exc:
             counts["DATA_UNAVAILABLE"] += 1
             cause = _data_unavailable_cause(exc)
@@ -420,6 +365,12 @@ def _scan_once_impl(
                     pass
             if analysis_started is not None:
                 analysis_seconds += time.monotonic() - analysis_started
+    _finalize_pending_analyses(
+        pending_analyses, reviewer=reviewer, researcher=researcher,
+        ai_required=ai_required, web_required=web_required,
+        memory=memory, cooldown=cooldown, counts=counts,
+        quality_counts=quality_counts,
+    )
     LOG.info("SCAN_STAGE | stage=twelvedata | seconds=%.4f", twelvedata_seconds)
     LOG.info("SCAN_STAGE | stage=analysis | seconds=%.4f", analysis_seconds)
     LOG.info(
@@ -457,7 +408,7 @@ def _scan_once_impl(
     )
     _log_openai_usage(
         database_path, scan_started_at, metrics, trade_metrics, web_metrics,
-        instance_id=_instance_id, scan_id=_scan_id,
+        instance_id=_instance_id, scan_id=_scan_id, gateway=openai_gateway,
     )
     LOG.info(json.dumps({
         "event": "scan_complete", "instance_id": _instance_id,
@@ -478,6 +429,122 @@ def _scan_once_impl(
     return counts
 
 
+def _finalize_pending_analyses(
+    pending, *, reviewer, researcher, ai_required: bool, web_required: bool,
+    memory, cooldown, counts, quality_counts,
+) -> None:
+    """Select at most one deterministic A/A+ candidate for costly AI stages."""
+    candidates = [
+        item for item in pending
+        if item["analysis"].decision in {Decision.BUY, Decision.SELL}
+        and item["analysis"].setup_quality in {SetupQuality.A, SetupQuality.A_PLUS}
+    ]
+    selected = _select_ai_review_candidate(candidates)
+    for item in pending:
+        profile = item["profile"]
+        analysis = item["analysis"]
+        news_macro = item["news_macro"]
+        now = item["now"]
+        reviewed_candidate = None
+        review = None
+        review_persisted = False
+        try:
+            if item in candidates and item is not selected:
+                counts["AI_REVIEW_BUDGET_NOT_SELECTED"] += 1
+                analysis = _ai_review_wait(analysis, "AI_REVIEW_BUDGET_NOT_SELECTED")
+            elif item is selected:
+                web_research = None
+                if researcher is not None and researcher.should_research(analysis):
+                    web_result = researcher.research_candidate(analysis)
+                    web_research = web_result.research
+                    analysis = replace(analysis, web_research=web_research)
+                required_web_unavailable = (
+                    web_required and web_research is not None
+                    and web_research.status == TradeWebResearchStatus.UNAVAILABLE
+                )
+                if required_web_unavailable:
+                    # Required web validation is a hard prerequisite.  Stop
+                    # before the expensive final GPT-5 review and fail closed.
+                    counts["WEB_RESEARCH_UNAVAILABLE"] += 1
+                    analysis = _ai_review_wait(
+                        analysis, "WEB_RESEARCH_UNAVAILABLE",
+                    )
+                else:
+                    reviewed_candidate = analysis
+                    review_result = reviewer.review_candidate(analysis)
+                    review = review_result.review
+                    analysis = replace(analysis, ai_review=review)
+                    LOG.info(
+                        "AI_TRADE_REVIEW | symbol=%s | candidate=%s | quality=%s | "
+                        "verdict=%s | confidence=%s | reason=%s",
+                        profile.symbol, analysis.decision.value, analysis.setup_quality.value,
+                        review.verdict.value, review.confidence,
+                        _trade_review_log_reason(review, web_research),
+                    )
+                    block_code = _ai_block_code(review, required=ai_required)
+                    if block_code:
+                        counts[block_code] += 1
+                        memory.record_ai_review(
+                            reviewed_candidate, review, final_decision="WAIT",
+                        )
+                        review_persisted = True
+                        analysis = _ai_review_wait(analysis, block_code)
+            quality_counts[analysis.setup_quality.value] += 1
+            counts[analysis.decision.value] += 1
+            LOG.info(json.dumps({
+                "symbol": profile.symbol, "decision": analysis.decision.value,
+                "confidence": analysis.confidence,
+                "news_macro": news_macro.narrative,
+            }))
+            if analysis.decision.value not in {"BUY", "SELL"}:
+                continue
+            cooldown_status = cooldown.status(profile.symbol, now=now)
+            if not cooldown_status.allowed:
+                counts["COOLDOWN"] += 1
+                if reviewed_candidate is not None and review is not None and not review_persisted:
+                    memory.record_ai_review(
+                        reviewed_candidate, review, final_decision="COOLDOWN",
+                    )
+                LOG.info(
+                    "SIGNAL_COOLDOWN | symbol=%s | candidate=%s | last_alert=%s | "
+                    "remaining_seconds=%s | action=BLOCK_TELEGRAM",
+                    profile.symbol, analysis.decision.value,
+                    cooldown_status.last_direction, cooldown_status.remaining_seconds,
+                )
+                continue
+            analysis_id = memory.record(analysis)
+            if reviewed_candidate is not None and review is not None and not review_persisted:
+                memory.record_ai_review(
+                    reviewed_candidate, review, analysis_id=analysis_id,
+                    final_decision=analysis.decision.value,
+                )
+            memory.register_pending_signal(analysis_id, analysis)
+            delivered = _notify(
+                render_telegram_analysis(analysis), symbol=profile.symbol,
+                decision=analysis.decision.value, confidence=analysis.confidence,
+            )
+            if delivered:
+                cooldown.mark_sent(profile.symbol, analysis.decision.value, now=now)
+        except Exception as exc:
+            counts["ERROR"] += 1
+            LOG.exception("scan_finalize_error symbol=%s error=%s", profile.symbol, exc)
+
+
+def _select_ai_review_candidate(candidates):
+    if not candidates:
+        return None
+
+    def selection_key(item):
+        analysis = item["analysis"]
+        quality = 2 if analysis.setup_quality == SetupQuality.A_PLUS else 1
+        validation = analysis.trade_plan_validation
+        rr_values = tuple(validation.tp_rr_values) if validation is not None and validation.is_valid else ()
+        actual_rr = max(rr_values, default=0.0)
+        return (-quality, -analysis.confidence, -actual_rr, analysis.asset)
+
+    return sorted(candidates, key=selection_key)[0]
+
+
 def _sleep(reason: str, seconds: float) -> None:
     LOG.info("SLEEP | reason=%s | seconds=%s", reason, seconds)
     time.sleep(seconds)
@@ -487,6 +554,7 @@ def _log_openai_usage(
     database_path: Path, scan_started_at: datetime, news_metrics,
     trade_metrics: dict[str, object], web_metrics: dict[str, object],
     *, instance_id: str | None = None, scan_id: int | None = None,
+    gateway: OpenAIGateway | None = None,
 ) -> None:
     news_calls = int(news_metrics.openai_calls)
     trade_calls = int(trade_metrics.get("openai_calls", 0) or 0)
@@ -523,6 +591,34 @@ def _log_openai_usage(
         log_token_value(daily.cached_input_tokens),
         log_token_value(daily.output_tokens),
     )
+    if gateway is not None:
+        model_usage = gateway.model_usage()
+        configured_models = (
+            os.getenv("NEWS_AI_MODEL", os.getenv("OPENAI_NEWS_MODEL", "gpt-5-mini")),
+            os.getenv("OPENAI_WEB_RESEARCH_MODEL", "gpt-5-mini"),
+            os.getenv("OPENAI_TRADE_REVIEW_MODEL", "gpt-5"),
+        )
+        for model in dict.fromkeys((*configured_models, *model_usage.keys())):
+            values = model_usage.get(model, {
+                "calls": 0, "input_tokens": 0,
+                "cached_input_tokens": 0, "output_tokens": 0,
+            })
+            LOG.info(
+                "OPENAI_MODEL_USAGE | model=%s | calls=%s | input_tokens=%s | "
+                "cached_input_tokens=%s | output_tokens=%s",
+                model, values["calls"], log_token_value(values["input_tokens"]),
+                log_token_value(values["cached_input_tokens"]),
+                log_token_value(values["output_tokens"]),
+            )
+        budget = gateway.budget_status()
+        LOG.info(
+            "OPENAI_BUDGET_STATUS | date=%s | calls_used=%s | calls_limit=%s | "
+            "input_tokens_used=%s | input_tokens_limit=%s | output_tokens_used=%s | "
+            "output_tokens_limit=%s",
+            budget.day, budget.calls_used, budget.calls_limit,
+            budget.input_tokens_used, budget.input_tokens_limit,
+            budget.output_tokens_used, budget.output_tokens_limit,
+        )
 
 
 def _m5_expected_boundary(now: datetime) -> datetime:
@@ -889,6 +985,7 @@ def _ai_review_wait(analysis, code: str):
         "AI_NO_OPINION": "AI_NO_OPINION: OpenAI son kontrolü yeterli kanıtla görüş bildiremedi.",
         "AI_REVIEW_UNAVAILABLE": "AI_REVIEW_UNAVAILABLE: Zorunlu OpenAI son kontrolü tamamlanamadı.",
         "WEB_RESEARCH_UNAVAILABLE": "WEB_RESEARCH_UNAVAILABLE: Zorunlu güncel web araştırması tamamlanamadı.",
+        "AI_REVIEW_BUDGET_NOT_SELECTED": "AI_REVIEW_BUDGET_NOT_SELECTED: Bu scan için daha güçlü A/A+ adayı seçildi; zorunlu AI kontrolü yapılmadan sinyal gönderilmedi.",
     }[code]
     evidence = AnalysisReason("ai_trade_review", reason, -100, "OpenAITradeReviewer")
     return replace(
@@ -1009,6 +1106,46 @@ def _apply_data_freshness_gate(
 def _log_market_data_summary(
     provider, *, instance_id: str | None = None, scan_id: int | None = None,
 ) -> None:
+    if hasattr(provider, "commodity_data_status"):
+        for status in provider.commodity_data_status():
+            tf = status["timeframes"]
+            values = {}
+            for timeframe in (
+                Timeframe.WEEKLY, Timeframe.DAILY, Timeframe.H4,
+                Timeframe.H1, Timeframe.M15, Timeframe.M5,
+            ):
+                item = tf[timeframe]
+                label = "UNAVAILABLE" if not item.get("provider") else (
+                    "FRESH" if item.get("fresh") else "STALE"
+                )
+                values[timeframe] = (
+                    label if label == "UNAVAILABLE"
+                    else f"{item['display_provider']}/{label}"
+                )
+                LOG.debug(
+                    "COMMODITY_TF_STATUS | symbol=%s | timeframe=%s | provider=%s | "
+                    "source_timeframe=%s | rows=%s | latest_completed=%s | "
+                    "expected_completed=%s | fresh=%s | resampled=%s | usable=%s | reason=%s",
+                    status["symbol"], timeframe.value, item.get("provider") or "unavailable",
+                    getattr(item.get("source_timeframe"), "value", item.get("source_timeframe") or timeframe.value),
+                    item.get("rows", 0), item.get("latest_completed") or "unknown",
+                    item.get("expected_completed") or "unknown",
+                    str(bool(item.get("fresh"))).lower(),
+                    str(bool(item.get("resampled"))).lower(),
+                    str(bool(item.get("usable"))).lower(), item.get("reason", "UNAVAILABLE"),
+                )
+            reference = status.get("reference") or {}
+            LOG.info(
+                "COMMODITY_DATA_STATUS | symbol=%s | W1=%s | D1=%s | H4=%s | H1=%s | "
+                "M15=%s | M5=%s | reference_provider=%s | reference_source=%s | "
+                "reference_price_available=%s | usable_for_analysis=%s",
+                status["symbol"], values[Timeframe.WEEKLY], values[Timeframe.DAILY],
+                values[Timeframe.H4], values[Timeframe.H1], values[Timeframe.M15],
+                values[Timeframe.M5], reference.get("provider", "unavailable"),
+                reference.get("source", "unavailable"),
+                str(reference.get("price") is not None).lower(),
+                str(bool(status["usable_for_analysis"])).lower(),
+            )
     if not hasattr(provider, "scan_metrics") or not hasattr(provider, "budget_snapshot"):
         return
     metrics = provider.scan_metrics()
@@ -1250,6 +1387,7 @@ def _log_ai_status() -> None:
         "NEWS_AI_MODEL", os.getenv("OPENAI_NEWS_MODEL", "gpt-5-mini"),
     )
     trade_model = os.getenv("OPENAI_TRADE_REVIEW_MODEL", "gpt-5")
+    web_model = os.getenv("OPENAI_WEB_RESEARCH_MODEL", "gpt-5-mini")
     LOG.info("NEWS_SOURCE_STATUS | configured_feeds=%s | defaults_active=%s", len(feeds), str(bool(feeds)).lower())
     LOG.info(
         "OPENAI_STATUS | key_present=%s | news_model=%s | trade_review_enabled=%s | "
@@ -1266,6 +1404,26 @@ def _log_ai_status() -> None:
         os.getenv("AI_WEB_RESEARCH_FOR_A", "true").lower(),
         os.getenv("AI_WEB_RESEARCH_FOR_A_PLUS", "true").lower(),
         os.getenv("AI_WEB_RESEARCH_CACHE_SEC", "600"),
+    )
+    LOG.info(
+        "OPENAI_GUARDRAILS | max_calls_per_scan=%s | news_max_calls_per_scan=%s | "
+        "web_max_calls_per_scan=%s | trade_max_calls_per_scan=%s | "
+        "max_calls_per_day=%s | max_input_tokens_per_day=%s | "
+        "max_output_tokens_per_day=%s | news_model=%s | web_model=%s | trade_model=%s",
+        os.getenv("OPENAI_MAX_CALLS_PER_SCAN", "3"),
+        os.getenv("NEWS_AI_MAX_CALLS_PER_SCAN", "1"),
+        os.getenv("WEB_RESEARCH_MAX_CALLS_PER_SCAN", "1"),
+        os.getenv("TRADE_AI_MAX_CALLS_PER_SCAN", "1"),
+        os.getenv("OPENAI_MAX_CALLS_PER_DAY", "30"),
+        os.getenv("OPENAI_MAX_INPUT_TOKENS_PER_DAY", "100000"),
+        os.getenv("OPENAI_MAX_OUTPUT_TOKENS_PER_DAY", "30000"),
+        news_model, web_model, trade_model,
+    )
+    persistent = os.getenv("V2_PERSISTENT_STORAGE", "false").lower() == "true"
+    LOG.info(
+        "OPENAI_BUDGET_PERSISTENCE | persistent=%s | warning=%s",
+        str(persistent).lower(),
+        "none" if persistent else "DAILY_LIMIT_RESETS_ON_PROCESS_RESTART",
     )
 
 

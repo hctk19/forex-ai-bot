@@ -20,6 +20,7 @@ from .models import (
     TradeWebResearchStatus, TradeWebSourceItem, TradeWebStance,
 )
 from .openai_usage import TokenUsageAccumulator
+from .openai_gateway import OpenAIBudgetBlocked, OpenAIGateway, OpenAIStage
 
 
 LOG = logging.getLogger("market_analyst.web_research")
@@ -37,19 +38,18 @@ class OpenAITradeWebResearcher:
 
     def __init__(
         self, database_path: str | Path, *, api_key: str | None = None,
-        model: str | None = None, client=None,
+        model: str | None = None, client=None, gateway: OpenAIGateway | None = None,
     ) -> None:
         self.database_path = str(database_path)
         self.api_key = api_key if api_key is not None else os.getenv("OPENAI_API_KEY", "").strip()
-        self.model = model or os.getenv(
-            "OPENAI_WEB_RESEARCH_MODEL",
-            os.getenv("OPENAI_TRADE_REVIEW_MODEL", "gpt-5"),
-        )
+        self.model = model or os.getenv("OPENAI_WEB_RESEARCH_MODEL", "gpt-5-mini")
         self.enabled = _enabled("AI_WEB_RESEARCH_ENABLED", True)
         self.for_a = _enabled("AI_WEB_RESEARCH_FOR_A", True)
         self.for_a_plus = _enabled("AI_WEB_RESEARCH_FOR_A_PLUS", True)
         self.cache_seconds = max(1, int(os.getenv("AI_WEB_RESEARCH_CACHE_SEC", "600")))
         self._client_override = client
+        self._standalone_gateway = gateway is None
+        self.gateway = gateway or OpenAIGateway(self.database_path)
         self._metrics = {
             "candidates": 0, "cache_hits": 0, "search_calls": 0,
             "supportive": 0, "contradictory": 0, "mixed": 0,
@@ -72,6 +72,8 @@ class OpenAITradeWebResearcher:
             raise ValueError("Web research accepts BUY/SELL candidates only.")
         if analysis.setup_quality not in {SetupQuality.A, SetupQuality.A_PLUS}:
             raise ValueError("Web research accepts A/A+ candidates only.")
+        if self._standalone_gateway:
+            self.gateway.begin_scan("standalone", f"web-{analysis.asset}-{analysis.created_at.isoformat()}")
         self._metrics["candidates"] += 1
         snapshot = web_research_snapshot(analysis)
         fingerprint = _fingerprint(snapshot, self.cache_seconds)
@@ -85,35 +87,44 @@ class OpenAITradeWebResearcher:
             self._count(research)
             return TradeWebResearchResult(research, False, False)
         response = None
+        before = self.gateway.stage_calls(OpenAIStage.WEB_RESEARCH)
         try:
             client = self._client_override or self._create_client()
-            self._metrics["search_calls"] += 1
-            response = client.responses.create(
-                model=self.model,
-                tools=[{"type": "web_search"}],
-                tool_choice="auto",
-                include=["web_search_call.action.sources"],
-                input=build_web_research_prompt(snapshot),
-                store=False,
-                text={
-                    "format": {
+            response = self.gateway.responses_create(
+                stage=OpenAIStage.WEB_RESEARCH, model=self.model,
+                operation="candidate_web_research", client=client,
+                request_kwargs={
+                    "model": self.model,
+                    "tools": [{"type": "web_search"}],
+                    "tool_choice": "auto",
+                    "include": ["web_search_call.action.sources"],
+                    "input": build_web_research_prompt(snapshot),
+                    "store": False,
+                    "text": {"format": {
                         "type": "json_schema", "name": "trade_web_research",
                         "strict": True, "schema": web_research_schema(),
-                    },
+                    }},
                 },
             )
+            self._metrics["search_calls"] += 1
             self._usage.record(response)
             payload = json.loads(response.output_text)
             retrieved = _retrieved_sources(response)
             research = _research_from_payload(payload, retrieved)
             self._write_cache(fingerprint, research)
         except Exception as exc:
-            if response is None:
+            api_called = self.gateway.stage_calls(OpenAIStage.WEB_RESEARCH) > before
+            if response is None and api_called:
+                self._metrics["search_calls"] += 1
                 self._usage.record(None)
-            LOG.warning("WEB_RESEARCH_ERROR | error_type=%s | model=%s", type(exc).__name__, self.model)
+            if not isinstance(exc, OpenAIBudgetBlocked):
+                LOG.warning("WEB_RESEARCH_ERROR | error_type=%s | model=%s", type(exc).__name__, self.model)
             research = unavailable_research("Güncel web araştırmasına erişilemedi.")
         self._count(research)
-        return TradeWebResearchResult(research, False, True)
+        return TradeWebResearchResult(
+            research, False,
+            self.gateway.stage_calls(OpenAIStage.WEB_RESEARCH) > before,
+        )
 
     def metrics(self) -> Mapping[str, int]:
         metrics = dict(self._metrics)
