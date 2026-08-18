@@ -237,6 +237,22 @@ def trade_review_snapshot(analysis: MarketAnalysis) -> dict[str, object]:
     validation = analysis.trade_plan_validation
     if idea is None or validation is None or not validation.is_valid:
         raise ValueError("AI review requires a validated deterministic trade plan.")
+    context = analysis.review_context if isinstance(analysis.review_context, Mapping) else {}
+    compact_context = {
+        key: context.get(key)
+        for key in (
+            "asset_class", "reference_price", "reference_price_source",
+            "setup_atr_timeframe", "timeframe_trends", "technical_evidence",
+            "market_structure", "price_action", "volatility",
+            "news_macro_narrative", "economic_calendar_events",
+            "macro_observations", "correlation_evidence", "session", "execution",
+            "closed_candle_timeframes",
+        )
+        if key in context
+    }
+    compact_context["economic_calendar_events"] = list(compact_context.get("economic_calendar_events") or ())[:8]
+    compact_context["macro_observations"] = list(compact_context.get("macro_observations") or ())[:8]
+    compact_context["news_macro_narrative"] = _bounded(compact_context.get("news_macro_narrative"), 1500)
     return {
         "symbol": analysis.asset,
         "decision": analysis.decision.value,
@@ -249,11 +265,23 @@ def trade_review_snapshot(analysis: MarketAnalysis) -> dict[str, object]:
         "entry_high": idea.entry_high,
         "sl": idea.invalidation,
         "targets": [asdict(item) for item in idea.target_details],
-        "trade_plan_validation": asdict(validation),
-        "evidence": dict(analysis.review_context),
-        "reasons_for": [asdict(item) for item in analysis.reasons_for],
-        "reasons_against": [asdict(item) for item in analysis.reasons_against],
-        "data_quality_notes": list(analysis.data_quality_notes),
+        "trade_plan_validation": {
+            "is_valid": validation.is_valid,
+            "reference_price": validation.reference_price,
+            "reference_price_source": validation.reference_price_source,
+            "setup_atr": validation.setup_atr,
+            "stop_distance": validation.stop_distance,
+            "stop_atr_multiple": validation.stop_atr_multiple,
+            "stop_percent": validation.stop_percent,
+            "minimum_rr": validation.minimum_rr,
+            "tp_rr_values": list(validation.tp_rr_values),
+            "problems": list(validation.problems)[:8],
+            "notes": list(validation.notes)[:8],
+        },
+        "evidence": compact_context,
+        "reasons_for": [asdict(item) for item in analysis.reasons_for[:8]],
+        "reasons_against": [asdict(item) for item in analysis.reasons_against[:8]],
+        "data_quality_notes": [_bounded(item, 300) for item in analysis.data_quality_notes[:8]],
         "web_research": asdict(analysis.web_research) if analysis.web_research else None,
         "evidence_version": "trade-plan-v1",
     }
@@ -281,6 +309,10 @@ def build_trade_review_prompt(snapshot: Mapping[str, object]) -> str:
 def _fingerprint(snapshot: Mapping[str, object]) -> str:
     payload = json.dumps(snapshot, default=_json_default, ensure_ascii=False, sort_keys=True)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _bounded(value: object, limit: int) -> str:
+    return " ".join(str(value or "").split())[:limit]
 
 
 def _review_from_payload(

@@ -100,6 +100,16 @@ class HybridMarketDataProvider:
         self._started = True
         self.ig.startup()
 
+    def shutdown(self) -> None:
+        if hasattr(self.ig, "shutdown"):
+            self.ig.shutdown()
+
+    def stream_statuses(self):
+        return self.ig.stream_statuses() if hasattr(self.ig, "stream_statuses") else ()
+
+    def canonical_warmup_status(self):
+        return self.ig.canonical_warmup_status() if hasattr(self.ig, "canonical_warmup_status") else ()
+
     def provider_for(self, symbol: str):
         if symbol in self._routes:
             return self._routes[symbol]
@@ -600,6 +610,15 @@ class HybridMarketDataProvider:
             "ig_historical_requests": ig.get("historical_requests", 0),
             "ig_historical_skips": ig.get("historical_skips", 0),
             "ig_historical_403": ig.get("historical_403", 0),
+            "ig_historical_points_requested": ig.get("historical_points_requested", 0),
+            "ig_gap_repairs": ig.get("gap_repairs", 0),
+            "ig_canonical_db_hits": ig.get("canonical_db_hits", 0),
+            "ig_canonical_db_misses": ig.get("canonical_db_misses", 0),
+            "ig_stream_ticks": ig.get("ig_stream_ticks", 0),
+            "ig_stream_subscriptions": ig.get("ig_stream_subscriptions", 0),
+            "ig_stream_connected": ig.get("ig_stream_connected", 0),
+            "ig_stream_reconnects": ig.get("ig_stream_reconnects", 0),
+            "ig_stream_stale_symbols": ig.get("ig_stream_stale_symbols", 0),
             "ig_historical_circuit_open": ig.get("historical_circuit_open", False),
             "ig_historical_circuit_reason": ig.get("historical_circuit_reason", "NONE"),
             "ig_historical_circuit_seconds_remaining": ig.get("historical_circuit_seconds_remaining", 0),

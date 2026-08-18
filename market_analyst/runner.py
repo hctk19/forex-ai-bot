@@ -93,7 +93,16 @@ def build_provider_snapshot(
         hasattr(provider, "is_commodity_symbol")
         and provider.is_commodity_symbol(symbol)
     )
-    for timeframe in timeframes:
+    requested_timeframes = tuple(timeframes)
+    if is_commodity:
+        bootstrap_priority = {
+            Timeframe.M5: 0, Timeframe.M15: 1, Timeframe.H1: 2,
+            Timeframe.H4: 3, Timeframe.DAILY: 4, Timeframe.WEEKLY: 5,
+        }
+        requested_timeframes = tuple(sorted(
+            requested_timeframes, key=lambda item: bootstrap_priority[item],
+        ))
+    for timeframe in requested_timeframes:
         try:
             requested_limit = analysis_history_limit(provider, symbol, timeframe, limit)
             kwargs = {"minimum_refresh_seconds": refresh_seconds[timeframe]} if refresh_seconds and timeframe in refresh_seconds else {}
@@ -118,7 +127,7 @@ def build_provider_snapshot(
                 else provider.__class__.__name__
             )
             series[timeframe] = CandleSeries(symbol, timeframe, candles, effective_provider, fetched_at)
-    missing = [timeframe.value for timeframe in timeframes if timeframe not in series]
+    missing = [timeframe.value for timeframe in requested_timeframes if timeframe not in series]
     if missing:
         detail = " || ".join(
             f"{timeframe.value}={reason}" for timeframe, reason in unavailable.items()

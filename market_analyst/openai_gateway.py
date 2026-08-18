@@ -6,6 +6,7 @@ import logging
 import os
 import sqlite3
 import threading
+import time
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
@@ -98,6 +99,7 @@ class OpenAIGateway:
 
     def _request(self, *, stage: OpenAIStage, model: str, operation: str, request):
         request_seq = self._reserve(stage)
+        started = time.monotonic()
         LOG.info(
             "OPENAI_REQUEST | instance_id=%s | scan_id=%s | request_seq=%s | "
             "stage=%s | model=%s | operation=%s",
@@ -112,10 +114,11 @@ class OpenAIGateway:
             LOG.info(
                 "OPENAI_RESPONSE | instance_id=%s | scan_id=%s | request_seq=%s | "
                 "stage=%s | model=%s | success=true | input_tokens=%s | "
-                "cached_input_tokens=%s | output_tokens=%s | request_id=%s",
+                "cached_input_tokens=%s | output_tokens=%s | request_id=%s | duration_ms=%s",
                 self.instance_id, self.scan_id, request_seq, stage.value, model,
                 _value(usage.input_tokens), _value(usage.cached_input_tokens),
                 _value(usage.output_tokens), request_id,
+                round((time.monotonic() - started) * 1000),
             )
             return response
         except Exception as exc:
@@ -123,9 +126,9 @@ class OpenAIGateway:
             LOG.info(
                 "OPENAI_RESPONSE | instance_id=%s | scan_id=%s | request_seq=%s | "
                 "stage=%s | model=%s | success=false | input_tokens=unknown | "
-                "cached_input_tokens=unknown | output_tokens=unknown | request_id=%s",
+                "cached_input_tokens=unknown | output_tokens=unknown | request_id=%s | duration_ms=%s",
                 self.instance_id, self.scan_id, request_seq, stage.value, model,
-                _request_id(exc),
+                _request_id(exc), round((time.monotonic() - started) * 1000),
             )
             raise
 
@@ -137,7 +140,7 @@ class OpenAIGateway:
             stage_limit = self.stage_limits[stage]
             if stage_used >= stage_limit:
                 self._block(stage, "STAGE_CALL_LIMIT", stage_used, stage_limit)
-            reason, used, limit = self._reserve_daily()
+            reason, used, limit = self._reserve_daily(stage)
             if reason is not None:
                 self._block(stage, reason, used, limit)
             self._scan_calls += 1
@@ -145,7 +148,7 @@ class OpenAIGateway:
             self._request_seq += 1
             return self._request_seq
 
-    def _reserve_daily(self) -> tuple[str | None, int, int]:
+    def _reserve_daily(self, stage: OpenAIStage) -> tuple[str | None, int, int]:
         today = date.today().isoformat()
         with closing(sqlite3.connect(self.database_path, timeout=30)) as connection:
             connection.execute("BEGIN IMMEDIATE")
@@ -154,8 +157,15 @@ class OpenAIGateway:
                 "FROM openai_request_budget WHERE usage_date=?", (today,),
             ).fetchone()
             calls, input_tokens, output_tokens = (0, 0, 0) if row is None else map(int, row)
+            estimated_reserve = _estimated_input_reserve(stage)
             checks = (
                 (calls >= self.max_calls_per_day, "DAILY_CALL_LIMIT", calls, self.max_calls_per_day),
+                (
+                    input_tokens + estimated_reserve > self.max_input_tokens_per_day,
+                    "ESTIMATED_INPUT_TOKEN_RESERVE",
+                    input_tokens + estimated_reserve,
+                    self.max_input_tokens_per_day,
+                ),
                 (input_tokens >= self.max_input_tokens_per_day, "DAILY_INPUT_TOKEN_LIMIT", input_tokens, self.max_input_tokens_per_day),
                 (output_tokens >= self.max_output_tokens_per_day, "DAILY_OUTPUT_TOKEN_LIMIT", output_tokens, self.max_output_tokens_per_day),
             )
@@ -286,3 +296,14 @@ def _limit(name: str, default: int) -> int:
 
 def _value(value: int | None) -> str:
     return "unknown" if value is None else str(value)
+
+
+def _estimated_input_reserve(stage: OpenAIStage) -> int:
+    mapping = {
+        OpenAIStage.NEWS_AI: ("OPENAI_NEWS_ESTIMATED_INPUT_RESERVE", 5000),
+        OpenAIStage.WEB_RESEARCH: ("OPENAI_WEB_ESTIMATED_INPUT_RESERVE", 20000),
+        OpenAIStage.TRADE_AI: ("OPENAI_TRADE_ESTIMATED_INPUT_RESERVE", 15000),
+        OpenAIStage.LEGACY: ("OPENAI_LEGACY_ESTIMATED_INPUT_RESERVE", 5000),
+    }
+    name, default = mapping[stage]
+    return _limit(name, default)

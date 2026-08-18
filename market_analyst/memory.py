@@ -100,6 +100,62 @@ class AnalysisMemory:
             )
         return review_id
 
+    def record_delivery(
+        self, analysis_id: str, *, attempted: bool, sent: bool,
+        error_type: str | None = None, http_status: int | None = None,
+        sent_at: datetime | None = None,
+    ) -> None:
+        """Persist Telegram delivery separately from the actionable analysis."""
+        with closing(sqlite3.connect(self.database_path)) as connection, connection:
+            updated = connection.execute(
+                """UPDATE analyses SET telegram_attempted=?,telegram_sent=?,
+                telegram_error_type=?,telegram_http_status=?,telegram_sent_at=?
+                WHERE id=?""",
+                (
+                    int(attempted), int(sent), error_type, http_status,
+                    sent_at.isoformat() if sent_at else None, analysis_id,
+                ),
+            ).rowcount
+        if not updated:
+            raise ValueError(f"Unknown analysis id: {analysis_id}")
+
+    def record_signal_pipeline(
+        self, created_at: datetime, pipeline: dict[str, int],
+        quality_counts: dict[str, int],
+    ) -> None:
+        with closing(sqlite3.connect(self.database_path)) as connection, connection:
+            connection.execute(
+                """INSERT INTO signal_pipeline_scans
+                (created_at,deterministic_actionable,ai_selected,trade_ai_approved,
+                telegram_attempted,telegram_sent,telegram_failed,a_plus,a_quality)
+                VALUES(?,?,?,?,?,?,?,?,?)""",
+                (
+                    created_at.isoformat(), pipeline.get("deterministic_actionable", 0),
+                    pipeline.get("ai_selected", 0), pipeline.get("trade_ai_approved", 0),
+                    pipeline.get("telegram_attempted", 0), pipeline.get("telegram_sent", 0),
+                    pipeline.get("telegram_failed", 0), quality_counts.get("A+", 0),
+                    quality_counts.get("A", 0),
+                ),
+            )
+
+    def signal_starvation_status(self, now: datetime) -> dict[str, int | str]:
+        since = (now - timedelta(hours=24)).isoformat()
+        with closing(sqlite3.connect(self.database_path)) as connection:
+            row = connection.execute(
+                """SELECT COUNT(*),COALESCE(SUM(deterministic_actionable),0),
+                COALESCE(SUM(a_plus),0),COALESCE(SUM(a_quality),0),
+                COALESCE(SUM(trade_ai_approved),0),COALESCE(SUM(telegram_sent),0)
+                FROM signal_pipeline_scans WHERE created_at>=?""",
+                (since,),
+            ).fetchone()
+        scans, actionable, a_plus, a_quality, approved, sent = map(int, row)
+        return {
+            "scans": scans, "deterministic_actionable": actionable,
+            "A_plus": a_plus, "A": a_quality, "ai_approved": approved,
+            "telegram_sent": sent,
+            "status": "WARNING" if scans and actionable == 0 else "NORMAL",
+        }
+
     def record_outcome(self, analysis_id: str, outcome: str, r_multiple: float | None = None) -> None:
         if outcome not in {"WIN", "LOSS", "BREAKEVEN", "INVALIDATED", "SKIPPED"}:
             raise ValueError("Unsupported manual outcome.")
@@ -273,6 +329,10 @@ class AnalysisMemory:
                 "web_research_status": "TEXT", "web_research_summary": "TEXT",
                 "web_research_bias": "TEXT", "web_research_confidence": "INTEGER",
                 "web_research_sources_json": "TEXT", "web_researched_at": "TEXT",
+                "telegram_attempted": "INTEGER NOT NULL DEFAULT 0",
+                "telegram_sent": "INTEGER NOT NULL DEFAULT 0",
+                "telegram_error_type": "TEXT", "telegram_http_status": "INTEGER",
+                "telegram_sent_at": "TEXT",
             }
             for name, column_type in ai_columns.items():
                 if name not in columns:
@@ -300,6 +360,18 @@ class AnalysisMemory:
                 web_research_bias TEXT,web_research_confidence INTEGER,
                 web_research_sources_json TEXT,web_researched_at TEXT,
                 FOREIGN KEY(analysis_id) REFERENCES analyses(id))"""
+            )
+            connection.execute(
+                """CREATE TABLE IF NOT EXISTS signal_pipeline_scans (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,created_at TEXT NOT NULL,
+                deterministic_actionable INTEGER NOT NULL,ai_selected INTEGER NOT NULL,
+                trade_ai_approved INTEGER NOT NULL,telegram_attempted INTEGER NOT NULL,
+                telegram_sent INTEGER NOT NULL,telegram_failed INTEGER NOT NULL,
+                a_plus INTEGER NOT NULL,a_quality INTEGER NOT NULL)"""
+            )
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS signal_pipeline_scans_created_at "
+                "ON signal_pipeline_scans(created_at)"
             )
             review_columns = {row[1] for row in connection.execute("PRAGMA table_info(trade_ai_reviews)")}
             for name, column_type in {

@@ -22,7 +22,9 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
 
+from .commodity_store import CommodityCandleStore, IG_CANONICAL_SOURCES
 from .decision import ExecutionQuality
+from .ig_streaming import IGStreamingManager
 from .market_data import MarketDataUnavailable
 from .models import Candle, Timeframe
 
@@ -106,9 +108,9 @@ class IGMarketDataProvider:
     """Authenticated, persistent and closed-candle IG market-data adapter."""
 
     _SOURCE = {
-        Timeframe.WEEKLY: ("DAY", 86400),
+        Timeframe.WEEKLY: ("WEEK", 604800),
         Timeframe.DAILY: ("DAY", 86400),
-        Timeframe.H4: ("HOUR", 3600),
+        Timeframe.H4: ("HOUR_4", 14400),
         Timeframe.H1: ("HOUR", 3600),
         Timeframe.M15: ("MINUTE_15", 900),
         Timeframe.M5: ("MINUTE_5", 300),
@@ -136,6 +138,8 @@ class IGMarketDataProvider:
         self._transport = transport or urlopen
         self._cst = ""
         self._security_token = ""
+        self._lightstreamer_endpoint = ""
+        self._account_id = ""
         self._authenticated = False
         self._markets: dict[str, IGMarket | None] = {}
         self._discovery_failures: dict[str, str] = {}
@@ -149,6 +153,13 @@ class IGMarketDataProvider:
         self._historical_state = _shared_historical_circuit(self.cache_path, account_key)
         self._historical_skip_logs: set[tuple[str, Timeframe]] = set()
         self._historical_symbols_affected: set[str] = set()
+        self._bootstrap_points_planned = 0
+        self._gap_repairs = 0
+        self._sparse_repair_attempted: set[tuple[str, Timeframe, datetime]] = set()
+        self.candle_store = CommodityCandleStore(
+            sqlite_path=self.cache_path.with_name("commodity_candles.sqlite3"),
+        )
+        self.stream = IGStreamingManager(self, self.candle_store)
         self._initialize()
 
     @staticmethod
@@ -156,6 +167,8 @@ class IGMarketDataProvider:
         return {
             "http_requests": 0, "cache_hits": 0, "cache_misses": 0, "reauth": 0,
             "historical_requests": 0, "historical_skips": 0, "historical_403": 0,
+            "canonical_db_hits": 0, "canonical_db_misses": 0,
+            "historical_points_requested": 0, "gap_repairs": 0,
         }
 
     @property
@@ -197,6 +210,20 @@ class IGMarketDataProvider:
     def discovery_failure_reason(self, symbol: str) -> str | None:
         return self._discovery_failures.get(symbol)
 
+    @property
+    def lightstreamer_endpoint(self) -> str:
+        return self._lightstreamer_endpoint
+
+    @property
+    def account_id(self) -> str:
+        return self._account_id
+
+    @property
+    def streaming_password(self) -> str:
+        if not self._cst or not self._security_token:
+            return ""
+        return f"CST-{self._cst}|XST-{self._security_token}"
+
     def startup(self) -> None:
         LOG.info(
             "IG_CONFIG | api_key_present=%s | identifier_present=%s | "
@@ -231,6 +258,21 @@ class IGMarketDataProvider:
                         "IG_MARKET_DISCOVERY | symbol=%s | status=UNAVAILABLE | error_type=%s",
                         symbol, type(exc).__name__,
                     )
+        persistence = self.candle_store.status()
+        LOG.info(
+            "PERSISTENCE_STATUS | backend=%s | persistent=%s | commodity_candles=%s | reason=%s",
+            persistence.backend, str(persistence.persistent).lower(),
+            persistence.candle_count, persistence.reason,
+        )
+        LOG.info(
+            "IG_STREAM_CONFIG | enabled=%s | symbols=5 | database_backend=%s | "
+            "bootstrap_points_per_tf=%s | bootstrap_max_points=%s",
+            str(self.stream.enabled).lower(), persistence.backend,
+            _env_int("IG_COMMODITY_BOOTSTRAP_POINTS_PER_TF", 260),
+            _env_int("IG_COMMODITY_BOOTSTRAP_MAX_POINTS", 8000),
+        )
+        if authenticated:
+            self.stream.start()
 
     def authenticate(self, *, force: bool = False) -> bool:
         if self._authenticated and not force:
@@ -251,11 +293,16 @@ class IGMarketDataProvider:
             },
         )
         try:
-            response, _ = self._perform(request)
+            response, session_payload = self._perform(request)
             headers = response.headers
             self._cst = str(headers.get("CST", ""))
             self._security_token = str(headers.get("X-SECURITY-TOKEN", ""))
             self._authenticated = bool(self._cst and self._security_token)
+            self._lightstreamer_endpoint = str(session_payload.get("lightstreamerEndpoint") or "")
+            self._account_id = str(
+                session_payload.get("currentAccountId")
+                or session_payload.get("accountId") or self.identifier
+            )
             LOG.info(
                 "IG_AUTH_HTTP | status=%s | success=%s",
                 response.status, str(self._authenticated).lower(),
@@ -267,6 +314,7 @@ class IGMarketDataProvider:
             provider_code, provider_message = _http_error_fields(exc)
             self._authenticated = False
             self._cst = self._security_token = ""
+            self._lightstreamer_endpoint = self._account_id = ""
             self._auth_failure_reason = "HTTP_ERROR"
             secrets = (self.api_key, self.identifier, self.password, self._cst, self._security_token)
             self._auth_provider_code = _safe_diagnostic(provider_code, secrets)
@@ -275,6 +323,7 @@ class IGMarketDataProvider:
         except Exception as exc:
             self._authenticated = False
             self._cst = self._security_token = ""
+            self._lightstreamer_endpoint = self._account_id = ""
             self._auth_failure_reason = "AUTHENTICATION_FAILED"
             self._auth_provider_message = type(exc).__name__
             LOG.warning("IG_AUTH_HTTP | status=unavailable | success=false")
@@ -346,15 +395,35 @@ class IGMarketDataProvider:
         self, symbol: str, timeframe: Timeframe, limit: int,
         *, minimum_refresh_seconds: int | None = None,
     ) -> Sequence[Candle]:
+        canonical = self.candle_store.completed_candles(
+            symbol, timeframe, limit, sources=IG_CANONICAL_SOURCES,
+        )
+        if timeframe in {Timeframe.DAILY, Timeframe.WEEKLY} and len(canonical) >= limit:
+            canonical = self._maintain_sparse_close(symbol, timeframe, limit, canonical)
+        if len(canonical) >= limit and _canonical_is_fresh(canonical[-1], timeframe):
+            self._metrics["canonical_db_hits"] += 1
+            LOG.info(
+                "COMMODITY_DATA_ROUTE | symbol=%s | timeframe=%s | "
+                "source=IG_CANONICAL | rows=%s | fresh=true",
+                symbol, timeframe.value, len(canonical),
+            )
+            return canonical[-limit:]
+        self._metrics["canonical_db_misses"] += 1
         cached = self.cached_candles(
             symbol, timeframe, limit, allow_stale=False,
             minimum_refresh_seconds=minimum_refresh_seconds,
         )
         if cached is not None:
+            self.candle_store.upsert(symbol, timeframe, cached, source="IG_REST")
             return cached
         # The account allowance circuit is checked before discovery/auth so a
         # historical candle request can move straight to the router fallback.
         if not self._historical_network_permitted(symbol, timeframe):
+            event = "IG_GAP_REPAIR_DEFERRED" if canonical else "IG_BOOTSTRAP_DEFERRED"
+            LOG.info(
+                "%s | symbol=%s | timeframe=%s | reason=HISTORICAL_CIRCUIT_OPEN",
+                event, symbol, timeframe.value,
+            )
             raise IGUnavailable(
                 f"IG_HISTORICAL_UNAVAILABLE | symbol={symbol} | timeframe={timeframe.value} "
                 "| reason=ACCOUNT_HISTORICAL_ALLOWANCE_EXCEEDED",
@@ -377,9 +446,54 @@ class IGMarketDataProvider:
             self._log_price_error(symbol, None, timeframe, self._SOURCE[timeframe][0], exc)
             raise exc
         resolution, seconds = self._SOURCE[timeframe]
-        source_limit = _source_limit(timeframe, limit)
+        existing = len(canonical)
+        target = min(limit, _env_int("IG_COMMODITY_BOOTSTRAP_POINTS_PER_TF", 260))
+        source_limit = max(1, min(limit + 2, max(0, target - existing) + 2))
+        is_gap_repair = False
+        if timeframe == Timeframe.M5 and canonical:
+            expected = _latest_completed_boundary(datetime.now(UTC), 300)
+            latest = canonical[-1].timestamp.astimezone(UTC)
+            missing = max(0, int((expected - latest).total_seconds() // 300) - 1)
+            dealing_status = self.stream.dealing_status(symbol)
+            market_open = bool(
+                dealing_status
+                and dealing_status.get("price_connected")
+                and dealing_status.get("market_active")
+            )
+            if missing and market_open:
+                is_gap_repair = True
+                source_limit = min(source_limit, missing + 2)
+                self._metrics["gap_repairs"] += 1
+                LOG.info(
+                    "IG_STREAM_GAP | symbol=%s | from=%s | to=%s | missing_bars=%s",
+                    symbol, (latest + timedelta(minutes=5)).isoformat(),
+                    expected.isoformat(), missing,
+                )
+                LOG.info(
+                    "IG_GAP_REPAIR | symbol=%s | timeframe=M5 | from=%s | to=%s | "
+                    "missing_bars=%s | points_requested=%s",
+                    symbol, (latest + timedelta(minutes=5)).isoformat(),
+                    expected.isoformat(), missing, source_limit,
+                )
+        if not self._bootstrap_network_permitted(source_limit, gap_repair=is_gap_repair):
+            LOG.info(
+                "IG_BOOTSTRAP_DEFERRED | symbol=%s | timeframe=%s | reason=BOOTSTRAP_BUDGET",
+                symbol, timeframe.value,
+            )
+            raise IGUnavailable(
+                "IG_HISTORICAL_UNAVAILABLE | reason=BOOTSTRAP_BUDGET",
+                category="IG_HISTORICAL_UNAVAILABLE",
+            )
         try:
             self._metrics["historical_requests"] += 1
+            self._metrics["historical_points_requested"] += source_limit
+            if not is_gap_repair:
+                self._bootstrap_points_planned += source_limit
+            LOG.info(
+                "IG_RESOLUTION_ROUTE | symbol=%s | timeframe=%s | "
+                "requested_resolution=%s | actual_resolution=%s | direct=true",
+                symbol, timeframe.value, resolution, resolution,
+            )
             payload = self._request(
                 "GET", f"/prices/{quote(market.ig_epic, safe='')}/{resolution}/{source_limit}",
                 version="2",
@@ -392,14 +506,6 @@ class IGMarketDataProvider:
             self._log_price_error(symbol, market, timeframe, resolution, exc)
             raise
         candles = _parse_prices(payload.get("prices", ()), seconds, datetime.now(UTC))
-        if timeframe == Timeframe.WEEKLY:
-            if len(candles) >= limit:
-                self._write_candles(symbol, Timeframe.DAILY, limit, candles[-limit:], minimum_refresh_seconds)
-            candles = _aggregate_calendar_weeks(candles, datetime.now(UTC))
-        elif timeframe == Timeframe.H4:
-            if len(candles) >= limit:
-                self._write_candles(symbol, Timeframe.H1, limit, candles[-limit:], minimum_refresh_seconds)
-            candles = _aggregate_fixed(candles, 4)
         candles = tuple(candles[-limit:])
         if not candles:
             exc = IGUnavailable(
@@ -410,6 +516,7 @@ class IGMarketDataProvider:
             self._log_price_error(symbol, market, timeframe, resolution, exc)
             raise exc
         self._write_candles(symbol, timeframe, limit, candles, minimum_refresh_seconds)
+        self.candle_store.upsert(symbol, timeframe, candles, source="IG_REST")
         self._recover_historical_circuit()
         LOG.info(
             "IG_CANDLES | symbol=%s | timeframe=%s | epic=%s | rows=%s | "
@@ -419,10 +526,82 @@ class IGMarketDataProvider:
         )
         return candles
 
+    def _maintain_sparse_close(
+        self, symbol: str, timeframe: Timeframe, limit: int,
+        canonical: Sequence[Candle], *, now: datetime | None = None,
+    ) -> Sequence[Candle]:
+        """Repair a newly expected D1/W1 close without repeating a full bootstrap."""
+        now = (now or datetime.now(UTC)).astimezone(UTC)
+        expected = _expected_sparse_close_boundary(timeframe, now)
+        latest = canonical[-1].timestamp.astimezone(UTC)
+        if latest >= expected:
+            return canonical
+        key = (symbol, timeframe, expected)
+        if key in self._sparse_repair_attempted:
+            return canonical
+        if not self._historical_network_permitted(symbol, timeframe):
+            LOG.info(
+                "IG_SPARSE_CLOSE_REPAIR_DEFERRED | symbol=%s | timeframe=%s | "
+                "reason=HISTORICAL_CIRCUIT_OPEN",
+                symbol, timeframe.value,
+            )
+            return canonical
+        resolution, seconds = self._SOURCE[timeframe]
+        missing_intervals = max(1, int((expected - latest).total_seconds() // seconds))
+        points_requested = min(
+            max(1, _env_int("IG_SPARSE_CLOSE_REPAIR_MAX_POINTS", 3)),
+            missing_intervals,
+        )
+        if not self._bootstrap_network_permitted(points_requested, gap_repair=True):
+            LOG.info(
+                "IG_SPARSE_CLOSE_REPAIR_DEFERRED | symbol=%s | timeframe=%s | "
+                "reason=HISTORICAL_RESERVE",
+                symbol, timeframe.value,
+            )
+            return canonical
+        market = self.discover_market(symbol)
+        if market is None:
+            return canonical
+        self._sparse_repair_attempted.add(key)
+        LOG.info(
+            "IG_SPARSE_CLOSE_REPAIR | symbol=%s | timeframe=%s | points_requested=%s | "
+            "reason=EXPECTED_COMPLETED_BOUNDARY_ADVANCED",
+            symbol, timeframe.value, points_requested,
+        )
+        try:
+            self._metrics["historical_requests"] += 1
+            self._metrics["historical_points_requested"] += points_requested
+            payload = self._request(
+                "GET",
+                f"/prices/{quote(market.ig_epic, safe='')}/{resolution}/{points_requested}",
+                version="2",
+            )
+        except IGUnavailable as exc:
+            if _is_historical_allowance_error(exc.error_code):
+                self._metrics["historical_403"] += 1
+                self._historical_symbols_affected.add(symbol)
+                self._open_historical_circuit()
+            self._log_price_error(symbol, market, timeframe, resolution, exc)
+            return canonical
+        repaired = _parse_prices(payload.get("prices", ()), seconds, now)
+        if repaired:
+            self.candle_store.upsert(symbol, timeframe, repaired, source="IG_REST")
+            self._recover_historical_circuit()
+            return self.candle_store.completed_candles(
+                symbol, timeframe, limit, sources=IG_CANONICAL_SOURCES,
+            )
+        return canonical
+
     def cached_candles(
         self, symbol: str, timeframe: Timeframe, limit: int, *, allow_stale: bool = False,
         minimum_refresh_seconds: int | None = None,
     ) -> Sequence[Candle] | None:
+        canonical = self.candle_store.completed_candles(
+            symbol, timeframe, limit, sources=IG_CANONICAL_SOURCES,
+        )
+        if len(canonical) >= limit and (allow_stale or _canonical_is_fresh(canonical[-1], timeframe)):
+            self._metrics["canonical_db_hits"] += 1
+            return canonical[-limit:]
         with closing(sqlite3.connect(self.cache_path)) as connection:
             row = connection.execute(
                 "SELECT fetched_at,payload FROM ig_candle_cache WHERE symbol=? AND timeframe=? AND candle_limit=?",
@@ -460,6 +639,36 @@ class IGMarketDataProvider:
         ages = [(now - series.latest.timestamp).total_seconds() for series in snapshot.series.values()]
         fresh = bool(ages) and min(ages) <= 3600
         notes: list[str] = []
+        dealing_status = self.stream.dealing_status(snapshot.symbol)
+        if (
+            dealing_status
+            and dealing_status.get("price_connected")
+            and dealing_status.get("dealing_flag") != "UNKNOWN"
+            and not dealing_status.get("new_entry_allowed")
+        ):
+            return _dlg_blocked_execution(
+                snapshot, fresh, str(dealing_status.get("dealing_flag")),
+            )
+        stream_quote = self.stream.reference(snapshot.symbol, now=now)
+        if stream_quote is not None:
+            bid = float(stream_quote["bid"])
+            ask = float(stream_quote["offer"])
+            midpoint = float(stream_quote["mid"])
+            spread = ask - bid
+            spread_bps = spread / midpoint * 10_000
+            maximum = float(os.getenv("MAX_SPREAD_BPS", "8"))
+            spread_ok = spread_bps <= maximum
+            LOG.info(
+                "IG_STREAM_REFERENCE | symbol=%s | bid=%s | offer=%s | mid=%s | age_seconds=%s",
+                snapshot.symbol, bid, ask, midpoint, stream_quote["age_seconds"],
+            )
+            return ExecutionQuality(
+                min(100, round(60 + (20 if fresh else 0) + (20 if spread_ok else 0))),
+                spread_ok, fresh, tuple(notes), midpoint,
+                "IG streaming canlı bid/ask orta fiyatı", bid, ask, spread_bps,
+                "ig_stream", spread, stream_quote["timestamp"], None,
+                bool(stream_quote.get("new_entry_allowed")),
+            )
         if not allow_http:
             return _candle_execution(snapshot, fresh, "IG")
         market = self.discover_market(snapshot.symbol)
@@ -518,11 +727,42 @@ class IGMarketDataProvider:
         self._historical_symbols_affected = set()
 
     def scan_metrics(self) -> Mapping[str, object]:
+        stream_summary = self.stream.summary()
         return {
             **self._metrics,
             "historical_symbols_affected": tuple(sorted(self._historical_symbols_affected)),
             **self.historical_status(),
+            "ig_stream_ticks": stream_summary["ticks_received"],
+            "ig_stream_subscriptions": stream_summary["subscriptions"],
+            "ig_stream_connected": stream_summary["connected"],
+            "ig_stream_reconnects": stream_summary["reconnects"],
+            "ig_stream_stale_symbols": stream_summary["stale_symbols"],
         }
+
+    def stream_statuses(self):
+        return self.stream.statuses()
+
+    def canonical_warmup_status(self):
+        target = _env_int("IG_COMMODITY_BOOTSTRAP_POINTS_PER_TF", 260)
+        symbols = tuple(IG_SEARCH_ALIASES)
+        timeframes = tuple(self._SOURCE)
+        all_coverage = self.candle_store.coverage(
+            symbols, timeframes, sources=IG_CANONICAL_SOURCES,
+        )
+        result = []
+        for symbol in symbols:
+            coverage = {
+                timeframe: all_coverage[(symbol, timeframe)]
+                for timeframe in timeframes
+            }
+            result.append({
+                "symbol": symbol, "target": target, "coverage": coverage,
+                "ready": all(value >= target for value in coverage.values()),
+            })
+        return tuple(result)
+
+    def shutdown(self) -> None:
+        self.stream.stop()
 
     def historical_status(self) -> Mapping[str, object]:
         with self._historical_state.lock:
@@ -551,6 +791,22 @@ class IGMarketDataProvider:
                 return False
             self._historical_recovery_probe_used = True
             return True
+
+    def _bootstrap_network_permitted(self, planned_points: int, *, gap_repair: bool = False) -> bool:
+        maximum = _env_int("IG_COMMODITY_BOOTSTRAP_MAX_POINTS", 8000)
+        reserve = _env_int("IG_HISTORICAL_RESERVE_POINTS", 1500)
+        allowance_raw = os.getenv("IG_HISTORICAL_ALLOWANCE_REMAINING", "").strip()
+        allowance = int(allowance_raw) if allowance_raw.isdigit() else None
+        allowed = planned_points if gap_repair else maximum - self._bootstrap_points_planned
+        if allowance is not None:
+            allowed = min(allowed, max(0, allowance - reserve))
+        LOG.info(
+            "IG_BOOTSTRAP_BUDGET | planned_points=%s | allowance_remaining=%s | "
+            "reserve_points=%s | allowed_points=%s",
+            (self._bootstrap_points_planned if gap_repair else self._bootstrap_points_planned + planned_points),
+            allowance if allowance is not None else "unknown", reserve, max(0, allowed),
+        )
+        return planned_points <= max(0, allowed)
 
     def _open_historical_circuit(self) -> None:
         seconds = max(1, int(os.getenv("IG_HISTORICAL_CIRCUIT_SECONDS", "1800")))
@@ -732,11 +988,44 @@ def _select_market(symbol: str, alias: str, markets: object) -> Mapping[str, obj
 
 
 def _source_limit(timeframe: Timeframe, limit: int) -> int:
-    if timeframe == Timeframe.WEEKLY:
-        return max(limit * 7 + 14, limit)
-    if timeframe == Timeframe.H4:
-        return max(limit * 4 + 8, limit)
     return limit + 2
+
+
+def _canonical_is_fresh(candle: Candle, timeframe: Timeframe) -> bool:
+    now = datetime.now(UTC)
+    maximum_age = {
+        Timeframe.M5: 600,
+        Timeframe.M15: 1800,
+        Timeframe.H1: 7200,
+        Timeframe.H4: 28800,
+        Timeframe.DAILY: 259200,
+        Timeframe.WEEKLY: 1209600,
+    }[timeframe]
+    return timedelta(0) <= now - candle.timestamp.astimezone(UTC) <= timedelta(seconds=maximum_age)
+
+
+def _latest_completed_boundary(now: datetime, seconds: int) -> datetime:
+    epoch = int(now.astimezone(UTC).timestamp())
+    return datetime.fromtimestamp(epoch - epoch % seconds - seconds, tz=UTC)
+
+
+def _expected_sparse_close_boundary(timeframe: Timeframe, now: datetime) -> datetime:
+    """Return a conservative UTC trigger; IG REST remains the bar authority."""
+    now = now.astimezone(UTC)
+    if timeframe == Timeframe.WEEKLY:
+        current_week = (now - timedelta(days=now.weekday())).date()
+        return datetime.combine(current_week - timedelta(days=7), datetime.min.time(), tzinfo=UTC)
+    candidate = now.date() - timedelta(days=1)
+    while candidate.weekday() >= 5:
+        candidate -= timedelta(days=1)
+    return datetime.combine(candidate, datetime.min.time(), tzinfo=UTC)
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        return max(0, int(os.getenv(name, str(default))))
+    except ValueError:
+        return default
 
 
 def _parse_prices(prices: object, duration_seconds: int, now: datetime) -> tuple[Candle, ...]:
@@ -841,6 +1130,16 @@ def _market_closed_execution(snapshot, fresh: bool, provider: str) -> ExecutionQ
         ("IG piyasası kapalı; canlı ve uygulanabilir bir giriş fiyatı doğrulanamadı.",),
         base.reference_price, base.reference_price_source,
         provider=provider, market_open=False,
+    )
+
+
+def _dlg_blocked_execution(snapshot, fresh: bool, dealing_flag: str) -> ExecutionQuality:
+    base = _candle_execution(snapshot, fresh, "ig_stream")
+    return ExecutionQuality(
+        30, False, fresh,
+        (f"IG dealing durumu {dealing_flag}; yeni işlem girişi güvenli biçimde engellendi.",),
+        base.reference_price, base.reference_price_source,
+        provider="ig_stream", market_open=False,
     )
 
 

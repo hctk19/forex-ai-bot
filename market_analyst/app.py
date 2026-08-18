@@ -61,6 +61,9 @@ _RUNTIME_LOGGED = False
 _RUNTIME_LOG_LOCK = threading.Lock()
 _SCAN_SINGLE_FLIGHT = threading.Lock()
 _SCAN_IDS = itertools.count(1)
+_TELEGRAM_DELIVERY_META: dict[str, object] = {
+    "http_status": None, "error_type": "UNAVAILABLE",
+}
 
 
 def main() -> None:
@@ -76,15 +79,19 @@ def main() -> None:
     # ``python main.py`` wiring explicit and prevents an unused provider from
     # being authenticated while another instance performs the scan.
     provider.startup()
-    while True:
-        cycle_started = time.monotonic()
-        scan_once(provider=provider)
-        elapsed = time.monotonic() - cycle_started
-        if once:
-            return
-        wait_seconds = _next_scan_wait(interval, elapsed)
-        LOG.info("NEXT_SCAN | wait_seconds=%.2f | cadence_seconds=%s", wait_seconds, interval)
-        _sleep("SCAN_INTERVAL", wait_seconds)
+    try:
+        while True:
+            cycle_started = time.monotonic()
+            scan_once(provider=provider)
+            elapsed = time.monotonic() - cycle_started
+            if once:
+                return
+            wait_seconds = _next_scan_wait(interval, elapsed)
+            LOG.info("NEXT_SCAN | wait_seconds=%.2f | cadence_seconds=%s", wait_seconds, interval)
+            _sleep("SCAN_INTERVAL", wait_seconds)
+    finally:
+        if hasattr(provider, "shutdown"):
+            provider.shutdown()
 
 
 def _state_database_path() -> Path:
@@ -344,9 +351,23 @@ def _scan_once_impl(
                                 trend_trace["required_alignment"],
                                 trend_trace["actual_alignment"],
                             )
+                if raw_direction in {"BUY", "SELL"}:
+                    audit = _candidate_gate_audit(diagnostic["blocked_at"])
+                    LOG.debug(
+                        "CANDIDATE_GATE_AUDIT | symbol=%s | direction=%s | confidence=%s | "
+                        "quality=%s | trend=%s | structure=%s | volatility=%s | "
+                        "price_action=%s | correlation=%s | execution=%s | stop=%s | "
+                        "targets=%s | min_rr=%s | first_blocker=%s",
+                        profile.symbol, raw_direction, analysis.confidence,
+                        analysis.setup_quality.value, audit["trend"], audit["structure"],
+                        audit["volatility"], audit["price_action"], audit["correlation"],
+                        audit["execution"], audit["stop"], audit["targets"],
+                        audit["min_rr"], diagnostic["blocked_at"],
+                    )
             pending_analyses.append({
                 "profile": profile, "analysis": analysis,
                 "news_macro": news_macro, "now": now,
+                "raw_direction": raw_direction, "diagnostic": diagnostic,
             })
         except MarketDataUnavailable as exc:
             counts["DATA_UNAVAILABLE"] += 1
@@ -365,11 +386,23 @@ def _scan_once_impl(
                     pass
             if analysis_started is not None:
                 analysis_seconds += time.monotonic() - analysis_started
-    _finalize_pending_analyses(
+    signal_pipeline = _finalize_pending_analyses(
         pending_analyses, reviewer=reviewer, researcher=researcher,
         ai_required=ai_required, web_required=web_required,
         memory=memory, cooldown=cooldown, counts=counts,
         quality_counts=quality_counts,
+    )
+    _log_signal_funnel(pending_analyses, candidate_blockers, quality_counts)
+    _log_near_misses(pending_analyses)
+    memory.record_signal_pipeline(scan_started_at, signal_pipeline, quality_counts)
+    starvation = memory.signal_starvation_status(scan_started_at)
+    LOG.info(
+        "SIGNAL_STARVATION_STATUS | window=24h | scans=%s | "
+        "deterministic_actionable=%s | A_plus=%s | A=%s | ai_approved=%s | "
+        "telegram_sent=%s | status=%s",
+        starvation["scans"], starvation["deterministic_actionable"],
+        starvation["A_plus"], starvation["A"], starvation["ai_approved"],
+        starvation["telegram_sent"], starvation["status"],
     )
     LOG.info("SCAN_STAGE | stage=twelvedata | seconds=%.4f", twelvedata_seconds)
     LOG.info("SCAN_STAGE | stage=analysis | seconds=%.4f", analysis_seconds)
@@ -432,7 +465,7 @@ def _scan_once_impl(
 def _finalize_pending_analyses(
     pending, *, reviewer, researcher, ai_required: bool, web_required: bool,
     memory, cooldown, counts, quality_counts,
-) -> None:
+) -> dict[str, int]:
     """Select at most one deterministic A/A+ candidate for costly AI stages."""
     candidates = [
         item for item in pending
@@ -440,6 +473,11 @@ def _finalize_pending_analyses(
         and item["analysis"].setup_quality in {SetupQuality.A, SetupQuality.A_PLUS}
     ]
     selected = _select_ai_review_candidate(candidates)
+    pipeline = {
+        "deterministic_actionable": len(candidates), "ai_selected": int(selected is not None),
+        "web_passed": 0, "trade_ai_approved": 0,
+        "telegram_attempted": 0, "telegram_sent": 0, "telegram_failed": 0,
+    }
     for item in pending:
         profile = item["profile"]
         analysis = item["analysis"]
@@ -470,6 +508,8 @@ def _finalize_pending_analyses(
                         analysis, "WEB_RESEARCH_UNAVAILABLE",
                     )
                 else:
+                    if web_research is None or web_research.status != TradeWebResearchStatus.UNAVAILABLE:
+                        pipeline["web_passed"] += 1
                     reviewed_candidate = analysis
                     review_result = reviewer.review_candidate(analysis)
                     review = review_result.review
@@ -498,6 +538,7 @@ def _finalize_pending_analyses(
             }))
             if analysis.decision.value not in {"BUY", "SELL"}:
                 continue
+            pipeline["trade_ai_approved"] += 1
             cooldown_status = cooldown.status(profile.symbol, now=now)
             if not cooldown_status.allowed:
                 counts["COOLDOWN"] += 1
@@ -519,15 +560,53 @@ def _finalize_pending_analyses(
                     final_decision=analysis.decision.value,
                 )
             memory.register_pending_signal(analysis_id, analysis)
+            telegram_enabled = os.getenv("V2_TELEGRAM_ENABLED", "false").lower() == "true"
+            if telegram_enabled:
+                pipeline["telegram_attempted"] += 1
+                LOG.info(
+                    "TELEGRAM_SEND_ATTEMPT | symbol=%s | decision=%s | quality=%s | "
+                    "confidence=%s | signal_id=%s",
+                    profile.symbol, analysis.decision.value, analysis.setup_quality.value,
+                    analysis.confidence, analysis_id,
+                )
+            _TELEGRAM_DELIVERY_META.update(http_status=None, error_type="UNAVAILABLE")
             delivered = _notify(
                 render_telegram_analysis(analysis), symbol=profile.symbol,
                 decision=analysis.decision.value, confidence=analysis.confidence,
             )
+            if hasattr(memory, "record_delivery"):
+                memory.record_delivery(
+                    analysis_id, attempted=telegram_enabled, sent=delivered,
+                    error_type=None if delivered else str(_TELEGRAM_DELIVERY_META.get("error_type") or "DELIVERY_NOT_CONFIRMED") if telegram_enabled else "DISABLED",
+                    http_status=_TELEGRAM_DELIVERY_META.get("http_status"),
+                    sent_at=datetime.now(UTC) if delivered else None,
+                )
             if delivered:
+                pipeline["telegram_sent"] += 1
                 cooldown.mark_sent(profile.symbol, analysis.decision.value, now=now)
+            elif telegram_enabled:
+                pipeline["telegram_failed"] += 1
+            if telegram_enabled:
+                LOG.info(
+                    "TELEGRAM_SEND_RESULT | symbol=%s | signal_id=%s | success=%s | "
+                    "http_status=%s | error_type=%s",
+                    profile.symbol, analysis_id, str(delivered).lower(),
+                    _TELEGRAM_DELIVERY_META.get("http_status") or "unknown",
+                    "none" if delivered else _TELEGRAM_DELIVERY_META.get("error_type") or "DELIVERY_NOT_CONFIRMED",
+                )
         except Exception as exc:
             counts["ERROR"] += 1
             LOG.exception("scan_finalize_error symbol=%s error=%s", profile.symbol, exc)
+    LOG.info(
+        "SIGNAL_PIPELINE | deterministic_actionable=%s | ai_selected=%s | "
+        "web_passed=%s | trade_ai_approved=%s | telegram_attempted=%s | "
+        "telegram_sent=%s | telegram_failed=%s",
+        pipeline["deterministic_actionable"], pipeline["ai_selected"],
+        pipeline["web_passed"], pipeline["trade_ai_approved"],
+        pipeline["telegram_attempted"], pipeline["telegram_sent"],
+        pipeline["telegram_failed"],
+    )
+    return pipeline
 
 
 def _select_ai_review_candidate(candidates):
@@ -543,6 +622,104 @@ def _select_ai_review_candidate(candidates):
         return (-quality, -analysis.confidence, -actual_rr, analysis.asset)
 
     return sorted(candidates, key=selection_key)[0]
+
+
+def _candidate_gate_audit(first_blocker: str) -> dict[str, str]:
+    """Describe only gates known to have run before the recorded first blocker."""
+    gate_order = (
+        ("NO_DIRECTION", None),
+        ("TREND_ALIGNMENT", "trend"),
+        ("QUALITY_THRESHOLD", None),
+        ("SESSION_GATE", None),
+        ("FRESHNESS_GATE", None),
+        ("STRUCTURE_GATE", "structure"),
+        ("VOLATILITY_GATE", "volatility"),
+        ("CHASE_GATE", "price_action"),
+        ("OTHER", "correlation"),
+        ("EXECUTION_GATE", "execution"),
+        ("TRADE_PLAN", None),
+        ("STOP_VALIDATION", "stop"),
+        ("TARGET_VALIDATION", "targets"),
+        ("MIN_RR", "min_rr"),
+    )
+    result = {
+        name: "NOT_EVALUATED" for name in (
+            "trend", "structure", "volatility", "price_action", "correlation",
+            "execution", "stop", "targets", "min_rr",
+        )
+    }
+    blocker_index = next(
+        (index for index, (blocker, _) in enumerate(gate_order) if blocker == first_blocker),
+        None,
+    )
+    if blocker_index is None:
+        return result
+    for _, field in gate_order[:blocker_index]:
+        if field is not None:
+            result[field] = "PASS"
+    blocker_field = gate_order[blocker_index][1]
+    if blocker_field is not None:
+        result[blocker_field] = "BLOCK"
+    return result
+
+
+def _log_signal_funnel(pending, blockers, quality_counts) -> None:
+    raw_buy = sum(item.get("raw_direction") == "BUY" for item in pending)
+    raw_sell = sum(item.get("raw_direction") == "SELL" for item in pending)
+    raw = raw_buy + raw_sell
+    trend_pass = max(0, raw - blockers.get("TREND_ALIGNMENT", 0))
+    structure_pass = max(0, trend_pass - blockers.get("STRUCTURE_GATE", 0))
+    volatility_pass = max(0, structure_pass - blockers.get("VOLATILITY_GATE", 0))
+    price_action_pass = max(0, volatility_pass - blockers.get("CHASE_GATE", 0))
+    execution_pass = max(0, price_action_pass - blockers.get("EXECUTION_GATE", 0))
+    stop_pass = max(0, execution_pass - blockers.get("STOP_VALIDATION", 0))
+    target_pass = max(0, stop_pass - blockers.get("TARGET_VALIDATION", 0))
+    rr_pass = max(0, target_pass - blockers.get("MIN_RR", 0))
+    actionable = sum(
+        item["analysis"].decision in {Decision.BUY, Decision.SELL}
+        and item["analysis"].setup_quality in {SetupQuality.A, SetupQuality.A_PLUS}
+        for item in pending
+    )
+    LOG.info(
+        "SIGNAL_FUNNEL | assets=%s | raw_buy=%s | raw_sell=%s | no_direction=%s | "
+        "trend_pass=%s | structure_pass=%s | volatility_pass=%s | "
+        "price_action_pass=%s | correlation_pass=%s | execution_pass=%s | "
+        "stop_pass=%s | target_pass=%s | rr_pass=%s | quality_A_plus=%s | "
+        "quality_A=%s | quality_B=%s | deterministic_actionable=%s",
+        len(pending), raw_buy, raw_sell, blockers.get("NO_DIRECTION", 0),
+        trend_pass, structure_pass, volatility_pass, price_action_pass,
+        "unknown", execution_pass, stop_pass, target_pass, rr_pass,
+        quality_counts.get("A+", 0), quality_counts.get("A", 0),
+        quality_counts.get("B", 0), actionable,
+    )
+
+
+def _log_near_misses(pending) -> None:
+    candidates = []
+    quality_rank = {SetupQuality.A_PLUS: 3, SetupQuality.A: 2, SetupQuality.B: 1}
+    for item in pending:
+        direction = item.get("raw_direction")
+        analysis = item["analysis"]
+        diagnostic = item.get("diagnostic")
+        if direction not in {"BUY", "SELL"} or diagnostic is None:
+            continue
+        validation = analysis.trade_plan_validation
+        rr_values = tuple(validation.tp_rr_values) if validation and validation.is_valid else ()
+        actual_rr = max(rr_values, default=0.0)
+        candidates.append((
+            -quality_rank.get(analysis.setup_quality, 0),
+            -analysis.confidence, -actual_rr, analysis.asset, item,
+        ))
+    for rank, candidate in enumerate(sorted(candidates)[:5], start=1):
+        item = candidate[-1]
+        analysis = item["analysis"]
+        diagnostic = item["diagnostic"]
+        LOG.info(
+            "SIGNAL_NEAR_MISS | rank=%s | symbol=%s | direction=%s | "
+            "confidence=%s | quality=%s | first_blocker=%s | failed_gate_count=%s",
+            rank, analysis.asset, item["raw_direction"], analysis.confidence,
+            analysis.setup_quality.value, diagnostic["blocked_at"], "unknown",
+        )
 
 
 def _sleep(reason: str, seconds: float) -> None:
@@ -1106,6 +1283,30 @@ def _apply_data_freshness_gate(
 def _log_market_data_summary(
     provider, *, instance_id: str | None = None, scan_id: int | None = None,
 ) -> None:
+    if hasattr(provider, "stream_statuses"):
+        for status in provider.stream_statuses():
+            LOG.info(
+                "IG_STREAM_STATUS | symbol=%s | price_connected=%s | chart_connected=%s | "
+                "last_price_age_seconds=%s | last_completed_m5_age_seconds=%s | "
+                "dealing_flag=%s | delayed_price=%s",
+                status["symbol"], str(bool(status["price_connected"])).lower(),
+                str(bool(status["chart_connected"])).lower(),
+                status["last_price_age_seconds"] if status["last_price_age_seconds"] is not None else "unknown",
+                status["last_completed_m5_age_seconds"] if status["last_completed_m5_age_seconds"] is not None else "unknown",
+                status["dealing_flag"], str(bool(status["delayed_price"])).lower(),
+            )
+    if hasattr(provider, "canonical_warmup_status"):
+        for status in provider.canonical_warmup_status():
+            coverage = status["coverage"]
+            target = status["target"]
+            LOG.info(
+                "IG_CANONICAL_WARMUP | symbol=%s | M5=%s/%s | M15=%s/%s | H1=%s/%s | "
+                "H4=%s/%s | D1=%s/%s | W1=%s/%s | ready=%s",
+                status["symbol"], coverage[Timeframe.M5], target,
+                coverage[Timeframe.M15], target, coverage[Timeframe.H1], target,
+                coverage[Timeframe.H4], target, coverage[Timeframe.DAILY], target,
+                coverage[Timeframe.WEEKLY], target, str(bool(status["ready"])).lower(),
+            )
     if hasattr(provider, "commodity_data_status"):
         for status in provider.commodity_data_status():
             tf = status["timeframes"]
@@ -1181,6 +1382,23 @@ def _log_market_data_summary(
             ",".join(affected) if affected else "none",
             instance_id or _RUNTIME_INSTANCE_ID,
             scan_id if scan_id is not None else "unavailable",
+        )
+        LOG.info(
+            "IG_STREAM_SUMMARY | subscriptions=%s | connected=%s | ticks_received=%s | "
+            "reconnects=%s | stale_symbols=%s",
+            metrics.get("ig_stream_subscriptions", 0), metrics.get("ig_stream_connected", 0),
+            metrics.get("ig_stream_ticks", 0), metrics.get("ig_stream_reconnects", 0),
+            metrics.get("ig_stream_stale_symbols", 0),
+        )
+        LOG.info(
+            "COMMODITY_PROVIDER_PERF | ig_stream_ticks=%s | canonical_db_hits=%s | "
+            "ig_historical_requests=%s | ig_historical_points_requested=%s | "
+            "ig_gap_repairs=%s | td_requests=%s | yf_requests=%s | legacy_fallbacks=%s",
+            metrics.get("ig_stream_ticks", 0), metrics.get("ig_canonical_db_hits", 0),
+            metrics.get("ig_historical_requests", 0),
+            metrics.get("ig_historical_points_requested", 0), metrics.get("ig_gap_repairs", 0),
+            metrics.get("http_requests", 0), metrics.get("yfinance_downloads", 0),
+            metrics.get("ig_fallback_twelvedata", 0) + metrics.get("ig_fallback_yfinance", 0),
         )
     LOG.info(
         "TD_BUDGET | used=%s | remaining=%s | operational_remaining=%s",
@@ -1354,10 +1572,15 @@ def _notify(
     text: str, *, symbol: str = "UNKNOWN", decision: str = "UNKNOWN", confidence: int = 0,
 ) -> bool:
     if os.getenv("V2_TELEGRAM_ENABLED", "false").lower() != "true":
+        _TELEGRAM_DELIVERY_META.update(http_status=None, error_type="DISABLED")
         LOG.info("TELEGRAM_SKIPPED | symbol=%s | reason=DISABLED", symbol)
         return False
-    from telegram_engine import send_telegram
-    delivered = send_telegram(text)
+    from telegram_engine import send_telegram_result
+    result = send_telegram_result(text)
+    delivered = result.success
+    _TELEGRAM_DELIVERY_META.update(
+        http_status=result.http_status, error_type=result.error_type,
+    )
     if delivered:
         LOG.info(
             "TELEGRAM_SENT | symbol=%s | decision=%s | confidence=%s",
@@ -1409,7 +1632,9 @@ def _log_ai_status() -> None:
         "OPENAI_GUARDRAILS | max_calls_per_scan=%s | news_max_calls_per_scan=%s | "
         "web_max_calls_per_scan=%s | trade_max_calls_per_scan=%s | "
         "max_calls_per_day=%s | max_input_tokens_per_day=%s | "
-        "max_output_tokens_per_day=%s | news_model=%s | web_model=%s | trade_model=%s",
+        "max_output_tokens_per_day=%s | news_input_reserve=%s | web_input_reserve=%s | "
+        "trade_input_reserve=%s | web_search_context_size=%s | news_model=%s | "
+        "web_model=%s | trade_model=%s",
         os.getenv("OPENAI_MAX_CALLS_PER_SCAN", "3"),
         os.getenv("NEWS_AI_MAX_CALLS_PER_SCAN", "1"),
         os.getenv("WEB_RESEARCH_MAX_CALLS_PER_SCAN", "1"),
@@ -1417,6 +1642,10 @@ def _log_ai_status() -> None:
         os.getenv("OPENAI_MAX_CALLS_PER_DAY", "30"),
         os.getenv("OPENAI_MAX_INPUT_TOKENS_PER_DAY", "100000"),
         os.getenv("OPENAI_MAX_OUTPUT_TOKENS_PER_DAY", "30000"),
+        os.getenv("OPENAI_NEWS_ESTIMATED_INPUT_RESERVE", "5000"),
+        os.getenv("OPENAI_WEB_ESTIMATED_INPUT_RESERVE", "20000"),
+        os.getenv("OPENAI_TRADE_ESTIMATED_INPUT_RESERVE", "15000"),
+        os.getenv("OPENAI_WEB_SEARCH_CONTEXT_SIZE", "low"),
         news_model, web_model, trade_model,
     )
     persistent = os.getenv("V2_PERSISTENT_STORAGE", "false").lower() == "true"

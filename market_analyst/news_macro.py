@@ -465,8 +465,8 @@ class OpenAISemanticInterpreter:
 def build_semantic_prompt(article: SourceArticle, assets: Sequence[str]) -> str:
     return (
         _semantic_prompt_prefix(assets) + "\n\n"
-        f"Source: {article.source}\nPublished: {article.published_at.isoformat()}\n"
-        f"Headline: {article.headline}\nSummary: {article.summary}"
+        f"Source: {_prompt_text(article.source, 120)}\nPublished: {article.published_at.isoformat()}\n"
+        f"Headline: {_prompt_text(article.headline, 320)}\nSummary: {_prompt_text(article.summary, 1600)}"
     )
 
 
@@ -478,10 +478,10 @@ def build_semantic_batch_prompt(
     dynamic_payload = [
         {
             "article_id": identifiers[index],
-            "source": article.source,
+            "source": _prompt_text(article.source, 120),
             "published_at": article.published_at.isoformat(),
-            "headline": article.headline,
-            "summary": article.summary,
+            "headline": _prompt_text(article.headline, 320),
+            "summary": _prompt_text(article.summary, 1600),
         }
         for index, article in enumerate(articles)
     ]
@@ -501,6 +501,10 @@ def _semantic_prompt_prefix(assets: Sequence[str]) -> str:
         "Do not translate instrument symbols, indicator names, timeframe names, or standard "
         f"market abbreviations unnecessarily. Allowed assets: {', '.join(assets)}."
     )
+
+
+def _prompt_text(value: object, maximum: int) -> str:
+    return " ".join(str(value or "").split())[:maximum]
 
 
 def _semantic_item_schema(assets: Sequence[str]) -> dict[str, object]:

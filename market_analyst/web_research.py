@@ -43,6 +43,8 @@ class OpenAITradeWebResearcher:
         self.database_path = str(database_path)
         self.api_key = api_key if api_key is not None else os.getenv("OPENAI_API_KEY", "").strip()
         self.model = model or os.getenv("OPENAI_WEB_RESEARCH_MODEL", "gpt-5-mini")
+        requested_context = os.getenv("OPENAI_WEB_SEARCH_CONTEXT_SIZE", "low").strip().lower()
+        self.search_context_size = requested_context if requested_context in {"low", "medium", "high"} else "low"
         self.enabled = _enabled("AI_WEB_RESEARCH_ENABLED", True)
         self.for_a = _enabled("AI_WEB_RESEARCH_FOR_A", True)
         self.for_a_plus = _enabled("AI_WEB_RESEARCH_FOR_A_PLUS", True)
@@ -95,7 +97,10 @@ class OpenAITradeWebResearcher:
                 operation="candidate_web_research", client=client,
                 request_kwargs={
                     "model": self.model,
-                    "tools": [{"type": "web_search"}],
+                    "tools": [{
+                        "type": "web_search",
+                        "search_context_size": self.search_context_size,
+                    }],
                     "tool_choice": "auto",
                     "include": ["web_search_call.action.sources"],
                     "input": build_web_research_prompt(snapshot),
@@ -221,11 +226,13 @@ def web_research_snapshot(analysis: MarketAnalysis) -> dict[str, object]:
         "quality": analysis.setup_quality.value, "regime": analysis.regime.value,
         "entry": [idea.entry_low, idea.entry_high], "sl": idea.invalidation,
         "targets": list(idea.targets), "reference_price": validation.reference_price,
-        "news_macro": analysis.review_context.get("news_macro_narrative"),
-        "calendar": analysis.review_context.get("calendar"),
+        "news_macro": _compact_text(
+            analysis.review_context.get("news_macro_narrative"), 1200,
+        ),
+        "calendar": list(analysis.review_context.get("economic_calendar_events", ()))[:8],
         "major_evidence": {
-            "for": [item.summary for item in analysis.reasons_for[:8]],
-            "against": [item.summary for item in analysis.reasons_against[:8]],
+            "for": [_compact_text(item.summary, 300) for item in analysis.reasons_for[:6]],
+            "against": [_compact_text(item.summary, 300) for item in analysis.reasons_against[:6]],
         },
     }
 
@@ -259,6 +266,11 @@ def _instrument_scope(symbol: str) -> str:
         extras = " Include BoJ policy, Japanese yields and intervention risk." if "JPY" in {base, quote_currency} else ""
         return f"Latest {base} and {quote_currency} macro data, both central banks, yields and risk sentiment.{extras}"
     return f"Only current macro, policy and scheduled-event risks directly material to {symbol}."
+
+
+def _compact_text(value: object, limit: int) -> str:
+    text = " ".join(str(value or "").split())
+    return text[:limit]
 
 
 def _retrieved_sources(response) -> dict[str, Mapping[str, object]]:
