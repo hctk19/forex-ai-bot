@@ -406,7 +406,7 @@ def test_responses_web_search_contract_instrument_scope_source_validation_and_ca
         restarted = OpenAITradeWebResearcher(path, api_key="key", client=client)
         second = restarted.research_candidate(candidate)
     kwargs = client.responses.create.call_args.kwargs
-    assert kwargs["tools"] == [{"type": "web_search"}]
+    assert kwargs["tools"] == [{"type": "web_search", "search_context_size": "low"}]
     assert kwargs["include"] == ["web_search_call.action.sources"]
     assert "NAS100" in kwargs["input"] and "Fed" in kwargs["input"]
     assert first.research.source_items[0].url == "https://example.org/fed"
