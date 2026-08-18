@@ -659,9 +659,15 @@ class IGMarketDataProvider:
             freshness_limit_seconds
             if freshness_limit_seconds is not None else self._TTL[timeframe]
         )
+        # A disconnected PRICE stream makes the market state unknown, not closed.
+        # Only an explicitly observed closed state may use the closed-session
+        # last-candle exception; active and unknown sessions must match the
+        # latest expected completed M5 boundary.
+        require_expected_match = timeframe == Timeframe.M5 and market_open is not False
         evaluation = evaluate_freshness(
             latest, expected, limit_seconds, market_open,
             "NOT_NEEDED", False, now=now,
+            require_expected_match=require_expected_match,
         )
         if timeframe == Timeframe.M5 and not evaluation.data_fresh:
             key = (symbol, expected, latest)
@@ -673,15 +679,17 @@ class IGMarketDataProvider:
                 )
                 LOG.info(
                     "IG_CHART_FRESHNESS | symbol=%s | expected=%s | latest=%s | "
-                    "fresh=false | lag_seconds=%s",
+                    "fresh=false | lag_seconds=%s | reason=%s",
                     symbol,
                     expected.isoformat() if expected is not None else "unknown",
                     latest.isoformat() if latest is not None else "unknown",
                     lag,
+                    evaluation.reason,
                 )
         return {
             **evaluation.metadata(),
             "usable_for_analysis": evaluation.data_fresh,
+            "require_expected_match": require_expected_match,
             "source": "IG_CANONICAL_CHART",
         }
 
@@ -721,12 +729,12 @@ class IGMarketDataProvider:
                 bool(stream_quote.get("new_entry_allowed")),
             )
         if not allow_http:
-            return self._canonical_m5_execution(snapshot.symbol) or _candle_execution(
+            return self._canonical_m5_execution(snapshot.symbol, now=now) or _candle_execution(
                 snapshot, fresh, "IG",
             )
         market = self.discover_market(snapshot.symbol)
         if market is None:
-            canonical_quality = self._canonical_m5_execution(snapshot.symbol)
+            canonical_quality = self._canonical_m5_execution(snapshot.symbol, now=now)
             if canonical_quality is not None:
                 return canonical_quality
             failure = self.discovery_failure_reason(snapshot.symbol) or "IG_MARKET_NOT_FOUND"
@@ -744,7 +752,7 @@ class IGMarketDataProvider:
         except IGUnavailable as exc:
             if exc.category == "IG_MARKET_CLOSED":
                 return _market_closed_execution(snapshot, fresh, "IG")
-            canonical_quality = self._canonical_m5_execution(snapshot.symbol)
+            canonical_quality = self._canonical_m5_execution(snapshot.symbol, now=now)
             if canonical_quality is not None:
                 return canonical_quality
             raise
@@ -755,7 +763,7 @@ class IGMarketDataProvider:
         bid = _number(snap.get("bid"))
         ask = _number(snap.get("offer", snap.get("ask")))
         if bid is None or ask is None or bid <= 0 or ask < bid:
-            canonical_quality = self._canonical_m5_execution(snapshot.symbol)
+            canonical_quality = self._canonical_m5_execution(snapshot.symbol, now=now)
             if canonical_quality is not None:
                 return canonical_quality
             raise IGUnavailable(
@@ -781,13 +789,36 @@ class IGMarketDataProvider:
             bid, ask, spread_bps, "IG", spread, quote_timestamp, None, True,
         )
 
-    def _canonical_m5_execution(self, symbol: str) -> ExecutionQuality | None:
+    def _canonical_m5_execution(
+        self, symbol: str, *, now: datetime | None = None,
+    ) -> ExecutionQuality | None:
+        now = (now or datetime.now(UTC)).astimezone(UTC)
         candles = self.candle_store.completed_candles(
             symbol, Timeframe.M5, 1, sources=IG_CANONICAL_SOURCES,
         )
-        if not candles or not _canonical_is_fresh(candles[-1], Timeframe.M5):
+        if not candles:
             return None
         candle = candles[-1]
+        dealing_status = self.stream.dealing_status(symbol)
+        market_open = (
+            bool(dealing_status.get("market_active"))
+            if dealing_status and dealing_status.get("price_connected") else None
+        )
+        expected = _latest_completed_boundary(now, 300)
+        latest = candle.timestamp.astimezone(UTC)
+        if market_open is not False and latest < expected:
+            key = (symbol, expected, latest)
+            if key not in self._chart_freshness_logs:
+                self._chart_freshness_logs.add(key)
+                LOG.info(
+                    "IG_CHART_FRESHNESS | symbol=%s | expected=%s | latest=%s | "
+                    "fresh=false | lag_seconds=%s | reason=MISSING_EXPECTED_COMPLETED_M5",
+                    symbol, expected.isoformat(), latest.isoformat(),
+                    max(0.0, (expected - latest).total_seconds()),
+                )
+            return None
+        if not _canonical_is_fresh(candle, Timeframe.M5, now=now):
+            return None
         LOG.info(
             "IG_CANONICAL_REFERENCE | symbol=%s | timeframe=M5 | timestamp=%s | status=FRESH",
             symbol, candle.timestamp.isoformat(),
@@ -1070,8 +1101,10 @@ def _source_limit(timeframe: Timeframe, limit: int) -> int:
     return limit + 2
 
 
-def _canonical_is_fresh(candle: Candle, timeframe: Timeframe) -> bool:
-    now = datetime.now(UTC)
+def _canonical_is_fresh(
+    candle: Candle, timeframe: Timeframe, *, now: datetime | None = None,
+) -> bool:
+    now = (now or datetime.now(UTC)).astimezone(UTC)
     maximum_age = {
         Timeframe.M5: 600,
         Timeframe.M15: 1800,

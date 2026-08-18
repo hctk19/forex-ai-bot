@@ -932,6 +932,7 @@ def _evaluate_snapshot_freshness(
             str(metadata.get("refresh_result") or "NOT_NEEDED"),
             bool(metadata.get("cache_used", False)),
             now=now,
+            require_expected_match=bool(metadata.get("require_expected_match", False)),
         )
         evaluations[timeframe] = evaluation
         metadata_by_timeframe[timeframe] = {**metadata, **evaluation.metadata()}

@@ -85,6 +85,7 @@ def evaluate_freshness(
     cache_used: bool = False,
     *,
     now: datetime | None = None,
+    require_expected_match: bool = False,
 ) -> FreshnessEvaluation:
     """Evaluate the exact candle data used by both execution and telemetry."""
 
@@ -113,6 +114,11 @@ def evaluate_freshness(
 
     if expected is not None and latest < expected:
         expected_gap = (expected - latest).total_seconds()
+        if require_expected_match:
+            return FreshnessEvaluation(
+                False, latest, expected, age, limit, market_open,
+                bool(cache_used), result, "MISSING_EXPECTED_COMPLETED_M5",
+            )
         failed_refresh = result in {
             "UNAVAILABLE", "RATE_LIMITED", "FAILED", "SKIPPED_CIRCUIT",
             "PRE_ANALYSIS_REFRESH_FAILED",
