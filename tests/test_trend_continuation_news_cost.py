@@ -382,9 +382,9 @@ class _BatchResponses:
         self.call_count += 1
         payload = json.loads(kwargs["input"].split("ARTICLES_JSON:\n", 1)[1])
         self.article_counts.append(len(payload))
-        output = [
+        output = {"articles": [
             {
-                "article_index": item["article_index"],
+                "article_id": item["article_id"],
                 "event_type": "central_bank",
                 "summary": "Merkez bankası gelişmesi değerlendirildi.",
                 "confidence": 80,
@@ -394,7 +394,7 @@ class _BatchResponses:
                 }],
             }
             for item in payload
-        ]
+        ]}
         return SimpleNamespace(
             output_text=json.dumps(output, ensure_ascii=False),
             usage=SimpleNamespace(
