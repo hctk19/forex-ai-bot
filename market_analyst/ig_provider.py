@@ -25,7 +25,7 @@ from urllib.request import Request, urlopen
 from .commodity_store import CommodityCandleStore, IG_CANONICAL_SOURCES
 from .decision import ExecutionQuality
 from .ig_streaming import IGStreamingManager
-from .market_data import MarketDataUnavailable
+from .market_data import MarketDataUnavailable, evaluate_freshness
 from .models import Candle, Timeframe
 
 
@@ -156,6 +156,7 @@ class IGMarketDataProvider:
         self._bootstrap_points_planned = 0
         self._gap_repairs = 0
         self._sparse_repair_attempted: set[tuple[str, Timeframe, datetime]] = set()
+        self._chart_freshness_logs: set[tuple[str, datetime | None, datetime | None]] = set()
         self.candle_store = CommodityCandleStore(
             sqlite_path=self.cache_path.with_name("commodity_candles.sqlite3"),
         )
@@ -634,6 +635,56 @@ class IGMarketDataProvider:
             ).fetchone()
         return datetime.fromisoformat(row[0]) if row else None
 
+    def freshness_metadata(
+        self, symbol: str, timeframe: Timeframe, limit: int, *,
+        freshness_limit_seconds: int | None = None,
+        now: datetime | None = None,
+    ) -> Mapping[str, object]:
+        """Separate persisted CHART history from its current analysis usability."""
+        now = (now or datetime.now(UTC)).astimezone(UTC)
+        canonical = self.candle_store.completed_candles(
+            symbol, timeframe, max(1, limit), sources=IG_CANONICAL_SOURCES,
+        )
+        latest = canonical[-1].timestamp.astimezone(UTC) if canonical else None
+        expected = (
+            _latest_completed_boundary(now, 300)
+            if timeframe == Timeframe.M5 else None
+        )
+        dealing_status = self.stream.dealing_status(symbol)
+        market_open = (
+            bool(dealing_status.get("market_active"))
+            if dealing_status and dealing_status.get("price_connected") else None
+        )
+        limit_seconds = (
+            freshness_limit_seconds
+            if freshness_limit_seconds is not None else self._TTL[timeframe]
+        )
+        evaluation = evaluate_freshness(
+            latest, expected, limit_seconds, market_open,
+            "NOT_NEEDED", False, now=now,
+        )
+        if timeframe == Timeframe.M5 and not evaluation.data_fresh:
+            key = (symbol, expected, latest)
+            if key not in self._chart_freshness_logs:
+                self._chart_freshness_logs.add(key)
+                lag = (
+                    max(0.0, (expected - latest).total_seconds())
+                    if expected is not None and latest is not None else "unknown"
+                )
+                LOG.info(
+                    "IG_CHART_FRESHNESS | symbol=%s | expected=%s | latest=%s | "
+                    "fresh=false | lag_seconds=%s",
+                    symbol,
+                    expected.isoformat() if expected is not None else "unknown",
+                    latest.isoformat() if latest is not None else "unknown",
+                    lag,
+                )
+        return {
+            **evaluation.metadata(),
+            "usable_for_analysis": evaluation.data_fresh,
+            "source": "IG_CANONICAL_CHART",
+        }
+
     def execution_quality(self, snapshot, *, allow_http: bool = True) -> ExecutionQuality:
         now = datetime.now(UTC)
         ages = [(now - series.latest.timestamp).total_seconds() for series in snapshot.series.values()]
@@ -670,9 +721,14 @@ class IGMarketDataProvider:
                 bool(stream_quote.get("new_entry_allowed")),
             )
         if not allow_http:
-            return _candle_execution(snapshot, fresh, "IG")
+            return self._canonical_m5_execution(snapshot.symbol) or _candle_execution(
+                snapshot, fresh, "IG",
+            )
         market = self.discover_market(snapshot.symbol)
         if market is None:
+            canonical_quality = self._canonical_m5_execution(snapshot.symbol)
+            if canonical_quality is not None:
+                return canonical_quality
             failure = self.discovery_failure_reason(snapshot.symbol) or "IG_MARKET_NOT_FOUND"
             category = {
                 "IG_AUTH_FAILED": "IG_AUTH_UNAVAILABLE",
@@ -688,6 +744,9 @@ class IGMarketDataProvider:
         except IGUnavailable as exc:
             if exc.category == "IG_MARKET_CLOSED":
                 return _market_closed_execution(snapshot, fresh, "IG")
+            canonical_quality = self._canonical_m5_execution(snapshot.symbol)
+            if canonical_quality is not None:
+                return canonical_quality
             raise
         snap = payload.get("snapshot") if isinstance(payload.get("snapshot"), Mapping) else {}
         market_status = str(snap.get("marketStatus") or "").upper()
@@ -696,6 +755,9 @@ class IGMarketDataProvider:
         bid = _number(snap.get("bid"))
         ask = _number(snap.get("offer", snap.get("ask")))
         if bid is None or ask is None or bid <= 0 or ask < bid:
+            canonical_quality = self._canonical_m5_execution(snapshot.symbol)
+            if canonical_quality is not None:
+                return canonical_quality
             raise IGUnavailable(
                 f"IG_QUOTE_UNAVAILABLE | symbol={snapshot.symbol}",
                 category="IG_QUOTE_UNAVAILABLE", http_status=200,
@@ -719,12 +781,29 @@ class IGMarketDataProvider:
             bid, ask, spread_bps, "IG", spread, quote_timestamp, None, True,
         )
 
+    def _canonical_m5_execution(self, symbol: str) -> ExecutionQuality | None:
+        candles = self.candle_store.completed_candles(
+            symbol, Timeframe.M5, 1, sources=IG_CANONICAL_SOURCES,
+        )
+        if not candles or not _canonical_is_fresh(candles[-1], Timeframe.M5):
+            return None
+        candle = candles[-1]
+        LOG.info(
+            "IG_CANONICAL_REFERENCE | symbol=%s | timeframe=M5 | timestamp=%s | status=FRESH",
+            symbol, candle.timestamp.isoformat(),
+        )
+        return ExecutionQuality(
+            70, None, True, (), candle.close,
+            "IG canonical tamamlanmış M5 kapanışı", provider="IG",
+        )
+
     def reset_scan_metrics(self) -> None:
         self._metrics = self._empty_metrics()
         with self._historical_state.lock:
             self._historical_recovery_probe_used = False
         self._historical_skip_logs = set()
         self._historical_symbols_affected = set()
+        self._chart_freshness_logs = set()
 
     def scan_metrics(self) -> Mapping[str, object]:
         stream_summary = self.stream.summary()

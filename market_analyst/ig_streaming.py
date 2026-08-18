@@ -261,6 +261,7 @@ class IGStreamingManager:
         self._health = {symbol: IGStreamHealth() for symbol in IG_STREAM_SYMBOLS}
         self._epic_to_symbol: dict[str, str] = {}
         self._subscribed_epics: set[str] = set()
+        self._reference_rejection_logs: set[tuple[str, str]] = set()
         self.reconnects = 0
 
     @property
@@ -332,6 +333,10 @@ class IGStreamingManager:
             state.dealing_flag = dealing_flag
             state.delayed_price = delayed_price
             state.price_updates_received += 1
+            if not delayed_price:
+                self._reference_rejection_logs.discard((symbol, "DELAYED_PRICE"))
+            if is_dlg_new_entry_allowed(dealing_flag):
+                self._reference_rejection_logs.discard((symbol, "DEALING_NOT_ALLOWED"))
         if status_changed:
             LOG.info(
                 "IG_DEALING_STATUS | symbol=%s | dlg_flag=%s | market_active=%s | "
@@ -383,10 +388,13 @@ class IGStreamingManager:
             state = self._health.get(symbol)
             if state is None or state.last_price_at is None or state.last_mid is None:
                 return None
-            if (
-                not state.price_connected or state.delayed_price
-                or not is_dlg_new_entry_allowed(state.dealing_flag)
-            ):
+            if not state.price_connected:
+                return None
+            if state.delayed_price:
+                self._log_reference_rejected(symbol, "DELAYED_PRICE")
+                return None
+            if not is_dlg_new_entry_allowed(state.dealing_flag):
+                self._log_reference_rejected(symbol, "DEALING_NOT_ALLOWED")
                 return None
             age = max(0.0, (now - state.last_price_at).total_seconds())
             if age > maximum_age:
@@ -400,6 +408,13 @@ class IGStreamingManager:
                 "new_entry_allowed": True,
                 "timestamp_source": state.timestamp_source,
             }
+
+    def _log_reference_rejected(self, symbol: str, reason: str) -> None:
+        key = (symbol, reason)
+        if key in self._reference_rejection_logs:
+            return
+        self._reference_rejection_logs.add(key)
+        LOG.info("IG_REFERENCE_REJECTED | symbol=%s | reason=%s", symbol, reason)
 
     def dealing_status(self, symbol: str) -> Mapping[str, object] | None:
         with self._lock:
