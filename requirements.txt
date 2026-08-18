@@ -4,5 +4,7 @@ numpy
 python-dotenv
 yfinance
 openai>=1.100.0
+lightstreamer-client-lib>=2.1.0,<3
+psycopg[binary]>=3.2,<4
 twelvedata
 ta

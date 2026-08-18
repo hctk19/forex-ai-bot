@@ -2,6 +2,7 @@ import json
 import logging
 import os
 import socket
+from dataclasses import dataclass
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
@@ -12,17 +13,29 @@ from utils import format_price
 LOG = logging.getLogger("market_analyst.telegram")
 
 
+@dataclass(frozen=True)
+class TelegramDeliveryResult:
+    success: bool
+    http_status: int | None = None
+    error_type: str | None = None
+
+
 def send_telegram(text: str) -> bool:
     """Return True only after Telegram explicitly confirms delivery."""
+    return send_telegram_result(text).success
+
+
+def send_telegram_result(text: str) -> TelegramDeliveryResult:
+    """Return delivery metadata without exposing token, chat id or response body."""
     if os.getenv("V2_TELEGRAM_ENABLED", "false").lower() != "true":
         LOG.info("TELEGRAM_DELIVERY | result=SKIPPED | reason=DISABLED")
-        return False
+        return TelegramDeliveryResult(False, error_type="DISABLED")
     token = os.getenv("TG_BOT_TOKEN", "").strip()
     chat_id = os.getenv("TG_CHAT_ID", "").strip()
     if not token or not chat_id:
         reason = "TOKEN_MISSING" if not token else "CHAT_ID_MISSING"
         LOG.warning("TELEGRAM_DELIVERY | result=FAILED | reason=%s", reason)
-        return False
+        return TelegramDeliveryResult(False, error_type=reason)
     timeout = max(1.0, float(os.getenv("TELEGRAM_HTTP_TIMEOUT_SEC", "15")))
     try:
         request = Request(
@@ -41,28 +54,31 @@ def send_telegram(text: str) -> bool:
                 "TELEGRAM_DELIVERY | result=FAILED | reason=HTTP_STATUS | status=%s",
                 status,
             )
-            return False
+            return TelegramDeliveryResult(False, int(status), "HTTP_STATUS")
         try:
             payload = json.loads(body)
         except (TypeError, ValueError, json.JSONDecodeError):
             LOG.warning("TELEGRAM_DELIVERY | result=FAILED | reason=INVALID_JSON")
-            return False
+            return TelegramDeliveryResult(False, int(status), "INVALID_JSON")
         if not isinstance(payload, dict) or payload.get("ok") is not True:
             LOG.warning("TELEGRAM_DELIVERY | result=FAILED | reason=API_OK_FALSE")
-            return False
-        return True
+            return TelegramDeliveryResult(False, int(status), "API_OK_FALSE")
+        return TelegramDeliveryResult(True, int(status), None)
     except HTTPError as exc:
         LOG.warning(
             "TELEGRAM_DELIVERY | result=FAILED | reason=HTTP_STATUS | status=%s",
             exc.code,
         )
+        return TelegramDeliveryResult(False, exc.code, "HTTP_STATUS")
     except (TimeoutError, socket.timeout):
         LOG.warning("TELEGRAM_DELIVERY | result=FAILED | reason=TIMEOUT")
+        return TelegramDeliveryResult(False, error_type="TIMEOUT")
     except URLError:
         LOG.warning("TELEGRAM_DELIVERY | result=FAILED | reason=CONNECTION_ERROR")
+        return TelegramDeliveryResult(False, error_type="CONNECTION_ERROR")
     except Exception:
         LOG.warning("TELEGRAM_DELIVERY | result=FAILED | reason=UNEXPECTED_ERROR")
-    return False
+        return TelegramDeliveryResult(False, error_type="UNEXPECTED_ERROR")
 
 
 def build_message(signal):
