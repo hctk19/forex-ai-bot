@@ -1,11 +1,8 @@
 import json
-from openai import OpenAI
+import os
+from pathlib import Path
 
-from config import OPENAI_API_KEY
-
-client = OpenAI(
-    api_key=OPENAI_API_KEY
-)
+from market_analyst.openai_gateway import OpenAIGateway, OpenAIStage
 
 SYSTEM_PROMPT = """
 You are an institutional Forex trading analyst.
@@ -35,6 +32,13 @@ JSON format:
 """
 
 def analyze_signal(signal):
+    if os.getenv("LEGACY_GPT_ENGINE_ENABLED", "false").strip().lower() != "true":
+        return {
+            "confidence": 0,
+            "summary": "LEGACY_GPT_ENGINE_DISABLED",
+            "strengths": [],
+            "risks": [],
+        }
     
     prompt = f"""
 
@@ -69,29 +73,26 @@ Reasons:
 """
 
     try:
+        from openai import OpenAI
 
-        response = client.chat.completions.create(
-
-            model="gpt-5",
-
-            response_format={
-                "type": "json_object"
+        model = os.getenv("LEGACY_GPT_ENGINE_MODEL", "gpt-5")
+        gateway = OpenAIGateway(
+            Path(os.getenv("V2_STATE_DIR", ".")) / "market_analyst.db",
+        )
+        gateway.begin_scan("legacy", "legacy")
+        response = gateway.chat_completion_create(
+            stage=OpenAIStage.LEGACY,
+            model=model,
+            operation="legacy_analyze_signal",
+            client=OpenAI(api_key=os.getenv("OPENAI_API_KEY", "").strip()),
+            request_kwargs={
+                "model": model,
+                "response_format": {"type": "json_object"},
+                "messages": [
+                    {"role": "system", "content": SYSTEM_PROMPT},
+                    {"role": "user", "content": prompt},
+                ],
             },
-
-            messages=[
-
-                {
-                    "role": "system",
-                    "content": SYSTEM_PROMPT
-                },
-
-                {
-                    "role": "user",
-                    "content": prompt
-                }
-
-            ]
-
         )
 
         return json.loads(
