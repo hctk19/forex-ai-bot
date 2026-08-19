@@ -468,7 +468,7 @@ def test_web_research_reaches_reviewer_and_persists_sources_with_full_review():
     assert stored_payload["review"]["summary"] == "Güncel kaynaklar teknik planla çelişmiyor."
 
 
-def test_supportive_web_research_then_approve_sends_actionable_source_aware_message():
+def test_supportive_web_research_then_approve_sends_compact_actionable_message():
     candidate = _candidate(Decision.BUY)
     with TemporaryDirectory() as directory, patch.dict("os.environ", {
         "V2_STATE_DIR": directory, "OPENAI_API_KEY": "key",
@@ -485,8 +485,9 @@ def test_supportive_web_research_then_approve_sends_actionable_source_aware_mess
         )
     assert counts["BUY"] == 1
     message = notify.call_args.args[0]
-    assert "✅ ONAYLANDI" in message
-    assert "Federal Reserve — Fed açıklaması" in message
+    assert "AI: ✅ APPROVE" in message
+    assert "Federal Reserve — Fed açıklaması" not in message
+    assert "KAYNAKLAR" not in message
 
 
 def test_contradictory_web_research_then_reject_never_sends_actionable_message(caplog):
@@ -552,7 +553,7 @@ def test_required_web_failure_blocks_actionable_pipeline_but_optional_failure_is
         TradeWebResearchStatus.UNAVAILABLE, "Araştırma kullanılamadı.", (), (), (), (), (),
         "Tazelik doğrulanamadı.", TradeWebBias.INSUFFICIENT, 0, datetime.now(UTC),
     ))
-    assert "Güncel web araştırmasına erişilemedi" in render_telegram_analysis(optional)
+    assert "Güncel web araştırmasına erişilemedi" not in render_telegram_analysis(optional)
 
 
 def test_contradictory_reject_cannot_be_actionable_and_telegram_is_concise_source_aware():

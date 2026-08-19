@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from dataclasses import replace
 from datetime import UTC, datetime
 from io import BytesIO
@@ -16,6 +17,7 @@ from market_analyst.app import _log_ai_status
 from market_analyst.models import AnalysisReason, Decision, TradeAIReview, TradeAIVerdict
 from market_analyst.reporting import render_telegram_analysis
 from test_trade_plan_and_final_ai_review import _candidate
+from test_final_ig_news_web_research import _research
 
 
 class _Response:
@@ -80,7 +82,7 @@ def test_long_unicode_message_is_losslessly_split_below_safe_limit(monkeypatch):
     assert all(len(chunk.encode("utf-16-le")) // 2 <= 3500 for chunk in sent)
 
 
-def test_realistic_long_actionable_message_keeps_critical_plan_and_ai_in_first_chunk():
+def test_realistic_actionable_message_is_compact_and_keeps_required_trade_summary():
     detail = (
         "Çoklu timeframe trend yapısı, teknik momentum, piyasa yapısı ve güncel risk "
         "kanıtları profesyonel işlem planı kapsamında birlikte değerlendirildi."
@@ -106,14 +108,24 @@ def test_realistic_long_actionable_message_keeps_critical_plan_and_ai_in_first_c
         waiting_conditions=tuple(f"{detail} Bekleme {index}." for index in range(6)),
         invalidation_conditions=tuple(f"{detail} Geçersizlik {index}." for index in range(6)),
         data_quality_notes=tuple(f"{detail} Veri {index}." for index in range(6)),
+        web_research=_research(source_count=7),
     )
     message = render_telegram_analysis(analysis)
     chunks = telegram_engine.split_telegram_message(message)
     first_chunk = chunks[0]
 
-    assert len(message) > 4096
     for expected in ("NAS100", "BUY", "Giriş", "SL", "TP1", "AI", "APPROVE"):
         assert expected in first_chunk
+    assert "NEDEN ALIŞ?" in message and "🤖 AI KISA YORUM" in message
+    for removed in (
+        "KAYNAKLAR", "GÜNCEL ARAŞTIRMA", "VERİ / UYGULAMA",
+        "RİSKLER / ÇELİŞKİLER", "GÜVEN DAĞILIMI", "ANA DESTEKLER", "ANA RİSKLER",
+    ):
+        assert removed not in message
+    assert "http://" not in message and "https://" not in message
+    comment = message.split("🤖 AI KISA YORUM", 1)[1].strip()
+    assert 1 <= len([item for item in re.split(r"(?<=[.!?])\s+", comment) if item]) <= 3
+    assert len(message) < telegram_engine.TELEGRAM_SAFE_CHUNK_CHARS
     assert all(len(chunk) <= telegram_engine.TELEGRAM_SAFE_CHUNK_CHARS for chunk in chunks)
     assert "".join(chunks) == message
 

@@ -341,4 +341,10 @@ def test_gate_audit_is_diagnostic_only_and_deterministic():
     second = _candidate_gate_audit("TREND_ALIGNMENT")
     assert first == second
     assert first["trend"] == "BLOCK"
-    assert all(value == "NOT_EVALUATED" for key, value in first.items() if key != "trend")
+    assert first["volatility"] == "PASS"
+    assert first["execution"] == "PASS"
+    assert all(
+        value == "NOT_EVALUATED"
+        for key, value in first.items()
+        if key not in {"volatility", "execution", "trend"}
+    )

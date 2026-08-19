@@ -197,9 +197,9 @@ def test_deterministic_candidate_plus_ai_approve_may_reach_telegram_and_memory(d
             ).fetchone()
             review_count = connection.execute("SELECT COUNT(*) FROM trade_ai_reviews").fetchone()[0]
     assert counts[decision.value] == 1
-    assert "🤖 AI SON KONTROL" in message
+    assert "🤖 AI KISA YORUM" in message
     assert f"{decision.value} planındaki gerçek seviyeleri onaylıyorum." in message
-    assert "Referans fiyat:" in message and "SL mesafesi:" in message
+    assert "Referans:" in message and "SL:" in message and "ATR" in message
     assert stored == ("APPROVE", f"{decision.value} planındaki gerçek seviyeleri onaylıyorum.")
     assert review_count == 1
 

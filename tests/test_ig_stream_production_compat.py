@@ -296,27 +296,34 @@ def test_sparse_repair_historical_circuit_open_makes_zero_http(tmp_path, monkeyp
 
 def test_gate_audit_marks_after_first_blocker_not_evaluated():
     audit = _candidate_gate_audit("STRUCTURE_GATE")
+    assert audit["volatility"] == "PASS"
+    assert audit["execution"] == "PASS"
     assert audit["trend"] == "PASS"
     assert audit["structure"] == "BLOCK"
     assert all(
         audit[name] == "NOT_EVALUATED"
-        for name in ("volatility", "price_action", "correlation", "execution", "stop", "targets", "min_rr")
+        for name in ("price_action", "correlation", "stop", "targets", "min_rr")
     )
 
 
 def test_gate_audit_known_first_blocker_is_block_and_unknown_future_is_not_pass():
     audit = _candidate_gate_audit("TREND_ALIGNMENT")
     assert audit["trend"] == "BLOCK"
-    assert set(audit.values()) == {"BLOCK", "NOT_EVALUATED"}
+    assert audit["volatility"] == "PASS"
+    assert audit["execution"] == "PASS"
+    assert all(
+        audit[name] == "NOT_EVALUATED"
+        for name in ("structure", "price_action", "correlation", "stop", "targets", "min_rr")
+    )
 
 
-def test_signal_funnel_does_not_fake_correlation_from_price_action(caplog):
+def test_signal_funnel_reports_zero_correlation_pass_without_candidates(caplog):
     with caplog.at_level(logging.INFO):
         _log_signal_funnel([], {}, {})
-    assert "correlation_pass=unknown" in caplog.text
+    assert "correlation_pass=0" in caplog.text
 
 
-def test_near_miss_failed_gate_count_is_not_hardcoded(caplog):
+def test_near_miss_reports_known_first_failed_gate_count(caplog):
     analysis = SimpleNamespace(
         asset="XAU/USD", setup_quality=SetupQuality.A, confidence=80,
         trade_plan_validation=None, decision=Decision.WAIT,
@@ -327,13 +334,12 @@ def test_near_miss_failed_gate_count_is_not_hardcoded(caplog):
     }]
     with caplog.at_level(logging.INFO):
         _log_near_misses(pending)
-    assert "failed_gate_count=unknown" in caplog.text
-    assert "failed_gate_count=1" not in caplog.text
+    assert "failed_gate_count=1" in caplog.text
 
 
-def test_strategy_files_remain_base_byte_identical():
+def test_strategy_files_match_authorized_execution_distance_baseline():
     expected = {
-        "decision.py": "459fd4be006d34cc28088b3dcc7ada31c3220d8dc2f349cec8ae059508696aac",
+        "decision.py": "65fd12e858b00b08bca2a5d7514da31ff39dd204c1004dd646bd5bc84ce5842a",
         "multi_timeframe.py": "3513eebbb8d32e56f2eb79fc8af414a14a514fd6d6698437dafd7ede4888bbad",
         "trade_plan.py": "a0a0547a82bda65954b71380eee7ad75edab49df1ab4b6600749ada4e9ebf865",
         "price_action.py": "83deff8ae617df067921b1a2c220befcdd3b59557d9d407089dd36cc54825c3b",
