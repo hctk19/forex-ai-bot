@@ -25,14 +25,24 @@ def render_telegram_analysis(analysis: MarketAnalysis) -> str:
     lines = [
         headline,
         f"Güven: %{analysis.confidence} | Kalite: {analysis.setup_quality.value} | Rejim: {_regime_label(analysis.regime.value)}",
-        "", analysis.summary,
     ]
+    actionable = (
+        analysis.decision in {Decision.BUY, Decision.SELL}
+        and analysis.trade_idea is not None and not rejected
+    )
+    if actionable and analysis.ai_review:
+        lines.append(
+            f"AI: {analysis.ai_review.verdict.value} | Güven: %{analysis.ai_review.confidence}"
+        )
     if analysis.trade_idea:
         idea = analysis.trade_idea
         midpoint = (idea.entry_low + idea.entry_high) / 2
         risk = abs(midpoint - idea.invalidation)
         validation = analysis.trade_plan_validation
-        lines.extend(["", f"Giriş: {_price(idea.entry_low, precision)} – {_price(idea.entry_high, precision)}"])
+        lines.extend([
+            "", "KRİTİK İŞLEM ÖZETİ",
+            f"Giriş: {_price(idea.entry_low, precision)} – {_price(idea.entry_high, precision)}",
+        ])
         if idea.reference_price is not None:
             lines.append(f"Referans fiyat: {_price(idea.reference_price, precision)} ({idea.reference_price_source})")
         lines.append(f"SL: {_price(idea.invalidation, precision)}")
@@ -51,6 +61,7 @@ def render_telegram_analysis(analysis: MarketAnalysis) -> str:
             for index, target in enumerate(idea.targets, 1):
                 rr = abs(target - midpoint) / risk if risk else 0
                 lines.append(f"TP{index}: {_price(target, precision)} | RR: {rr:.2f}")
+    lines.extend(["", analysis.summary])
     lines.extend(["", "GÜVEN DAĞILIMI", " | ".join(
         f"{_confidence_label(name)}: {value}" for name, value in confidence.items()
     )])

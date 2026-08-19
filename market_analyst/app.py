@@ -63,6 +63,7 @@ _SCAN_SINGLE_FLIGHT = threading.Lock()
 _SCAN_IDS = itertools.count(1)
 _TELEGRAM_DELIVERY_META: dict[str, object] = {
     "http_status": None, "error_type": "UNAVAILABLE",
+    "chunks_total": 0, "chunks_sent": 0, "partial_delivery": False,
 }
 
 
@@ -569,7 +570,10 @@ def _finalize_pending_analyses(
                     profile.symbol, analysis.decision.value, analysis.setup_quality.value,
                     analysis.confidence, analysis_id,
                 )
-            _TELEGRAM_DELIVERY_META.update(http_status=None, error_type="UNAVAILABLE")
+            _TELEGRAM_DELIVERY_META.update(
+                http_status=None, error_type="UNAVAILABLE",
+                chunks_total=0, chunks_sent=0, partial_delivery=False,
+            )
             delivered = _notify(
                 render_telegram_analysis(analysis), symbol=profile.symbol,
                 decision=analysis.decision.value, confidence=analysis.confidence,
@@ -589,10 +593,14 @@ def _finalize_pending_analyses(
             if telegram_enabled:
                 LOG.info(
                     "TELEGRAM_SEND_RESULT | symbol=%s | signal_id=%s | success=%s | "
-                    "http_status=%s | error_type=%s",
+                    "http_status=%s | error_type=%s | chunks_sent=%s | "
+                    "chunks_total=%s | partial_delivery=%s",
                     profile.symbol, analysis_id, str(delivered).lower(),
                     _TELEGRAM_DELIVERY_META.get("http_status") or "unknown",
                     "none" if delivered else _TELEGRAM_DELIVERY_META.get("error_type") or "DELIVERY_NOT_CONFIRMED",
+                    _TELEGRAM_DELIVERY_META.get("chunks_sent", 0),
+                    _TELEGRAM_DELIVERY_META.get("chunks_total", 0),
+                    str(bool(_TELEGRAM_DELIVERY_META.get("partial_delivery"))).lower(),
                 )
         except Exception as exc:
             counts["ERROR"] += 1
@@ -1573,14 +1581,19 @@ def _notify(
     text: str, *, symbol: str = "UNKNOWN", decision: str = "UNKNOWN", confidence: int = 0,
 ) -> bool:
     if os.getenv("V2_TELEGRAM_ENABLED", "false").lower() != "true":
-        _TELEGRAM_DELIVERY_META.update(http_status=None, error_type="DISABLED")
+        _TELEGRAM_DELIVERY_META.update(
+            http_status=None, error_type="DISABLED",
+            chunks_total=0, chunks_sent=0, partial_delivery=False,
+        )
         LOG.info("TELEGRAM_SKIPPED | symbol=%s | reason=DISABLED", symbol)
         return False
     from telegram_engine import send_telegram_result
-    result = send_telegram_result(text)
+    result = send_telegram_result(text, symbol=symbol)
     delivered = result.success
     _TELEGRAM_DELIVERY_META.update(
         http_status=result.http_status, error_type=result.error_type,
+        chunks_total=result.chunks_total, chunks_sent=result.chunks_sent,
+        partial_delivery=result.partial_delivery,
     )
     if delivered:
         LOG.info(
