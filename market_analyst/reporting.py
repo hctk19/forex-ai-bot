@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 
 from .assets import get_asset_profile
+from .execution_distance import instrument_distance_unit
 from .models import (
     Decision, MarketAnalysis, TradeAIVerdict, TradeWebResearchStatus,
 )
@@ -30,6 +31,8 @@ def render_telegram_analysis(analysis: MarketAnalysis) -> str:
         analysis.decision in {Decision.BUY, Decision.SELL}
         and analysis.trade_idea is not None and not rejected
     )
+    if actionable:
+        return _render_actionable_analysis(analysis, precision, headline)
     if actionable and analysis.ai_review:
         lines.append(
             f"AI: {analysis.ai_review.verdict.value} | Güven: %{analysis.ai_review.confidence}"
@@ -76,6 +79,89 @@ def render_telegram_analysis(analysis: MarketAnalysis) -> str:
     if analysis.ai_review:
         _render_ai(lines, analysis)
     return "\n".join(lines)
+
+
+def _render_actionable_analysis(
+    analysis: MarketAnalysis, precision: int, headline: str,
+) -> str:
+    """Render only the compact information needed to act on an approved plan."""
+    idea = analysis.trade_idea
+    validation = analysis.trade_plan_validation
+    review = analysis.ai_review
+    profile = get_asset_profile(analysis.asset)
+    unit_size, unit = instrument_distance_unit(analysis.asset, profile)
+    reference = idea.reference_price if idea.reference_price is not None else (
+        idea.entry_low + idea.entry_high
+    ) / 2
+    stop_distance = (
+        validation.stop_distance if validation is not None
+        else abs(reference - idea.invalidation)
+    )
+    stop_atr = validation.stop_atr_multiple if validation is not None else (
+        stop_distance / idea.setup_atr if idea.setup_atr else 0.0
+    )
+    ai_verdict = review.verdict.value if review is not None else "KULLANILAMADI"
+    ai_confidence = review.confidence if review is not None else 0
+    ai_icon = "✅" if review and review.verdict == TradeAIVerdict.APPROVE else "⚪"
+    lines = [
+        headline,
+        f"Güven: %{analysis.confidence} | Kalite: {analysis.setup_quality.value} | "
+        f"Rejim: {_regime_label(analysis.regime.value)}",
+        f"AI: {ai_icon} {ai_verdict} | %{ai_confidence}",
+        "",
+        f"Giriş: {_price(idea.entry_low, precision)} – {_price(idea.entry_high, precision)}",
+        f"Referans: {_price(reference, precision)} | {idea.reference_price_source}",
+        f"SL: {_price(idea.invalidation, precision)} | "
+        f"{stop_distance / unit_size:.1f} {unit} | {stop_atr:.2f} ATR",
+        "",
+    ]
+    if idea.target_details:
+        targets = idea.target_details[:3]
+        for index, target in enumerate(targets, 1):
+            lines.append(
+                f"TP{index}: {_price(target.target_price, precision)} | "
+                f"{target.distance / unit_size:.1f} {unit} | RR {target.rr:.2f}"
+            )
+    else:
+        risk = stop_distance
+        for index, target in enumerate(idea.targets[:3], 1):
+            distance = abs(target - reference)
+            rr = distance / risk if risk else 0.0
+            lines.append(
+                f"TP{index}: {_price(target, precision)} | "
+                f"{distance / unit_size:.1f} {unit} | RR {rr:.2f}"
+            )
+    reasons = [item.summary for item in analysis.reasons_for[:6] if item.summary]
+    if reasons:
+        lines.extend([
+            "", f"NEDEN {_decision_label(analysis.decision)}?",
+            *(f"• {item}" for item in reasons),
+        ])
+    lines.extend([
+        "", "🤖 AI KISA YORUM",
+        _short_ai_comment(review),
+    ])
+    return "\n".join(lines)
+
+
+def _short_ai_comment(review) -> str:
+    if review is None:
+        return "AI son kontrolü kullanılamadı."
+    source_texts = (
+        review.summary,
+        review.decision_reason,
+        review.technical_assessment,
+        review.news_macro_assessment,
+    )
+    sentences: list[str] = []
+    for source in source_texts:
+        for sentence in _sentences(str(source or "")):
+            clean = re.sub(r"(?:https?://|www\.)\S+", "", sentence).strip()
+            clean = re.sub(r"\[[^\]]*(?:source|kaynak|citation)[^\]]*\]", "", clean, flags=re.I).strip()
+            if clean:
+                sentences.append(clean if len(clean) <= 240 else clean[:237].rstrip() + "…")
+    selected = _unique(sentences)[:3]
+    return " ".join(selected) or "AI değerlendirmesi kısa bir yorum üretemedi."
 
 
 def _render_ai(lines: list[str], analysis: MarketAnalysis) -> None:

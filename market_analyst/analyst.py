@@ -106,7 +106,9 @@ def analyze_market(
     return replace(
         analysis,
         data_quality_notes=tuple(dict.fromkeys((*analysis.data_quality_notes, *news_notes))),
-        review_context=review_context,
+        # ``decide`` attaches its runtime gate audit here.  Keep that telemetry
+        # when adding the richer context used by final AI review and diagnostics.
+        review_context={**dict(analysis.review_context), **review_context},
     )
 
 

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from enum import Enum
 from math import isfinite
@@ -25,6 +25,7 @@ from .news_macro import Direction, NewsMacroContext
 from .price_action import PriceActionAssessment
 from .technical_evidence import AdxState, EvidenceDirection, TechnicalAssessment
 from .trade_plan import build_trade_plan
+from .execution_distance import EXECUTION_DISTANCE_CODE, assess_execution_distance
 from .volatility import VolatilityAssessment
 
 
@@ -89,6 +90,39 @@ class TrendPathAssessment:
     reason: str
 
 
+_FUNNEL_GATE_FIELDS = (
+    "volatility", "execution", "trend", "structure", "price_action",
+    "correlation", "stop", "targets", "min_rr", "execution_distance",
+    "quality",
+)
+
+
+def _new_gate_audit() -> dict[str, str]:
+    """Create runtime-only telemetry for the gates actually reached by decide()."""
+    return {name: "NOT_EVALUATED" for name in _FUNNEL_GATE_FIELDS}
+
+
+def _with_gate_audit(analysis: MarketAnalysis, audit: Mapping[str, str]) -> MarketAnalysis:
+    """Preserve the exact decision path without changing the recommendation."""
+    context = dict(analysis.review_context)
+    context["decision_gate_audit"] = dict(audit)
+    return replace(analysis, review_context=context)
+
+
+def _mark_trade_plan_failure(audit: dict[str, str], validation) -> None:
+    """Map build_trade_plan's existing first validation failure to its real stage."""
+    problems = " ".join(getattr(validation, "problems", ()) or ()).casefold()
+    if "minimum risk/getiri" in problems:
+        audit["stop"] = "PASS"
+        audit["targets"] = "PASS"
+        audit["min_rr"] = "BLOCK"
+    elif "hedef" in problems or "karşıt bölge" in problems:
+        audit["stop"] = "PASS"
+        audit["targets"] = "BLOCK"
+    elif "stop" in problems or "geçersizlik seviyesi" in problems:
+        audit["stop"] = "BLOCK"
+
+
 def decide(
     *, symbol: str, created_at: datetime, price: float, trend: MultiTimeframeTrend,
     structure: MarketStructureAnalysis, regime: RegimeAssessment, context: ContextAssessment,
@@ -102,50 +136,69 @@ def decide(
     reference_price_source: str = "H1 kapanmış mum",
 ) -> MarketAnalysis:
     # Kurulum yönü yalnızca mevcut trend + yapı yolundan gelir; ADX yön üretmez.
+    gate_audit = _new_gate_audit()
+
+    def finish(analysis: MarketAnalysis) -> MarketAnalysis:
+        return _with_gate_audit(analysis, gate_audit)
+
     direction = _direction(trend, structure)
     adx = assess_regime_adx(technical, regime, price_action, setup_direction=direction)
     breakdown = _confidence(trend, structure, context, execution, technical, price_action, volatility, correlation, session, adx)
     positive, negative = _reasons(trend, structure, regime, context, execution, technical, price_action, volatility, correlation, session, adx)
     if context.has_high_impact_event or (news_macro and any(item.is_high_impact for item in news_macro.related_calendar_events)):
-        return _no_trade(symbol, created_at, breakdown, regime, negative, "Yüksek etkili veri riski tanımlanan zaman aralığında.", profile)
+        return finish(_no_trade(symbol, created_at, breakdown, regime, negative, "Yüksek etkili veri riski tanımlanan zaman aralığında.", profile))
     if volatility and volatility.data_anomaly:
-        return _no_trade(symbol, created_at, breakdown, regime, negative, "Volatilite kontrolü olası bir veri veya rollover anomalisi tespit etti.", profile)
+        gate_audit["volatility"] = "BLOCK"
+        return finish(_no_trade(symbol, created_at, breakdown, regime, negative, "Volatilite kontrolü olası bir veri veya rollover anomalisi tespit etti.", profile))
+    gate_audit["volatility"] = "PASS"
     if execution.spread_state == SpreadState.UNACCEPTABLE or not execution.data_is_fresh or execution.score < 35:
-        return _no_trade(symbol, created_at, breakdown, regime, negative, "Güvenilir bir manuel giriş için uygulama kalitesi yetersiz.", profile)
+        gate_audit["execution"] = "BLOCK"
+        return finish(_no_trade(symbol, created_at, breakdown, regime, negative, "Güvenilir bir manuel giriş için uygulama kalitesi yetersiz.", profile))
+    gate_audit["execution"] = "PASS"
     if technical and technical.quality_score < 40:
-        return _wait(symbol, created_at, breakdown, regime, positive, negative, "Teknik kanıt kalitesi yetersiz.", profile, WaitSeverity.NOT_READY)
+        return finish(_wait(symbol, created_at, breakdown, regime, positive, negative, "Teknik kanıt kalitesi yetersiz.", profile, WaitSeverity.NOT_READY))
     if adx.serious_contradiction and breakdown.technical < 55:
-        return _wait(symbol, created_at, breakdown, regime, positive, negative, adx.rationale, profile, WaitSeverity.HARD_BLOCK)
+        gate_audit["trend"] = "BLOCK"
+        return finish(_wait(symbol, created_at, breakdown, regime, positive, negative, adx.rationale, profile, WaitSeverity.HARD_BLOCK))
     if trend.state == AlignmentState.INSUFFICIENT_DATA:
-        return _wait(symbol, created_at, breakdown, regime, positive, negative, "Çoklu zaman dilimi trend uyumunun oluşması beklenmeli.", profile, WaitSeverity.NOT_READY)
+        gate_audit["trend"] = "BLOCK"
+        return finish(_wait(symbol, created_at, breakdown, regime, positive, negative, "Çoklu zaman dilimi trend uyumunun oluşması beklenmeli.", profile, WaitSeverity.NOT_READY))
     trend_path = assess_trend_path(trend, direction)
     if trend.state == AlignmentState.MIXED and trend_path.path == TrendPath.BLOCK:
-        return _wait(symbol, created_at, breakdown, regime, positive, negative, "Çoklu zaman dilimi trend uyumunun oluşması beklenmeli.", profile, WaitSeverity.SOFT_CONFLICT)
+        gate_audit["trend"] = "BLOCK"
+        return finish(_wait(symbol, created_at, breakdown, regime, positive, negative, "Çoklu zaman dilimi trend uyumunun oluşması beklenmeli.", profile, WaitSeverity.SOFT_CONFLICT))
+    gate_audit["trend"] = "PASS"
     if regime.regime == MarketRegime.MANIPULATION:
-        return _no_trade(symbol, created_at, breakdown, regime, negative, "Manipülasyon rejiminde yeni giriş için risk kabul edilemez.", profile)
+        return finish(_no_trade(symbol, created_at, breakdown, regime, negative, "Manipülasyon rejiminde yeni giriş için risk kabul edilemez.", profile))
     if regime.regime.value in {"compression", "unknown"}:
-        return _wait(symbol, created_at, breakdown, regime, positive, negative, "Teyitli kapanış ve yapı doğrulaması beklenmeli.", profile, WaitSeverity.NOT_READY)
+        return finish(_wait(symbol, created_at, breakdown, regime, positive, negative, "Teyitli kapanış ve yapı doğrulaması beklenmeli.", profile, WaitSeverity.NOT_READY))
     if direction is None:
         severity = WaitSeverity.HARD_BLOCK if _strong_structure_contradiction(trend, structure) else WaitSeverity.NOT_READY
-        return _wait(symbol, created_at, breakdown, regime, positive, negative, "Trend ve piyasa yapısı yönsel bir avantaj sunmuyor.", profile, severity)
+        gate_audit["structure"] = "BLOCK"
+        return finish(_wait(symbol, created_at, breakdown, regime, positive, negative, "Trend ve piyasa yapısı yönsel bir avantaj sunmuyor.", profile, severity))
+    gate_audit["structure"] = "PASS"
     evidence_direction = EvidenceDirection.BULLISH if direction == TrendDirection.BULLISH else EvidenceDirection.BEARISH
     if technical and technical.dominant_direction not in {EvidenceDirection.NEUTRAL, evidence_direction} and technical.quality_score >= 55:
-        return _wait(symbol, created_at, breakdown, regime, positive, negative, "Teknik göstergeler trend ve piyasa yapısıyla belirgin biçimde çelişiyor.", profile, WaitSeverity.HARD_BLOCK)
+        return finish(_wait(symbol, created_at, breakdown, regime, positive, negative, "Teknik göstergeler trend ve piyasa yapısıyla belirgin biçimde çelişiyor.", profile, WaitSeverity.HARD_BLOCK))
     if price_action:
         supporting = price_action.bullish_score if direction == TrendDirection.BULLISH else price_action.bearish_score
         opposing = price_action.bearish_score if direction == TrendDirection.BULLISH else price_action.bullish_score
         if opposing > supporting + 15:
-            return _wait(symbol, created_at, breakdown, regime, positive, negative, "Fiyat hareketi kanıtları önerilen yönle çelişiyor.", profile, WaitSeverity.HARD_BLOCK)
+            gate_audit["price_action"] = "BLOCK"
+            return finish(_wait(symbol, created_at, breakdown, regime, positive, negative, "Fiyat hareketi kanıtları önerilen yönle çelişiyor.", profile, WaitSeverity.HARD_BLOCK))
+    gate_audit["price_action"] = "PASS"
     news_direction, news_strength = _news_macro_direction(news_macro)
     news_expected = Direction.BULLISH if direction == TrendDirection.BULLISH else Direction.BEARISH
     if news_direction not in {Direction.NEUTRAL, Direction.UNKNOWN, news_expected} and news_strength >= 35:
-        return _wait(symbol, created_at, breakdown, regime, positive, negative, "Haber ve makro kanıtlar teknik yönle belirgin biçimde çelişiyor.", profile, WaitSeverity.SOFT_CONFLICT)
+        return finish(_wait(symbol, created_at, breakdown, regime, positive, negative, "Haber ve makro kanıtlar teknik yönle belirgin biçimde çelişiyor.", profile, WaitSeverity.SOFT_CONFLICT))
     if news_macro and "beklemek" in news_macro.narrative.lower():
-        return _wait(symbol, created_at, breakdown, regime, positive, negative, news_macro.narrative, profile, WaitSeverity.NOT_READY)
+        return finish(_wait(symbol, created_at, breakdown, regime, positive, negative, news_macro.narrative, profile, WaitSeverity.NOT_READY))
     if correlation and correlation.direction not in {EvidenceDirection.NEUTRAL, evidence_direction} and correlation.score >= 70:
-        return _wait(symbol, created_at, breakdown, regime, positive, negative, "Varlık kataloğundaki korelasyon kanıtları kurulumla belirgin biçimde çelişiyor.", profile, WaitSeverity.SOFT_CONFLICT)
+        gate_audit["correlation"] = "BLOCK"
+        return finish(_wait(symbol, created_at, breakdown, regime, positive, negative, "Varlık kataloğundaki korelasyon kanıtları kurulumla belirgin biçimde çelişiyor.", profile, WaitSeverity.SOFT_CONFLICT))
+    gate_audit["correlation"] = "PASS"
     if _is_chase(direction, technical, price_action, structure.zones, price):
-        return _wait(symbol, created_at, breakdown, regime, positive, negative, "Kurulum yönsel olarak güçlü ancak karşıt bölge yakınında fazla uzamış; fiyat kovalanmamalı.", profile, WaitSeverity.HARD_BLOCK)
+        return finish(_wait(symbol, created_at, breakdown, regime, positive, negative, "Kurulum yönsel olarak güçlü ancak karşıt bölge yakınında fazla uzamış; fiyat kovalanmamalı.", profile, WaitSeverity.HARD_BLOCK))
     idea, validation = build_trade_plan(
         direction=direction,
         reference_price=price,
@@ -157,33 +210,61 @@ def decide(
     )
     if idea is None:
         reason = validation.problems[0] if validation.problems else "Savunulabilir bir işlem planı bulunmuyor."
-        return _wait(
+        _mark_trade_plan_failure(gate_audit, validation)
+        return finish(_wait(
             symbol, created_at, breakdown, regime, positive, negative, reason,
             profile, WaitSeverity.HARD_BLOCK, trade_plan_validation=validation,
+        ))
+    gate_audit["stop"] = "PASS"
+    gate_audit["targets"] = "PASS"
+    gate_audit["min_rr"] = "PASS"
+    distance = assess_execution_distance(
+        symbol, profile, idea, validation, spread=execution.spread,
+    ) if profile is not None else None
+    if distance is not None and not distance.passed:
+        gate_audit["execution_distance"] = "BLOCK"
+        blocked_validation = replace(
+            validation,
+            is_valid=False,
+            problems=(f"{EXECUTION_DISTANCE_CODE}: {distance.reason}",),
+            notes=tuple(validation.notes) + (
+                f"stop_distance_{distance.distance_unit}={distance.stop_distance_units:.2f}",
+                f"stop_distance_atr={distance.stop_distance_atr:.2f}",
+                f"tp1_distance_{distance.distance_unit}={distance.tp1_distance_units:.2f}",
+                f"tp1_distance_atr={distance.tp1_distance_atr:.2f}",
+            ),
         )
+        return finish(_wait(
+            symbol, created_at, breakdown, regime, positive, negative,
+            distance.reason, profile, WaitSeverity.HARD_BLOCK,
+            trade_plan_validation=blocked_validation,
+        ))
+    gate_audit["execution_distance"] = "PASS"
     quality = classify_setup_quality(
         direction=direction, trend=trend, structure=structure, regime=regime,
         execution=execution, technical=technical, price_action=price_action,
         correlation=correlation, adx=adx,
     )
     if quality == SetupQuality.B:
-        return _wait(
+        gate_audit["quality"] = "BLOCK"
+        return finish(_wait(
             symbol, created_at, breakdown, regime, positive, negative,
             "Kurulum oluşuyor ancak A/A+ işlem kalitesi için ek teyit gerekiyor.",
             profile, WaitSeverity.NOT_READY, quality,
-        )
+        ))
+    gate_audit["quality"] = "PASS"
     decision = Decision.BUY if direction == TrendDirection.BULLISH else Decision.SELL
     confidence = _overall_confidence(breakdown, regime.confidence, profile.confidence_weights if profile else None)
     if news_direction == news_expected and news_strength:
         positive.append(AnalysisReason("news_macro", news_macro.narrative, min(100, news_strength), "NewsMacroIntelligence"))
-    return MarketAnalysis(
+    return finish(MarketAnalysis(
         symbol, created_at, decision, confidence, regime.regime, breakdown,
         f"{decision.value}: kapanmış mum trendi, teknik yapı, piyasa yapısı, volatilite, bağlam ve uygulama kontrolleri geçildi.",
         tuple(positive), tuple(negative),
         invalidation_conditions=("Fiyat, piyasa yapısı ve ATR ile belirlenen geçersizlik seviyesinin ötesinde kapanır.",),
         zones=tuple(structure.zones), trade_idea=idea, data_quality_notes=tuple(execution.notes),
         setup_quality=quality, trade_plan_validation=validation,
-    )
+    ))
 
 
 @dataclass(frozen=True)

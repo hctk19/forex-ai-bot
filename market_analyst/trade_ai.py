@@ -292,6 +292,7 @@ def build_trade_review_prompt(snapshot: Mapping[str, object]) -> str:
         "Respond in Turkish. Use concise, professional trading language. "
         "Review ONLY the supplied evidence. Never invent news, prices, indicators, "
         "support/resistance or events. Do not alter or manufacture Entry, SL or TP levels. "
+        "Do not invent or infer unnamed support/resistance levels. "
         "Do not turn WAIT into BUY/SELL and do not change BUY to SELL or SELL to BUY. "
         "Be skeptical about unrealistic Entry/SL/TP distances. Check that targets are "
         "supported by supplied real zones and that SL reflects structural invalidation. "

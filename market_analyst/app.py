@@ -43,6 +43,7 @@ from .openai_gateway import OpenAIGateway
 from .contextual_evidence import assess_session
 from .trade_ai import OpenAITradeReviewer
 from .web_research import OpenAITradeWebResearcher
+from .execution_distance import EXECUTION_DISTANCE_CODE, instrument_distance_unit
 
 LOG = logging.getLogger("market_analyst")
 _DEFAULT_INTERPRETER = object()
@@ -52,8 +53,16 @@ _CANDIDATE_BLOCKERS = (
     "NO_DIRECTION", "TREND_ALIGNMENT", "QUALITY_THRESHOLD", "SESSION_GATE",
     "FRESHNESS_GATE", "STRUCTURE_GATE", "VOLATILITY_GATE", "CHASE_GATE",
     "TRADE_PLAN", "STOP_VALIDATION", "TARGET_VALIDATION", "MIN_RR",
-    "EXECUTION_GATE", "OTHER",
+    "EXECUTION_GATE", "PRICE_ACTION_CONTRADICTION",
+    "CORRELATION_CONTRADICTION", "MANIPULATION_REGIME",
+    "CONFIRMATION_MISSING", "MACRO_NEWS_CONFLICT", "EXECUTION_DISTANCE", "OTHER",
 )
+_FUNNEL_GATE_FIELDS = (
+    "volatility", "execution", "trend", "structure", "price_action",
+    "correlation", "stop", "targets", "min_rr", "execution_distance",
+    "quality",
+)
+_FUNNEL_GATE_STATES = {"PASS", "BLOCK", "NOT_EVALUATED"}
 _PERSISTENCE_STATUS_LOGGED: set[str] = set()
 _RUNTIME_INSTANCE_ID = uuid.uuid4().hex[:12]
 _RUNTIME_STARTED_AT = datetime.now(UTC)
@@ -353,7 +362,7 @@ def _scan_once_impl(
                                 trend_trace["actual_alignment"],
                             )
                 if raw_direction in {"BUY", "SELL"}:
-                    audit = _candidate_gate_audit(diagnostic["blocked_at"])
+                    audit = _analysis_gate_audit(analysis, diagnostic["blocked_at"])
                     LOG.debug(
                         "CANDIDATE_GATE_AUDIT | symbol=%s | direction=%s | confidence=%s | "
                         "quality=%s | trend=%s | structure=%s | volatility=%s | "
@@ -365,10 +374,32 @@ def _scan_once_impl(
                         audit["execution"], audit["stop"], audit["targets"],
                         audit["min_rr"], diagnostic["blocked_at"],
                     )
+            distance_metrics = _trade_plan_distance_metrics(analysis)
+            distance_reached = (
+                analysis.decision in {Decision.BUY, Decision.SELL}
+                or diagnostic is not None
+                and diagnostic["blocked_at"] == "EXECUTION_DISTANCE"
+            )
+            if distance_reached and distance_metrics["stop_distance"] != "unknown":
+                LOG.info(
+                    "EXECUTION_DISTANCE_GATE | symbol=%s | result=%s | unit=%s | "
+                    "stop_distance=%s | stop_distance_atr=%s | tp1_distance=%s | "
+                    "tp1_distance_atr=%s | minimum_rr=%s | actual_rr=%s",
+                    profile.symbol,
+                    "BLOCK" if diagnostic and diagnostic["blocked_at"] == "EXECUTION_DISTANCE" else "PASS",
+                    distance_metrics["unit"], distance_metrics["stop_distance"],
+                    distance_metrics["stop_distance_atr"], distance_metrics["tp1_distance"],
+                    distance_metrics["tp1_distance_atr"], distance_metrics["minimum_rr"],
+                    distance_metrics["actual_rr"],
+                )
             pending_analyses.append({
                 "profile": profile, "analysis": analysis,
                 "news_macro": news_macro, "now": now,
                 "raw_direction": raw_direction, "diagnostic": diagnostic,
+                "gate_audit": _analysis_gate_audit(
+                    analysis,
+                    diagnostic["blocked_at"] if diagnostic is not None else None,
+                ),
             })
         except MarketDataUnavailable as exc:
             counts["DATA_UNAVAILABLE"] += 1
@@ -400,10 +431,11 @@ def _scan_once_impl(
     LOG.info(
         "SIGNAL_STARVATION_STATUS | window=24h | scans=%s | "
         "deterministic_actionable=%s | A_plus=%s | A=%s | ai_approved=%s | "
-        "telegram_sent=%s | status=%s",
+        "telegram_sent=%s | top_blockers=%s | status=%s",
         starvation["scans"], starvation["deterministic_actionable"],
         starvation["A_plus"], starvation["A"], starvation["ai_approved"],
-        starvation["telegram_sent"], starvation["status"],
+        starvation["telegram_sent"], _top_blockers(candidate_blockers),
+        starvation["status"],
     )
     LOG.info("SCAN_STAGE | stage=twelvedata | seconds=%.4f", twelvedata_seconds)
     LOG.info("SCAN_STAGE | stage=analysis | seconds=%.4f", analysis_seconds)
@@ -632,30 +664,47 @@ def _select_ai_review_candidate(candidates):
     return sorted(candidates, key=selection_key)[0]
 
 
-def _candidate_gate_audit(first_blocker: str) -> dict[str, str]:
-    """Describe only gates known to have run before the recorded first blocker."""
+def _analysis_gate_audit(analysis, first_blocker: str | None) -> dict[str, str]:
+    """Use the audit emitted by the real decision path whenever it is available."""
+    context = getattr(analysis, "review_context", {})
+    recorded = context.get("decision_gate_audit") if isinstance(context, dict) else None
+    if isinstance(recorded, dict) and all(
+        recorded.get(name) in _FUNNEL_GATE_STATES for name in _FUNNEL_GATE_FIELDS
+    ):
+        return {name: recorded[name] for name in _FUNNEL_GATE_FIELDS}
+    return _candidate_gate_audit(first_blocker)
+
+
+def _candidate_gate_audit(first_blocker: str | None) -> dict[str, str]:
+    """Legacy fallback for synthetic analyses without a runtime decision audit.
+
+    Production analyses use ``decision_gate_audit`` generated inside ``decide``.
+    This fallback intentionally mirrors the current return order there so tests
+    that construct a bare analysis cannot overstate a later pass count.
+    """
     gate_order = (
-        ("NO_DIRECTION", None),
-        ("TREND_ALIGNMENT", "trend"),
-        ("QUALITY_THRESHOLD", None),
         ("SESSION_GATE", None),
-        ("FRESHNESS_GATE", None),
-        ("STRUCTURE_GATE", "structure"),
         ("VOLATILITY_GATE", "volatility"),
-        ("CHASE_GATE", "price_action"),
-        ("OTHER", "correlation"),
         ("EXECUTION_GATE", "execution"),
+        ("FRESHNESS_GATE", "execution"),
+        ("CONFIRMATION_MISSING", None),
+        ("TREND_ALIGNMENT", "trend"),
+        ("MANIPULATION_REGIME", None),
+        ("NO_DIRECTION", "structure"),
+        ("STRUCTURE_GATE", "structure"),
+        ("PRICE_ACTION_CONTRADICTION", "price_action"),
+        ("MACRO_NEWS_CONFLICT", None),
+        ("CORRELATION_CONTRADICTION", "correlation"),
+        ("CHASE_GATE", None),
         ("TRADE_PLAN", None),
         ("STOP_VALIDATION", "stop"),
         ("TARGET_VALIDATION", "targets"),
         ("MIN_RR", "min_rr"),
+        ("EXECUTION_DISTANCE", "execution_distance"),
+        ("QUALITY_THRESHOLD", "quality"),
+        ("OTHER", None),
     )
-    result = {
-        name: "NOT_EVALUATED" for name in (
-            "trend", "structure", "volatility", "price_action", "correlation",
-            "execution", "stop", "targets", "min_rr",
-        )
-    }
+    result = {name: "NOT_EVALUATED" for name in _FUNNEL_GATE_FIELDS}
     blocker_index = next(
         (index for index, (blocker, _) in enumerate(gate_order) if blocker == first_blocker),
         None,
@@ -674,15 +723,33 @@ def _candidate_gate_audit(first_blocker: str) -> dict[str, str]:
 def _log_signal_funnel(pending, blockers, quality_counts) -> None:
     raw_buy = sum(item.get("raw_direction") == "BUY" for item in pending)
     raw_sell = sum(item.get("raw_direction") == "SELL" for item in pending)
-    raw = raw_buy + raw_sell
-    trend_pass = max(0, raw - blockers.get("TREND_ALIGNMENT", 0))
-    structure_pass = max(0, trend_pass - blockers.get("STRUCTURE_GATE", 0))
-    volatility_pass = max(0, structure_pass - blockers.get("VOLATILITY_GATE", 0))
-    price_action_pass = max(0, volatility_pass - blockers.get("CHASE_GATE", 0))
-    execution_pass = max(0, price_action_pass - blockers.get("EXECUTION_GATE", 0))
-    stop_pass = max(0, execution_pass - blockers.get("STOP_VALIDATION", 0))
-    target_pass = max(0, stop_pass - blockers.get("TARGET_VALIDATION", 0))
-    rr_pass = max(0, target_pass - blockers.get("MIN_RR", 0))
+    candidate_items = [
+        item for item in pending if item.get("raw_direction") in {"BUY", "SELL"}
+    ]
+    fields = _FUNNEL_GATE_FIELDS
+    audits = []
+    for item in candidate_items:
+        diagnostic = item.get("diagnostic")
+        recorded = item.get("gate_audit")
+        audits.append(
+            {name: recorded[name] for name in fields}
+            if isinstance(recorded, dict) and all(recorded.get(name) in _FUNNEL_GATE_STATES for name in fields)
+            else _analysis_gate_audit(
+                item["analysis"], diagnostic["blocked_at"] if diagnostic is not None else None,
+            )
+        )
+
+    def passed(field: str) -> int:
+        return sum(audit[field] == "PASS" for audit in audits)
+
+    reached_quality = [
+        item for item, audit in zip(candidate_items, audits)
+        if audit["quality"] in {"PASS", "BLOCK"}
+    ]
+    funnel_quality = {
+        quality: sum(item["analysis"].setup_quality.value == quality for item in reached_quality)
+        for quality in ("A+", "A", "B")
+    }
     actionable = sum(
         item["analysis"].decision in {Decision.BUY, Decision.SELL}
         and item["analysis"].setup_quality in {SetupQuality.A, SetupQuality.A_PLUS}
@@ -690,15 +757,18 @@ def _log_signal_funnel(pending, blockers, quality_counts) -> None:
     )
     LOG.info(
         "SIGNAL_FUNNEL | assets=%s | raw_buy=%s | raw_sell=%s | no_direction=%s | "
-        "trend_pass=%s | structure_pass=%s | volatility_pass=%s | "
-        "price_action_pass=%s | correlation_pass=%s | execution_pass=%s | "
-        "stop_pass=%s | target_pass=%s | rr_pass=%s | quality_A_plus=%s | "
+        "volatility_pass=%s | execution_pass=%s | trend_pass=%s | "
+        "structure_pass=%s | price_action_pass=%s | correlation_pass=%s | "
+        "stop_pass=%s | target_pass=%s | rr_pass=%s | execution_distance_pass=%s | "
+        "quality_pass=%s | quality_A_plus=%s | "
         "quality_A=%s | quality_B=%s | deterministic_actionable=%s",
         len(pending), raw_buy, raw_sell, blockers.get("NO_DIRECTION", 0),
-        trend_pass, structure_pass, volatility_pass, price_action_pass,
-        "unknown", execution_pass, stop_pass, target_pass, rr_pass,
-        quality_counts.get("A+", 0), quality_counts.get("A", 0),
-        quality_counts.get("B", 0), actionable,
+        passed("volatility"), passed("execution"), passed("trend"),
+        passed("structure"), passed("price_action"), passed("correlation"),
+        passed("stop"), passed("targets"), passed("min_rr"),
+        passed("execution_distance"), passed("quality"),
+        funnel_quality["A+"], funnel_quality["A"],
+        funnel_quality["B"], actionable,
     )
 
 
@@ -724,10 +794,70 @@ def _log_near_misses(pending) -> None:
         diagnostic = item["diagnostic"]
         LOG.info(
             "SIGNAL_NEAR_MISS | rank=%s | symbol=%s | direction=%s | "
-            "confidence=%s | quality=%s | first_blocker=%s | failed_gate_count=%s",
+            "confidence=%s | quality=%s | first_blocker=%s | failed_gate_count=%s | "
+            "stop_distance_pips=%s | stop_distance_points=%s | stop_distance_atr=%s | "
+            "tp1_distance_pips=%s | tp1_distance_points=%s | tp1_distance_atr=%s | "
+            "minimum_rr=%s | actual_rr=%s",
             rank, analysis.asset, item["raw_direction"], analysis.confidence,
-            analysis.setup_quality.value, diagnostic["blocked_at"], "unknown",
+            analysis.setup_quality.value, diagnostic["blocked_at"], 1,
+            *_near_miss_distance_values(analysis),
         )
+
+
+def _trade_plan_distance_metrics(analysis) -> dict[str, object]:
+    validation = analysis.trade_plan_validation
+    if validation is None or validation.stop_distance <= 0:
+        return {
+            "unit": "unknown", "stop_distance": "unknown",
+            "stop_distance_atr": "unknown", "tp1_distance": "unknown",
+            "tp1_distance_atr": "unknown", "minimum_rr": "unknown",
+            "actual_rr": "unknown",
+        }
+    try:
+        unit_size, unit = instrument_distance_unit(analysis.asset)
+    except ValueError:
+        unit_size, unit = 1.0, "puan"
+    actual_rr = (
+        float(validation.tp_rr_values[0])
+        if validation.tp_rr_values else None
+    )
+    tp1_distance = (
+        actual_rr * validation.stop_distance if actual_rr is not None else None
+    )
+    tp1_atr = (
+        tp1_distance / validation.setup_atr
+        if tp1_distance is not None and validation.setup_atr > 0 else None
+    )
+    return {
+        "unit": unit,
+        "stop_distance": round(validation.stop_distance / unit_size, 2),
+        "stop_distance_atr": round(validation.stop_atr_multiple, 2),
+        "tp1_distance": round(tp1_distance / unit_size, 2) if tp1_distance is not None else "unknown",
+        "tp1_distance_atr": round(tp1_atr, 2) if tp1_atr is not None else "unknown",
+        "minimum_rr": round(validation.minimum_rr, 2),
+        "actual_rr": round(actual_rr, 2) if actual_rr is not None else "unknown",
+    }
+
+
+def _near_miss_distance_values(analysis) -> tuple[object, ...]:
+    metrics = _trade_plan_distance_metrics(analysis)
+    stop_pips = metrics["stop_distance"] if metrics["unit"] == "pip" else "unknown"
+    stop_points = metrics["stop_distance"] if metrics["unit"] == "puan" else "unknown"
+    tp1_pips = metrics["tp1_distance"] if metrics["unit"] == "pip" else "unknown"
+    tp1_points = metrics["tp1_distance"] if metrics["unit"] == "puan" else "unknown"
+    return (
+        stop_pips, stop_points, metrics["stop_distance_atr"],
+        tp1_pips, tp1_points, metrics["tp1_distance_atr"],
+        metrics["minimum_rr"], metrics["actual_rr"],
+    )
+
+
+def _top_blockers(blockers: dict[str, int]) -> str:
+    ranked = sorted(
+        ((name, count) for name, count in blockers.items() if count),
+        key=lambda item: (-item[1], item[0]),
+    )[:3]
+    return "current_scan[" + ",".join(f"{name}:{count}" for name, count in ranked) + "]"
 
 
 def _sleep(reason: str, seconds: float) -> None:
@@ -1118,6 +1248,8 @@ def _candidate_blocker(analysis) -> str:
     plan_reason = problems or reason
     if any(token in reason for token in ("yeterince güncel değil", "cache yaşı", "verisi mevcut değil")):
         return "FRESHNESS_GATE"
+    if EXECUTION_DISTANCE_CODE.casefold() in problems:
+        return "EXECUTION_DISTANCE"
     if validation is not None and not validation.is_valid:
         if "minimum risk/getiri" in plan_reason:
             return "MIN_RR"
@@ -1130,6 +1262,16 @@ def _candidate_blocker(analysis) -> str:
         return "EXECUTION_GATE"
     if "yüksek etkili" in reason or "seans" in reason:
         return "SESSION_GATE"
+    if "manipülasyon rejiminde" in reason:
+        return "MANIPULATION_REGIME"
+    if "fiyat hareketi kanıtları" in reason and "çelişiyor" in reason:
+        return "PRICE_ACTION_CONTRADICTION"
+    if "korelasyon kanıtları" in reason and "çelişiyor" in reason:
+        return "CORRELATION_CONTRADICTION"
+    if "haber ve makro kanıtlar" in reason and "çelişiyor" in reason:
+        return "MACRO_NEWS_CONFLICT"
+    if "teyitli kapanış ve yapı doğrulaması" in reason:
+        return "CONFIRMATION_MISSING"
     if any(token in reason for token in ("volatilite", "rollover anomalisi")):
         return "VOLATILITY_GATE"
     if any(token in reason for token in ("fazla uzamış", "fiyat kovalanmamalı")):
@@ -1140,7 +1282,9 @@ def _candidate_blocker(analysis) -> str:
         return "NO_DIRECTION"
     if any(token in reason for token in ("trend uyumu", "teknik göstergeler", "adx", "trend işlemi")):
         return "TREND_ALIGNMENT"
-    if any(token in reason for token in ("a/a+", "teknik kanıt kalitesi", "ek teyit")):
+    if "teknik kanıt kalitesi" in reason:
+        return "CONFIRMATION_MISSING"
+    if any(token in reason for token in ("a/a+", "ek teyit")):
         return "QUALITY_THRESHOLD"
     if any(token in reason for token in ("işlem planı", "kurulum atr", "referans fiyat")):
         return "TRADE_PLAN"
