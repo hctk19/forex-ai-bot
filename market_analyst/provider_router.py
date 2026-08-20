@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import os
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Mapping
 
@@ -397,22 +397,71 @@ class HybridMarketDataProvider:
         # Use the provider clock so deterministic cache/budget simulations and
         # runtime completion checks share one notion of "now".
         now = _market_data.datetime.now(UTC)
-        freshness = _market_data.evaluate_freshness(
-            timestamps[-1], _expected_latest_completed_candle(symbol, timeframe, now),
-            # Do not reject a valid completed candle merely because the
-            # provider's cache is intentionally reused within its configured
-            # scan window.  Expected-bar lag is handled explicitly below.
-            None, _yahoo_market_is_open(symbol, now),
+        usable, reason, _ = self._commodity_freshness(
+            symbol, timeframe, timestamps[-1],
+            kwargs.get("minimum_refresh_seconds"), now,
+            evaluator=_market_data.evaluate_freshness,
+        )
+        return usable, reason
+
+    @staticmethod
+    def _commodity_freshness(
+        symbol, timeframe, latest, freshness_limit, now, *, evaluator=None,
+    ):
+        """One completion/freshness truth for selected commodity candles.
+
+        Provider candles use open timestamps.  Freshness therefore measures
+        age from the candle close, not from its open, and tolerates a missing
+        theoretical UTC boundary only within the configured provider refresh
+        window.  This avoids false WTI session-boundary rejections without
+        allowing genuinely stale series through.
+        """
+
+        expected = _expected_latest_completed_candle(symbol, timeframe, now)
+        market_open = _yahoo_market_is_open(symbol, now)
+        # Keep the shared evaluator in the path so its closed-session and
+        # diagnostic contract remains the common baseline.
+        baseline = (evaluator or evaluate_freshness)(
+            latest, expected, freshness_limit, market_open,
             "NOT_NEEDED", False, now=now,
         )
-        if not freshness.data_fresh and freshness.reason == "EXPECTED_COMPLETED_CANDLE_MISSING":
-            allowed_lag = kwargs.get("minimum_refresh_seconds")
-            expected = freshness.expected_latest_completed_candle
-            if allowed_lag is not None and expected is not None:
-                lag = (expected - timestamps[-1]).total_seconds()
-                if 0 < lag <= max(0, int(allowed_lag)):
-                    return True, "CACHE_GRACE_EXPECTED_LAG"
-        return (True, "OK") if freshness.data_fresh else (False, freshness.reason)
+        if latest is None:
+            return False, baseline.reason, expected
+        latest = latest.astimezone(UTC)
+        now = now.astimezone(UTC)
+        if latest > now:
+            LOG.warning(
+                "FUTURE_CANDLE_REJECTED | provider=canonical | symbol=%s | "
+                "timeframe=%s | timestamp=%s | scan_utc=%s",
+                symbol, timeframe.value, latest.isoformat(), now.isoformat(),
+            )
+            return False, "FUTURE_CANDLE_REJECTED", expected
+        duration = timedelta(seconds=YFinanceProvider.SECONDS[timeframe])
+        completed_at = latest + duration
+        # Each adapter's completed-candle contract removes its live bar before
+        # routing.  Do not reclassify an adapter-confirmed commodity candle as
+        # live merely because its session timestamp is not aligned to a
+        # theoretical UTC boundary.
+        if market_open is False:
+            return True, "MARKET_CLOSED_LAST_COMPLETED_VALID", expected
+
+        configured = (
+            max(0, int(freshness_limit))
+            if freshness_limit is not None else int(duration.total_seconds())
+        )
+        allowed_seconds = max(int(duration.total_seconds()), configured)
+        close_age = max(0.0, (now - completed_at).total_seconds())
+        expected_gap = (
+            max(0.0, (expected - latest).total_seconds())
+            if expected is not None else 0.0
+        )
+        if expected_gap > allowed_seconds:
+            return False, "EXPECTED_COMPLETED_CANDLE_MISSING", expected
+        if close_age > allowed_seconds:
+            return False, "CANDLE_AGE_LIMIT_EXCEEDED", expected
+        if baseline.data_fresh:
+            return True, baseline.reason, expected
+        return True, "FRESH_WITHIN_PROVIDER_TOLERANCE", expected
 
     def _accept_commodity_series(
         self, symbol, timeframe, limit, candles, provider, kwargs, *,
@@ -802,35 +851,37 @@ class HybridMarketDataProvider:
             }
 
     def commodity_data_status(self) -> tuple[dict[str, object], ...]:
-        """Return five deterministic end-of-scan commodity telemetry records."""
-        now = datetime.now(UTC)
+        """Return the authoritative five-commodity end-of-scan readiness."""
+        now = _market_data.datetime.now(UTC)
         statuses = []
         for symbol in COMMODITY_STATUS_ORDER:
             timeframes: dict[Timeframe, dict[str, object]] = {}
             for timeframe in COMMODITY_TIMEFRAMES:
                 record = dict(self._commodity_tf.get((symbol, timeframe), {}))
                 latest = record.get("latest_completed")
-                expected = _expected_latest_completed_candle(symbol, timeframe, now)
-                fresh = evaluate_freshness(
-                    latest, expected, record.get("freshness_limit_seconds"),
-                    _yahoo_market_is_open(symbol, now),
-                    self._pre_analysis_refresh.get((symbol, timeframe), "NOT_NEEDED"),
-                    False, now=now,
+                usable, freshness_reason, expected = self._commodity_freshness(
+                    symbol, timeframe, latest,
+                    record.get("freshness_limit_seconds"), now,
                 )
                 provider = record.get("provider")
                 resampled = bool(record.get("resampled", False))
                 display_provider = (
                     f"{provider}_resampled" if provider and resampled else provider
                 )
-                usable = bool(record.get("rows", 0)) and fresh.data_fresh
+                sufficient = bool(record.get("rows", 0)) and int(record.get("rows", 0)) >= int(record.get("limit", 1))
+                usable = sufficient and usable
                 timeframes[timeframe] = {
                     **record,
                     "provider": provider,
                     "display_provider": display_provider,
                     "expected_completed": expected,
-                    "fresh": fresh.data_fresh,
+                    "fresh": usable,
                     "usable": usable,
-                    "reason": record.get("reason") if usable else fresh.reason if latest else record.get("reason", "UNAVAILABLE"),
+                    "reason": record.get("reason") if usable else (
+                        "INSUFFICIENT_COMPLETED_CANDLES" if latest and not sufficient
+                        else freshness_reason if latest
+                        else record.get("reason", "UNAVAILABLE")
+                    ),
                 }
             reference = self._commodity_reference.get(symbol)
             if reference is None:
@@ -845,12 +896,50 @@ class HybridMarketDataProvider:
                             "priority": {Timeframe.M5: 3, Timeframe.M15: 2, Timeframe.H1: 1}[timeframe],
                         }
                         break
-            statuses.append({
+            missing = tuple(
+                timeframe.value for timeframe in COMMODITY_TIMEFRAMES
+                if not timeframes[timeframe].get("rows")
+            )
+            stale = tuple(
+                timeframe.value for timeframe in COMMODITY_TIMEFRAMES
+                if timeframes[timeframe].get("rows") and not timeframes[timeframe]["usable"]
+            )
+            selected = tuple(
+                f"{timeframe.value}:{timeframes[timeframe]['display_provider']}"
+                for timeframe in COMMODITY_TIMEFRAMES
+                if timeframes[timeframe].get("display_provider")
+            )
+            reference_ready = reference is not None
+            usable_for_analysis = (
+                not missing and not stale and reference_ready
+                and all(timeframes[item]["usable"] for item in COMMODITY_TIMEFRAMES)
+            )
+            reason = (
+                "READY" if usable_for_analysis
+                else "MISSING_TIMEFRAMES:" + ",".join(missing) if missing
+                else "STALE_TIMEFRAMES:" + ",".join(stale) if stale
+                else "REFERENCE_UNAVAILABLE"
+            )
+            status = {
                 "symbol": symbol,
                 "timeframes": timeframes,
                 "reference": reference,
-                "usable_for_analysis": all(timeframes[item]["usable"] for item in COMMODITY_TIMEFRAMES),
-            })
+                "reference_ready": reference_ready,
+                "missing_timeframes": missing,
+                "stale_timeframes": stale,
+                "selected_providers": selected,
+                "readiness_reason": reason,
+                "usable_for_analysis": usable_for_analysis,
+            }
+            LOG.info(
+                "COMMODITY_FINAL_READINESS | symbol=%s | usable=%s | "
+                "missing_timeframes=%s | stale_timeframes=%s | "
+                "selected_providers=%s | reference_ready=%s | reason=%s",
+                symbol, str(usable_for_analysis).lower(),
+                ",".join(missing) or "none", ",".join(stale) or "none",
+                ",".join(selected) or "none", str(reference_ready).lower(), reason,
+            )
+            statuses.append(status)
         return tuple(statuses)
 
     def reset_scan_metrics(self) -> None:

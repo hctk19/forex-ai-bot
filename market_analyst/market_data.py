@@ -23,6 +23,7 @@ from contextlib import closing
 from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .models import Candle, Timeframe
 from .request_budget import BudgetSnapshot, RequestBudget, RequestBudgetExhausted
@@ -247,18 +248,21 @@ class TwelveDataV2Provider:
             if timeframe == Timeframe.WEEKLY and symbol in self.DAILY_RESAMPLED_WEEKLY_SYMBOLS:
                 candles = self._daily_resampled_weekly(symbol, limit)
             else:
-                payload = self._get("time_series", {"symbol": symbol, "interval": self.INTERVALS[timeframe], "outputsize": limit + 1, "apikey": self.api_key, "format": "JSON"})
+                payload = self._get("time_series", {
+                    "symbol": symbol, "interval": self.INTERVALS[timeframe],
+                    "outputsize": limit + 1, "apikey": self.api_key,
+                    "format": "JSON", "timezone": "UTC",
+                })
                 values = payload.get("values")
                 if not isinstance(values, list) or len(values) < 2:
                     raise TwelveDataUnavailable(_twelvedata_payload_error(payload, symbol, self.INTERVALS[timeframe]))
-                # Twelve Data returns newest first. The newest item may still be live.
-                closed = []
-                for item in reversed(values[1:]):
-                    closed.append({
-                        "timestamp": _provider_timestamp(item["datetime"]), "open": item["open"], "high": item["high"],
-                        "low": item["low"], "close": item["close"], "volume": item.get("volume"), "completed": True,
-                    })
-                candles = tuple(normalize_candles(closed, symbol=symbol, timeframe=timeframe, provider="twelvedata-v2").candles)
+                candles = _completed_twelvedata_candles(
+                    values, symbol=symbol, timeframe=timeframe, limit=limit,
+                    # Intraday output is explicitly requested in UTC.  Daily
+                    # and weekly values are provider trading dates and remain
+                    # UTC calendar boundaries for the V2 candle contract.
+                    timezone_name="UTC", now=datetime.now(UTC),
+                )
         except TwelveDataRateLimited:
             self._open_route_circuit(symbol, timeframe, "RATE_LIMITED")
             fallback = self._read_cache(key, allow_stale=True)
@@ -284,21 +288,19 @@ class TwelveDataV2Provider:
         payload = self._get("time_series", {
             "symbol": symbol, "interval": self.INTERVALS[Timeframe.DAILY],
             "outputsize": daily_output, "apikey": self.api_key, "format": "JSON",
+            "timezone": "UTC",
         })
         values = payload.get("values")
         if not isinstance(values, list) or len(values) < 2:
             raise TwelveDataUnavailable(
                 _twelvedata_payload_error(payload, symbol, self.INTERVALS[Timeframe.DAILY], weekly_fallback=True)
             )
-        daily = tuple(normalize_candles((
-            {
-                "timestamp": _provider_timestamp(item["datetime"]), "open": item["open"],
-                "high": item["high"], "low": item["low"], "close": item["close"],
-                "volume": item.get("volume"), "completed": True,
-            }
-            for item in reversed(values)
-        ), symbol=symbol, timeframe=Timeframe.DAILY, provider="twelvedata-v2").candles)
-        weekly = _resample_completed_weeks(daily, datetime.now(UTC))
+        now = datetime.now(UTC)
+        daily = _completed_twelvedata_candles(
+            values, symbol=symbol, timeframe=Timeframe.DAILY,
+            limit=daily_output, timezone_name="UTC", now=now,
+        )
+        weekly = _resample_completed_weeks(daily, now)
         if len(weekly) < limit:
             raise TwelveDataUnavailable(
                 f"INSUFFICIENT_DAILY_FOR_WEEKLY_RESAMPLE | symbol={symbol} | daily={len(daily)} | weekly={len(weekly)} | required={limit}"
@@ -724,11 +726,70 @@ class TwelveDataV2Provider:
 LOG = logging.getLogger("market_analyst.twelvedata")
 
 
-def _provider_timestamp(value: object) -> str:
-    raw = str(value)
-    if len(raw) == 10:
-        return raw + "T00:00:00+00:00"
-    return raw if ("+" in raw[-6:] or raw.endswith("Z")) else raw.replace(" ", "T") + "+00:00"
+def _provider_timestamp(value: object, timezone_name: str = "UTC") -> str:
+    """Convert a TwelveData wall-clock timestamp to an explicit UTC instant.
+
+    TwelveData's default timezone differs by asset class (forex defaults to
+    Australia/Sydney).  Treating an offset-less value as UTC can therefore
+    move a candle into the future by many hours.  Runtime requests now ask for
+    UTC explicitly, while this parser also remains correct for exchange/IANA
+    timezone payloads used by diagnostics and tests.
+    """
+
+    raw = str(value).strip().replace("Z", "+00:00")
+    parsed = datetime.fromisoformat(raw.replace(" ", "T"))
+    if parsed.tzinfo is None:
+        try:
+            timezone = ZoneInfo(str(timezone_name or "UTC"))
+        except (ZoneInfoNotFoundError, ValueError):
+            timezone = UTC
+        parsed = parsed.replace(tzinfo=timezone)
+    return parsed.astimezone(UTC).isoformat()
+
+
+def _completed_twelvedata_candles(
+    values: Sequence[Mapping[str, object]], *, symbol: str,
+    timeframe: Timeframe, limit: int, timezone_name: str,
+    now: datetime,
+) -> tuple[Candle, ...]:
+    """Normalize one TD response and retain only candles completed by ``now``."""
+
+    now = now.astimezone(UTC)
+    rows = []
+    for item in reversed(values):
+        timestamp = datetime.fromisoformat(
+            _provider_timestamp(item["datetime"], timezone_name),
+        ).astimezone(UTC)
+        if timestamp > now:
+            LOG.warning(
+                "FUTURE_CANDLE_REJECTED | provider=twelvedata | symbol=%s | "
+                "timeframe=%s | timestamp=%s | scan_utc=%s",
+                symbol, timeframe.value, timestamp.isoformat(), now.isoformat(),
+            )
+            continue
+        if timestamp + timedelta(seconds=_timeframe_seconds(timeframe)) > now:
+            # Current provider bar: valid market data, but not completed yet.
+            continue
+        rows.append({
+            "timestamp": timestamp, "open": item["open"], "high": item["high"],
+            "low": item["low"], "close": item["close"],
+            "volume": item.get("volume"), "completed": True,
+        })
+    normalized = normalize_candles(
+        rows, symbol=symbol, timeframe=timeframe, provider="twelvedata-v2",
+    ).candles
+    return tuple(normalized[-limit:])
+
+
+def _timeframe_seconds(timeframe: Timeframe) -> int:
+    return {
+        Timeframe.M5: 300,
+        Timeframe.M15: 900,
+        Timeframe.H1: 3600,
+        Timeframe.H4: 14400,
+        Timeframe.DAILY: 86400,
+        Timeframe.WEEKLY: 604800,
+    }[timeframe]
 
 
 def _resample_completed_weeks(daily: Sequence[Candle], now: datetime) -> tuple[Candle, ...]:
