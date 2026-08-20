@@ -9,6 +9,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Mapping
 
+from .commodity_store import IG_CANONICAL_SOURCES
 from .ig_provider import IGMarketDataProvider, IGRateLimited, IGUnavailable
 from . import market_data as _market_data
 from .market_data import MarketDataUnavailable, TwelveDataV2Provider, evaluate_freshness
@@ -285,26 +286,42 @@ class HybridMarketDataProvider:
                         "UNAVAILABLE", td_reason,
                     )
 
-        # IG's existing method first returns its persistent canonical series;
-        # only if that is insufficient does it attempt IG REST, where its
-        # existing shared historical circuit remains authoritative.
-        try:
-            if not hasattr(self.ig, "get_completed_candles"):
-                raise IGUnavailable("IG_NOT_CONFIGURED")
-            self._log_commodity_selection(symbol, timeframe, "ig", td_reason)
-            candles = tuple(self.ig.get_completed_candles(symbol, timeframe, limit, **kwargs))
-            accepted, validation_reason = self._valid_commodity_history(
-                symbol, timeframe, candles, limit, **kwargs,
+        # M5 has an explicit production priority: TD -> persisted completed IG
+        # CHART candles -> Yahoo.  Reading the durable store directly prevents
+        # an unrelated IG REST allowance circuit from hiding valid stream data.
+        runtime_persisted_m5 = (
+            timeframe == Timeframe.M5
+            and isinstance(self.ig, IGMarketDataProvider)
+        )
+        if runtime_persisted_m5:
+            persisted_ig, ig_reason = self._persistent_ig_m5(
+                symbol, target, **kwargs,
             )
-            if accepted:
+            if persisted_ig is not None:
                 return self._accept_commodity_series(
-                    symbol, timeframe, limit, candles, self.ig, kwargs,
-                    requested_points=limit, received_points=len(candles), persisted=0,
-                    provider_reason="IG_CANONICAL_OR_REST",
+                    symbol, timeframe, limit, persisted_ig, self.ig, kwargs,
+                    requested_points=0, received_points=len(persisted_ig), persisted=0,
+                    provider_reason="PERSISTED_IG_M5",
                 )
-            ig_reason = validation_reason
-        except (MarketDataUnavailable, TypeError) as exc:
-            ig_reason = _ig_failure_reason(exc)
+        else:
+            # Higher timeframes retain the existing canonical/REST route.
+            try:
+                if not hasattr(self.ig, "get_completed_candles"):
+                    raise IGUnavailable("IG_NOT_CONFIGURED")
+                self._log_commodity_selection(symbol, timeframe, "ig", td_reason)
+                candles = tuple(self.ig.get_completed_candles(symbol, timeframe, limit, **kwargs))
+                accepted, validation_reason = self._valid_commodity_history(
+                    symbol, timeframe, candles, limit, **kwargs,
+                )
+                if accepted:
+                    return self._accept_commodity_series(
+                        symbol, timeframe, limit, candles, self.ig, kwargs,
+                        requested_points=limit, received_points=len(candles), persisted=0,
+                        provider_reason="IG_CANONICAL_OR_REST",
+                    )
+                ig_reason = validation_reason
+            except (MarketDataUnavailable, TypeError) as exc:
+                ig_reason = _ig_failure_reason(exc)
 
         try:
             self._log_commodity_selection(symbol, timeframe, "yfinance", ig_reason)
@@ -378,6 +395,31 @@ class HybridMarketDataProvider:
         except (AttributeError, TypeError):
             return 0
 
+    def _persistent_ig_m5(self, symbol: str, target: int, **kwargs):
+        store = getattr(self.ig, "candle_store", None)
+        if store is None:
+            return None, "IG_PERSISTENT_STORE_UNAVAILABLE"
+        try:
+            candles = tuple(store.completed_candles(
+                symbol, Timeframe.M5, target, sources=IG_CANONICAL_SOURCES,
+            ))
+        except (AttributeError, TypeError) as exc:
+            return None, _ig_failure_reason(exc)
+        accepted, reason = self._valid_commodity_history(
+            symbol, Timeframe.M5, candles, target, **kwargs,
+        )
+        latest = (
+            candles[-1].timestamp.isoformat()
+            if candles and hasattr(candles[-1], "timestamp") else "unknown"
+        )
+        LOG.info(
+            "COMMODITY_M5_SELECTION | symbol=%s | provider=ig_persistent | "
+            "bars=%s | latest=%s | fresh=%s | accepted=%s | reason=%s",
+            symbol, len(candles), latest, str(accepted).lower(),
+            str(accepted).lower(), reason,
+        )
+        return (candles, reason) if accepted else (None, reason)
+
     def _valid_commodity_history(self, symbol, timeframe, candles, required, **kwargs):
         if candles and not hasattr(candles[0], "timestamp"):
             return True, "TEST_ADAPTER"
@@ -410,11 +452,11 @@ class HybridMarketDataProvider:
     ):
         """One completion/freshness truth for selected commodity candles.
 
-        Provider candles use open timestamps.  Freshness therefore measures
-        age from the candle close, not from its open, and tolerates a missing
-        theoretical UTC boundary only within the configured provider refresh
-        window.  This avoids false WTI session-boundary rejections without
-        allowing genuinely stale series through.
+        Provider candles use open timestamps, so their actual data age begins
+        at the candle close.  A missing theoretical UTC boundary is tolerated
+        only within the configured provider refresh window.  This avoids false
+        long-timeframe/session-boundary rejections without allowing genuinely
+        stale series.
         """
 
         expected = _expected_latest_completed_candle(symbol, timeframe, now)
@@ -437,7 +479,8 @@ class HybridMarketDataProvider:
             )
             return False, "FUTURE_CANDLE_REJECTED", expected
         duration = timedelta(seconds=YFinanceProvider.SECONDS[timeframe])
-        completed_at = latest + duration
+        if latest + duration > now:
+            return False, "INCOMPLETE_CURRENT_CANDLE", expected
         # Each adapter's completed-candle contract removes its live bar before
         # routing.  Do not reclassify an adapter-confirmed commodity candle as
         # live merely because its session timestamp is not aligned to a
@@ -450,14 +493,15 @@ class HybridMarketDataProvider:
             if freshness_limit is not None else int(duration.total_seconds())
         )
         allowed_seconds = max(int(duration.total_seconds()), configured)
-        close_age = max(0.0, (now - completed_at).total_seconds())
+        completed_at = latest + duration
+        candle_age = max(0.0, (now - completed_at).total_seconds())
         expected_gap = (
             max(0.0, (expected - latest).total_seconds())
             if expected is not None else 0.0
         )
         if expected_gap > allowed_seconds:
             return False, "EXPECTED_COMPLETED_CANDLE_MISSING", expected
-        if close_age > allowed_seconds:
+        if candle_age > allowed_seconds:
             return False, "CANDLE_AGE_LIMIT_EXCEEDED", expected
         if baseline.data_fresh:
             return True, baseline.reason, expected
@@ -470,6 +514,8 @@ class HybridMarketDataProvider:
         selected = tuple(candles[-limit:])
         self._effective_sources[(symbol, timeframe)] = self._provider_label(provider)
         self._store_scan_candles(symbol, timeframe, limit, selected, provider, kwargs)
+        if symbol in IG_COMMODITY_ASSETS:
+            self._commodity_tf[(symbol, timeframe)]["selection_reason"] = provider_reason
         self._log_commodity_selection(symbol, timeframe, self._provider_label(provider), provider_reason)
         self._log_commodity_bootstrap(
             symbol, timeframe, self._provider_label(provider), requested_points,
@@ -481,6 +527,14 @@ class HybridMarketDataProvider:
             symbol, timeframe.value, self._provider_label(provider), len(selected),
             selected[-1].timestamp.isoformat() if selected and hasattr(selected[-1], "timestamp") else "unknown",
         )
+        if timeframe == Timeframe.M5:
+            LOG.info(
+                "COMMODITY_M5_SELECTION | symbol=%s | provider=%s | bars=%s | "
+                "latest=%s | fresh=true | accepted=true | reason=%s",
+                symbol, self._provider_label(provider), len(selected),
+                selected[-1].timestamp.isoformat() if selected and hasattr(selected[-1], "timestamp") else "unknown",
+                provider_reason,
+            )
         LOG.info(
             "COMMODITY_GAP_REPAIR | symbol=%s | timeframe=%s | provider=%s | "
             "missing_bars=0 | repaired_bars=0 | result=SKIPPED | reason=CONTIGUOUS",
@@ -557,6 +611,12 @@ class HybridMarketDataProvider:
                 "freshness_limit_seconds": kwargs.get("minimum_refresh_seconds"),
                 "reason": reason,
             }
+            if timeframe == Timeframe.M5:
+                LOG.info(
+                    "COMMODITY_M5_SELECTION | symbol=%s | provider=none | bars=0 | "
+                    "latest=unknown | fresh=false | accepted=false | reason=%s",
+                    symbol, _safe_provider_reason(reason),
+                )
 
     def _safe_resample(self, symbol, timeframe, limit, **kwargs):
         sources = {Timeframe.M15: Timeframe.M5, Timeframe.H4: Timeframe.H1}
@@ -638,12 +698,42 @@ class HybridMarketDataProvider:
             metadata = {}
         metadata["primary_provider"] = self.provider_name(symbol)
         metadata["effective_provider"] = effective
+        record = self._commodity_tf.get((symbol, timeframe), {})
+        persisted_ig_m5 = (
+            symbol in IG_COMMODITY_ASSETS
+            and timeframe == Timeframe.M5
+            and record.get("selection_reason") == "PERSISTED_IG_M5"
+        )
+        if persisted_ig_m5:
+            latest = record.get("latest_completed")
+            usable, reason, expected = self._commodity_freshness(
+                symbol, timeframe, latest, freshness_limit_seconds,
+                _market_data.datetime.now(UTC),
+            )
+            metadata.update({
+                "latest_candle_timestamp": latest,
+                "expected_latest_completed_candle": expected,
+                "data_fresh": usable,
+                "freshness_reason": reason,
+                # The router has validated the exact selected series with the
+                # commodity provider/session policy.  App-level freshness must
+                # consume that single verdict rather than reinterpret the M5
+                # open timestamp using a different age convention.
+                "authoritative_data_fresh": usable,
+                # Persisted CHART data is evaluated against the configured
+                # commodity tolerance; delayed PRICE state is irrelevant.
+                "require_expected_match": False,
+            })
         pre_analysis = self._pre_analysis_refresh.get((symbol, timeframe))
-        if pre_analysis is not None:
+        if pre_analysis is not None and not (persisted_ig_m5 and metadata.get("data_fresh")):
             metadata["expected_latest_completed_candle"] = self._pre_analysis_expected.get((symbol, timeframe))
             metadata["refresh_result"] = pre_analysis
             metadata["refresh_attempted"] = pre_analysis != "SKIPPED_CIRCUIT"
             metadata["cache_used"] = pre_analysis != "SUCCESS"
+        elif persisted_ig_m5 and metadata.get("data_fresh"):
+            metadata["refresh_result"] = "PERSISTED_IG_M5_VALID"
+            metadata["refresh_attempted"] = pre_analysis is not None
+            metadata["cache_used"] = True
         return metadata
 
     def execution_quality(self, snapshot, **kwargs):
@@ -1094,6 +1184,10 @@ def _ig_failure_reason(exc: Exception) -> str:
     if "MARKET_NOT_FOUND" in detail:
         return "IG_MARKET_NOT_FOUND"
     return "IG_DATA_UNAVAILABLE"
+
+
+def _safe_provider_reason(value: object) -> str:
+    return str(value or "UNKNOWN").replace("\r", " ").replace("\n", " ").replace("|", "/")[:300]
 
 
 def _is_twelvedata_plan_restriction(exc: Exception) -> bool:

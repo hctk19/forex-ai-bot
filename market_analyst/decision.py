@@ -81,6 +81,20 @@ class TrendPath(str, Enum):
     BLOCK = "BLOCK"
 
 
+class ConfirmationTier(str, Enum):
+    STRONG_CONFIRMATION = "STRONG_CONFIRMATION"
+    NORMAL_CONFIRMATION = "NORMAL_CONFIRMATION"
+    INSUFFICIENT_CONFIRMATION = "INSUFFICIENT_CONFIRMATION"
+
+
+@dataclass(frozen=True)
+class ConfirmationAssessment:
+    tier: ConfirmationTier
+    confirmations: int
+    contradictions: int
+    evidence: Sequence[str]
+
+
 @dataclass(frozen=True)
 class TrendPathAssessment:
     path: TrendPath
@@ -137,9 +151,15 @@ def decide(
 ) -> MarketAnalysis:
     # Kurulum yönü yalnızca mevcut trend + yapı yolundan gelir; ADX yön üretmez.
     gate_audit = _new_gate_audit()
+    soft_penalties: list[str] = []
+    decision_diagnostics: dict[str, object] = {}
 
     def finish(analysis: MarketAnalysis) -> MarketAnalysis:
-        return _with_gate_audit(analysis, gate_audit)
+        result = _with_gate_audit(analysis, gate_audit)
+        review_context = dict(result.review_context)
+        review_context["decision_soft_penalties"] = tuple(dict.fromkeys(soft_penalties))
+        review_context.update(decision_diagnostics)
+        return replace(result, review_context=review_context)
 
     direction = _direction(trend, structure)
     adx = assess_regime_adx(technical, regime, price_action, setup_direction=direction)
@@ -152,9 +172,15 @@ def decide(
         return finish(_no_trade(symbol, created_at, breakdown, regime, negative, "Volatilite kontrolü olası bir veri veya rollover anomalisi tespit etti.", profile))
     gate_audit["volatility"] = "PASS"
     if execution.spread_state == SpreadState.UNACCEPTABLE or not execution.data_is_fresh or execution.score < 35:
+        decision_diagnostics["execution_tier"] = "EXECUTION_BLOCK"
         gate_audit["execution"] = "BLOCK"
         return finish(_no_trade(symbol, created_at, breakdown, regime, negative, "Güvenilir bir manuel giriş için uygulama kalitesi yetersiz.", profile))
     gate_audit["execution"] = "PASS"
+    if execution.score < 55 or execution.spread_state == SpreadState.UNKNOWN:
+        decision_diagnostics["execution_tier"] = "EXECUTION_WEAK"
+        soft_penalties.append("EXECUTION_WEAK")
+    else:
+        decision_diagnostics["execution_tier"] = "EXECUTION_OK"
     if technical and technical.quality_score < 40:
         return finish(_wait(symbol, created_at, breakdown, regime, positive, negative, "Teknik kanıt kalitesi yetersiz.", profile, WaitSeverity.NOT_READY))
     if adx.serious_contradiction and breakdown.technical < 55:
@@ -164,6 +190,18 @@ def decide(
         gate_audit["trend"] = "BLOCK"
         return finish(_wait(symbol, created_at, breakdown, regime, positive, negative, "Çoklu zaman dilimi trend uyumunun oluşması beklenmeli.", profile, WaitSeverity.NOT_READY))
     trend_path = assess_trend_path(trend, direction)
+    decision_diagnostics["trend_path"] = trend_path.path.value
+    decision_diagnostics["trend_path_reason"] = trend_path.reason
+    decision_diagnostics["trend_alignment_score"] = trend_path.alignment_score
+    decision_diagnostics["trend_dominant_weight"] = trend_path.dominant_weight
+    decision_diagnostics["trend_opposing_weight"] = trend_path.opposing_weight
+    for timeframe, code in (
+        (Timeframe.M5, "M5_NEUTRAL"),
+        (Timeframe.M15, "M15_NEUTRAL"),
+    ):
+        assessment = trend.assessments.get(timeframe)
+        if assessment is not None and assessment.direction == TrendDirection.NEUTRAL:
+            soft_penalties.append(code)
     if trend.state == AlignmentState.MIXED and trend_path.path == TrendPath.BLOCK:
         gate_audit["trend"] = "BLOCK"
         return finish(_wait(symbol, created_at, breakdown, regime, positive, negative, "Çoklu zaman dilimi trend uyumunun oluşması beklenmeli.", profile, WaitSeverity.SOFT_CONFLICT))
@@ -183,9 +221,15 @@ def decide(
     if price_action:
         supporting = price_action.bullish_score if direction == TrendDirection.BULLISH else price_action.bearish_score
         opposing = price_action.bearish_score if direction == TrendDirection.BULLISH else price_action.bullish_score
-        if opposing > supporting + 15:
+        contradiction = _price_action_contradiction(direction, price_action)
+        decision_diagnostics["price_action_supporting"] = supporting
+        decision_diagnostics["price_action_opposing"] = opposing
+        decision_diagnostics["price_action_contradiction"] = contradiction
+        if contradiction:
             gate_audit["price_action"] = "BLOCK"
             return finish(_wait(symbol, created_at, breakdown, regime, positive, negative, "Fiyat hareketi kanıtları önerilen yönle çelişiyor.", profile, WaitSeverity.HARD_BLOCK))
+        if supporting < 25:
+            soft_penalties.append("SECONDARY_CONFIRMATION_WEAK")
     gate_audit["price_action"] = "PASS"
     news_direction, news_strength = _news_macro_direction(news_macro)
     news_expected = Direction.BULLISH if direction == TrendDirection.BULLISH else Direction.BEARISH
@@ -194,9 +238,14 @@ def decide(
     if news_macro and "beklemek" in news_macro.narrative.lower():
         return finish(_wait(symbol, created_at, breakdown, regime, positive, negative, news_macro.narrative, profile, WaitSeverity.NOT_READY))
     if correlation and correlation.direction not in {EvidenceDirection.NEUTRAL, evidence_direction} and correlation.score >= 70:
+        decision_diagnostics["correlation_direction"] = correlation.direction.value
+        decision_diagnostics["correlation_score"] = correlation.score
         gate_audit["correlation"] = "BLOCK"
         return finish(_wait(symbol, created_at, breakdown, regime, positive, negative, "Varlık kataloğundaki korelasyon kanıtları kurulumla belirgin biçimde çelişiyor.", profile, WaitSeverity.SOFT_CONFLICT))
     gate_audit["correlation"] = "PASS"
+    if correlation:
+        decision_diagnostics["correlation_direction"] = correlation.direction.value
+        decision_diagnostics["correlation_score"] = correlation.score
     if _is_chase(direction, technical, price_action, structure.zones, price):
         return finish(_wait(symbol, created_at, breakdown, regime, positive, negative, "Kurulum yönsel olarak güçlü ancak karşıt bölge yakınında fazla uzamış; fiyat kovalanmamalı.", profile, WaitSeverity.HARD_BLOCK))
     idea, validation = build_trade_plan(
@@ -240,6 +289,17 @@ def decide(
             trade_plan_validation=blocked_validation,
         ))
     gate_audit["execution_distance"] = "PASS"
+    confirmation = assess_confirmation(
+        direction=direction, trend=trend, structure=structure, regime=regime,
+        execution=execution, technical=technical, price_action=price_action,
+        correlation=correlation, adx=adx,
+    )
+    decision_diagnostics["confirmation_tier"] = confirmation.tier.value
+    decision_diagnostics["confirmation_count"] = confirmation.confirmations
+    decision_diagnostics["confirmation_contradictions"] = confirmation.contradictions
+    # Keep the public classifier as the decision seam.  The explicit
+    # assessment above is diagnostic metadata only; calling the established
+    # classifier preserves integrations/tests that safely override it.
     quality = classify_setup_quality(
         direction=direction, trend=trend, structure=structure, regime=regime,
         execution=execution, technical=technical, price_action=price_action,
@@ -550,39 +610,103 @@ def classify_setup_quality(
     *, direction, trend, structure, regime, execution, technical=None,
     price_action=None, correlation=None, adx=None,
 ) -> SetupQuality:
-    """Classify confluence without a daily quota or a single confidence cutoff."""
+    """Classify confluence through explicit strong/normal/insufficient tiers."""
+    return _quality_from_confirmation(assess_confirmation(
+        direction=direction, trend=trend, structure=structure, regime=regime,
+        execution=execution, technical=technical, price_action=price_action,
+        correlation=correlation, adx=adx,
+    ))
+
+
+def assess_confirmation(
+    *, direction, trend, structure, regime, execution, technical=None,
+    price_action=None, correlation=None, adx=None,
+) -> ConfirmationAssessment:
+    """Separate absent/neutral evidence from actual directional contradiction."""
     if direction not in {TrendDirection.BULLISH, TrendDirection.BEARISH}:
-        return SetupQuality.B
+        return ConfirmationAssessment(
+            ConfirmationTier.INSUFFICIENT_CONFIRMATION, 0, 0,
+            ("DIRECTION_UNAVAILABLE",),
+        )
     expected = EvidenceDirection.BULLISH if direction == TrendDirection.BULLISH else EvidenceDirection.BEARISH
     confirmations = 1  # Directional structure is required before this function.
     contradictions = 0
+    evidence = ["DIRECTIONAL_STRUCTURE"]
     if trend.state in {AlignmentState.ALIGNED_BULLISH, AlignmentState.ALIGNED_BEARISH} or _intraday_aligned(trend, direction):
         confirmations += 1
+        evidence.append("TREND")
     if technical:
         if technical.dominant_direction == expected and technical.quality_score >= 55:
             confirmations += 1
-        elif technical.dominant_direction not in {EvidenceDirection.NEUTRAL, expected}:
+            evidence.append("TECHNICAL")
+        elif (
+            technical.dominant_direction not in {EvidenceDirection.NEUTRAL, expected}
+            and technical.quality_score >= 55
+        ):
             contradictions += 1
+            evidence.append("TECHNICAL_CONTRADICTION")
     if price_action:
         supporting = price_action.bullish_score if direction == TrendDirection.BULLISH else price_action.bearish_score
         opposing = price_action.bearish_score if direction == TrendDirection.BULLISH else price_action.bullish_score
         if supporting >= opposing and supporting >= 25:
             confirmations += 1
-        elif opposing > supporting + 10:
+            evidence.append("PRICE_ACTION")
+        elif _price_action_contradiction(direction, price_action):
             contradictions += 1
+            evidence.append("PRICE_ACTION_CONTRADICTION")
     if adx and adx.confirmation:
         confirmations += 1
+        evidence.append("ADX")
     if regime.regime in {MarketRegime.STRONG_TREND, MarketRegime.BREAKOUT, MarketRegime.EXPANSION}:
         confirmations += 1
+        evidence.append("REGIME")
     if execution.data_is_fresh and execution.score >= 55 and execution.spread_state != SpreadState.UNACCEPTABLE:
         confirmations += 1
-    if correlation and correlation.direction not in {EvidenceDirection.NEUTRAL, expected}:
+        evidence.append("EXECUTION")
+    if (
+        correlation
+        and correlation.direction not in {EvidenceDirection.NEUTRAL, expected}
+    ):
         contradictions += 1
+        evidence.append(
+            "CORRELATION_CONTRADICTION"
+            if correlation.score >= 70 else "CORRELATION_SOFT_CONFLICT"
+        )
     if confirmations >= 6 and contradictions == 0:
+        tier = ConfirmationTier.STRONG_CONFIRMATION
+    elif confirmations >= 4 and contradictions <= 1:
+        tier = ConfirmationTier.NORMAL_CONFIRMATION
+    else:
+        tier = ConfirmationTier.INSUFFICIENT_CONFIRMATION
+    return ConfirmationAssessment(tier, confirmations, contradictions, tuple(evidence))
+
+
+def _quality_from_confirmation(confirmation: ConfirmationAssessment) -> SetupQuality:
+    if confirmation.tier == ConfirmationTier.STRONG_CONFIRMATION:
         return SetupQuality.A_PLUS
-    if confirmations >= 4 and contradictions <= 1:
+    if confirmation.tier == ConfirmationTier.NORMAL_CONFIRMATION:
         return SetupQuality.A
     return SetupQuality.B
+
+
+def _price_action_contradiction(direction, price_action) -> bool:
+    """Hard-block only explicit, strong evidence against the candidate."""
+    if direction not in {TrendDirection.BULLISH, TrendDirection.BEARISH} or price_action is None:
+        return False
+    opposite = (
+        EvidenceDirection.BEARISH
+        if direction == TrendDirection.BULLISH else EvidenceDirection.BULLISH
+    )
+    hard_kinds = {
+        "bos", "choch", "displacement", "false_breakout", "rejection_wick",
+    }
+    strong_opposite = any(
+        signal.direction == opposite
+        and signal.strength >= 60
+        and signal.kind.casefold() in hard_kinds
+        for signal in price_action.signals
+    )
+    return strong_opposite
 
 
 def _news_macro_direction(context):

@@ -9,6 +9,7 @@ import os
 import threading
 import time
 import uuid
+from collections import Counter
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -374,6 +375,15 @@ def _scan_once_impl(
                         audit["execution"], audit["stop"], audit["targets"],
                         audit["min_rr"], diagnostic["blocked_at"],
                     )
+                    _log_signal_gate_audit(
+                        analysis, raw_direction, diagnostic, audit, execution,
+                    )
+            if diagnostic is None and raw_direction in {"BUY", "SELL"}:
+                _log_signal_gate_audit(
+                    analysis, raw_direction,
+                    {"blocked_at": "NONE", "reason": "ACTIONABLE"},
+                    _analysis_gate_audit(analysis, None), execution,
+                )
             distance_metrics = _trade_plan_distance_metrics(analysis)
             distance_reached = (
                 analysis.decision in {Decision.BUY, Decision.SELL}
@@ -425,6 +435,7 @@ def _scan_once_impl(
         quality_counts=quality_counts,
     )
     _log_signal_funnel(pending_analyses, candidate_blockers, quality_counts)
+    _log_signal_starvation_audit(pending_analyses, candidate_blockers)
     _log_near_misses(pending_analyses)
     memory.record_signal_pipeline(scan_started_at, signal_pipeline, quality_counts)
     starvation = memory.signal_starvation_status(scan_started_at)
@@ -772,6 +783,133 @@ def _log_signal_funnel(pending, blockers, quality_counts) -> None:
     )
 
 
+def _log_signal_gate_audit(analysis, direction, diagnostic, audit, execution) -> None:
+    """Emit the inputs and outcomes of gates reached by the real decision path."""
+
+    requirements = {
+        "volatility": "data_anomaly=false",
+        "execution": "fresh=true,market_executable=true,spread!=unacceptable,score>=35",
+        "trend": "neutral!=opposite,approved_strict_or_pullback_path",
+        "structure": "structure_matches_candidate",
+        "price_action": "no_strong_directional_contradiction",
+        "correlation": "no_strong_directional_contradiction",
+        "stop": "structurally_valid_stop",
+        "targets": "real_structural_target",
+        "min_rr": "configured_minimum_rr_unchanged",
+        "execution_distance": "configured_minimum_distance_unchanged",
+        "quality": "NORMAL_CONFIRMATION_or_STRONG_CONFIRMATION",
+    }
+    context = analysis.review_context if isinstance(analysis.review_context, dict) else {}
+    validation = analysis.trade_plan_validation
+    rr_values = tuple(validation.tp_rr_values) if validation is not None else ()
+    actuals = {
+        "execution": (
+            f"score={execution.score},fresh={str(execution.data_is_fresh).lower()},"
+            f"spread={execution.spread_state.value},market_open={execution.market_open},"
+            f"tier={context.get('execution_tier', 'unknown')}"
+        ),
+        "trend": (
+            f"path={context.get('trend_path', 'unknown')},"
+            f"alignment={context.get('trend_alignment_score', 'unknown')},"
+            f"dominant_weight={context.get('trend_dominant_weight', 'unknown')},"
+            f"opposing_weight={context.get('trend_opposing_weight', 'unknown')}"
+        ),
+        "price_action": (
+            f"supporting={context.get('price_action_supporting', 'unknown')},"
+            f"opposing={context.get('price_action_opposing', 'unknown')},"
+            f"contradiction={context.get('price_action_contradiction', False)}"
+        ),
+        "correlation": (
+            f"direction={context.get('correlation_direction', 'neutral')},"
+            f"score={context.get('correlation_score', 0)}"
+        ),
+        "min_rr": f"actual={max(rr_values, default=0):.2f}",
+        "quality": (
+            f"tier={context.get('confirmation_tier', 'unknown')},"
+            f"confirmations={context.get('confirmation_count', 'unknown')},"
+            f"contradictions={context.get('confirmation_contradictions', 'unknown')}"
+        ),
+    }
+    for gate, result in audit.items():
+        if result == "NOT_EVALUATED":
+            continue
+        reason = diagnostic["reason"] if result == "BLOCK" else "GATE_PASSED"
+        LOG.info(
+            "SIGNAL_GATE_AUDIT | symbol=%s | direction=%s | gate=%s | "
+            "input=%s | required=%s | actual=%s | result=%s | reason=%s",
+            analysis.asset, direction, gate.upper(),
+            _safe_log_value(actuals.get(gate, "decision_pipeline_evidence")),
+            requirements.get(gate, "existing_rule_unchanged"),
+            _safe_log_value(actuals.get(gate, result)), result,
+            _safe_log_value(reason),
+        )
+    if diagnostic.get("blocked_at") == "CONFIRMATION_MISSING":
+        LOG.info(
+            "SIGNAL_GATE_AUDIT | symbol=%s | direction=%s | gate=CONFIRMATION | "
+            "input=tier=%s,confirmations=%s,contradictions=%s | "
+            "required=NORMAL_CONFIRMATION_or_STRONG_CONFIRMATION | actual=%s | "
+            "result=BLOCK | reason=%s",
+            analysis.asset, direction,
+            context.get("confirmation_tier", "unknown"),
+            context.get("confirmation_count", "unknown"),
+            context.get("confirmation_contradictions", "unknown"),
+            context.get("confirmation_tier", "unknown"),
+            _safe_log_value(diagnostic["reason"]),
+        )
+
+
+def _log_signal_starvation_audit(pending, blockers) -> None:
+    """Summarize hard blocks separately from non-vetoing soft penalties."""
+
+    candidates = [
+        item for item in pending if item.get("raw_direction") in {"BUY", "SELL"}
+    ]
+    audits = [item.get("gate_audit", {}) for item in candidates]
+    soft_counts: Counter[str] = Counter()
+    for item in candidates:
+        context = item["analysis"].review_context
+        if isinstance(context, dict):
+            soft_counts.update(context.get("decision_soft_penalties", ()))
+    hard_blocked = sum(
+        any(value == "BLOCK" for value in audit.values())
+        or item["analysis"].wait_severity == WaitSeverity.HARD_BLOCK
+        for item, audit in zip(candidates, audits) if isinstance(audit, dict)
+    )
+    reached_trade_plan = sum(
+        any(audit.get(field) in {"PASS", "BLOCK"} for field in ("stop", "targets", "min_rr"))
+        for audit in audits if isinstance(audit, dict)
+    )
+    reached_rr = sum(
+        audit.get("min_rr") in {"PASS", "BLOCK"}
+        for audit in audits if isinstance(audit, dict)
+    )
+    reached_quality = sum(
+        audit.get("quality") in {"PASS", "BLOCK"}
+        for audit in audits if isinstance(audit, dict)
+    )
+    actionable = sum(
+        item["analysis"].decision in {Decision.BUY, Decision.SELL}
+        and item["analysis"].setup_quality in {SetupQuality.A, SetupQuality.A_PLUS}
+        for item in candidates
+    )
+    LOG.info(
+        "SIGNAL_STARVATION_AUDIT | raw_directional=%s | hard_blocked=%s | "
+        "soft_penalized=%s | reached_trade_plan=%s | reached_rr=%s | "
+        "reached_quality=%s | actionable=%s",
+        len(candidates), hard_blocked,
+        sum(bool(
+            isinstance(item["analysis"].review_context, dict)
+            and item["analysis"].review_context.get("decision_soft_penalties")
+        ) for item in candidates),
+        reached_trade_plan, reached_rr, reached_quality, actionable,
+    )
+    LOG.info("TOP_HARD_BLOCKERS | %s", _top_blockers(blockers))
+    LOG.info(
+        "TOP_SOFT_PENALTIES | %s",
+        ",".join(f"{name}:{count}" for name, count in soft_counts.most_common(5)) or "none",
+    )
+
+
 def _log_near_misses(pending) -> None:
     candidates = []
     quality_rank = {SetupQuality.A_PLUS: 3, SetupQuality.A: 2, SetupQuality.B: 1}
@@ -1062,16 +1200,28 @@ def _evaluate_snapshot_freshness(
             snapshot.get(timeframe).latest.timestamp
             if timeframe in snapshot.series else None
         )
-        evaluation = evaluate_freshness(
-            latest,
-            metadata.get("expected_latest_completed_candle"),
-            refresh_seconds.get(timeframe),
-            metadata.get("market_open"),
-            str(metadata.get("refresh_result") or "NOT_NEEDED"),
-            bool(metadata.get("cache_used", False)),
-            now=now,
-            require_expected_match=bool(metadata.get("require_expected_match", False)),
-        )
+        authoritative = metadata.get("authoritative_data_fresh")
+        if authoritative is None:
+            evaluation = evaluate_freshness(
+                latest,
+                metadata.get("expected_latest_completed_candle"),
+                refresh_seconds.get(timeframe),
+                metadata.get("market_open"),
+                str(metadata.get("refresh_result") or "NOT_NEEDED"),
+                bool(metadata.get("cache_used", False)),
+                now=now,
+                require_expected_match=bool(metadata.get("require_expected_match", False)),
+            )
+        else:
+            age = None if latest is None else max(0.0, (now - latest).total_seconds())
+            evaluation = FreshnessEvaluation(
+                bool(authoritative), latest,
+                metadata.get("expected_latest_completed_candle"), age,
+                refresh_seconds.get(timeframe), metadata.get("market_open"),
+                bool(metadata.get("cache_used", False)),
+                str(metadata.get("refresh_result") or "NOT_NEEDED"),
+                str(metadata.get("freshness_reason") or "PROVIDER_FRESHNESS"),
+            )
         evaluations[timeframe] = evaluation
         metadata_by_timeframe[timeframe] = {**metadata, **evaluation.metadata()}
     data_fresh = all(item.data_fresh for item in evaluations.values())
