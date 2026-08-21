@@ -339,11 +339,12 @@ def test_near_miss_reports_known_first_failed_gate_count(caplog):
 
 def test_strategy_files_match_authorized_signal_starvation_baseline():
     expected = {
-        # decision.py is the sole strategy file explicitly authorized by the
-        # signal-starvation task; every other safety-engine hash is unchanged.
-        "decision.py": "ea4bd09ef0b26c70f81c0630e439b534a7161d11d2f9241f7c3aca3acede86ce",
+        # The H4 target-audit patch changes only diagnostic symbol plumbing in
+        # decision.py and structured logging in trade_plan.py. Its regression
+        # tests separately prove that stop/target/RR behavior is unchanged.
+        "decision.py": "9b1fb5bc5bd6ff71d9f82ddb5aa03274811b17902fa0205187d96dbf00777402",
         "multi_timeframe.py": "3513eebbb8d32e56f2eb79fc8af414a14a514fd6d6698437dafd7ede4888bbad",
-        "trade_plan.py": "a0a0547a82bda65954b71380eee7ad75edab49df1ab4b6600749ada4e9ebf865",
+        "trade_plan.py": "102b4cfb715e6131491ebd692524cffe0d4d33b4d2b1e8d852fb6dbb1910b8ba",
         "price_action.py": "83deff8ae617df067921b1a2c220befcdd3b59557d9d407089dd36cc54825c3b",
         "market_structure.py": "4285423af415cd77bc7eb61b14ea1b136f3be98fea1aac13df558d8c2f8549d8",
         "technical_evidence.py": "15789382d765b130996cc79c755c63f9e6568cf756f70bf7ccbb391c38a68cce",
