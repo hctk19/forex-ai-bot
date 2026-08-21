@@ -4,15 +4,18 @@ from __future__ import annotations
 
 import logging
 import time
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import pytest
 
-from market_analyst.app import _log_signal_starvation_audit
+from market_analyst.app import _log_signal_gate_audit, _log_signal_starvation_audit
 from market_analyst.context import ContextAssessment
-from market_analyst.decision import ExecutionQuality, TrendPath, assess_trend_path, decide
+from market_analyst.decision import (
+    ConfirmationTier, ExecutionQuality, TrendPath, assess_trend_path, decide,
+)
 from market_analyst.ig_provider import IGMarketDataProvider
 from market_analyst.market_data import MarketDataUnavailable
 from market_analyst.market_regime import RegimeAssessment
@@ -422,3 +425,201 @@ def test_starvation_telemetry_reports_real_gate_and_soft_counts(caplog):
     assert "actionable=2" in caplog.text
     assert "TOP_HARD_BLOCKERS" in caplog.text
     assert "TOP_SOFT_PENALTIES | EXECUTION_WEAK:1" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("symbol", "direction", "decision"),
+    (
+        ("NZD/JPY", TrendDirection.BULLISH, Decision.BUY),
+        ("USD/CAD", TrendDirection.BEARISH, Decision.SELL),
+    ),
+)
+def test_real_directional_fixtures_have_explicit_confirmation_tier(
+    symbol, direction, decision,
+):
+    result = _decide_fixture(
+        symbol, direction,
+        technical=_technical(direction), price_action=_price_action(direction),
+    )
+    assert result.decision == decision
+    assert result.review_context["confirmation_tier"] in {
+        ConfirmationTier.STRONG_CONFIRMATION.value,
+        ConfirmationTier.NORMAL_CONFIRMATION.value,
+    }
+    assert result.review_context["confirmation_data_available"] is True
+
+
+def test_neutral_m5_is_absence_not_confirmation_contradiction():
+    trend = _trend(
+        "EUR/JPY", TrendDirection.BULLISH, m5=TrendDirection.NEUTRAL,
+    )
+    result = _decide_fixture(
+        "EUR/JPY", TrendDirection.BULLISH, trend=trend,
+        technical=_technical(TrendDirection.BULLISH),
+        price_action=_price_action(None, neutral=True),
+    )
+    assert result.review_context["confirmation_tier"] != "unknown"
+    assert result.review_context["confirmation_contradictions"] == 0
+    assert "PRICE_ACTION_CONTRADICTION" not in result.review_context["confirmation_signals"]
+
+
+def test_true_opposite_displacement_is_recorded_and_blocks_existing_gate():
+    result = _decide_fixture(
+        "NZD/JPY", TrendDirection.BULLISH,
+        technical=_technical(TrendDirection.BULLISH),
+        price_action=_price_action(TrendDirection.BEARISH),
+    )
+    assert result.decision == Decision.WAIT
+    assert result.wait_severity == WaitSeverity.HARD_BLOCK
+    assert result.review_context["confirmation_contradictions"] == 1
+    assert "PRICE_ACTION_CONTRADICTION" in result.review_context["confirmation_signals"]
+
+
+def test_no_independent_evidence_and_unavailable_data_are_distinct():
+    insufficient = _decide_fixture(
+        "EUR/USD", TrendDirection.BULLISH, technical=None,
+        price_action=_price_action(None, neutral=True), execution_score=45,
+        regime=MarketRegime.WEAK_TREND,
+    )
+    unavailable_technical = replace(
+        _technical(TrendDirection.BULLISH), quality_score=0,
+    )
+    unavailable = _decide_fixture(
+        "EUR/USD", TrendDirection.BULLISH,
+        technical=unavailable_technical,
+        price_action=_price_action(None, neutral=True),
+    )
+    assert insufficient.review_context["confirmation_tier"] == (
+        ConfirmationTier.INSUFFICIENT_CONFIRMATION.value
+    )
+    assert insufficient.review_context["confirmation_data_available"] is True
+    assert unavailable.review_context["confirmation_tier"] == (
+        ConfirmationTier.CONFIRMATION_DATA_UNAVAILABLE.value
+    )
+    assert unavailable.review_context["confirmation_data_available"] is False
+
+
+def test_confirmation_audit_is_explicit_and_never_unknown(caplog):
+    result = _decide_fixture(
+        "NZD/JPY", TrendDirection.BULLISH,
+        technical=_technical(TrendDirection.BULLISH),
+        price_action=_price_action(TrendDirection.BULLISH),
+    )
+    with caplog.at_level(logging.INFO):
+        _log_signal_gate_audit(
+            result, "BUY", {"reason": "GATE_PASSED"},
+            result.review_context["decision_gate_audit"],
+            ExecutionQuality(90, True, True),
+        )
+    assert "CONFIRMATION_EVIDENCE | symbol=NZD/JPY | direction=BUY" in caplog.text
+    assert "gate=CONFIRMATION" in caplog.text
+    assert "tier=unknown" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("symbol", "persisted_symbol"),
+    (("WTI", "USOIL"), ("BRENT", "UKOIL"), ("NATGAS", "NATGAS")),
+)
+def test_persisted_ig_m5_accepts_only_approved_symbol_aliases(
+    symbol, persisted_symbol, monkeypatch, caplog,
+):
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    with TemporaryDirectory() as directory:
+        ig = IGMarketDataProvider(cache_path=Path(directory) / "ig.db")
+        values = _candles(Timeframe.M5, 300, base=70.0)
+        ig.candle_store.upsert(
+            persisted_symbol, Timeframe.M5, values, source="IG_STREAM",
+        )
+        router = HybridMarketDataProvider(
+            _UnavailableTD(), _HistoryYahoo(fail_m5=True), ig,
+        )
+        router.begin_scan(f"alias-{symbol}")
+        with caplog.at_level(logging.INFO):
+            selected = router.get_completed_candles(symbol, Timeframe.M5, 260)
+        assert len(selected) == 260
+        assert selected[-1].timestamp == values[-1].timestamp
+        assert f"COMMODITY_M5_CANDIDATE | symbol={symbol}" in caplog.text
+        assert "fresh=true | rejected_reason=none" in caplog.text
+
+
+@pytest.mark.parametrize("persisted_timeframe", ("M5", "MINUTE_5", "5MINUTE"))
+def test_persisted_ig_m5_accepts_known_timeframe_aliases(
+    persisted_timeframe, monkeypatch,
+):
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    with TemporaryDirectory() as directory:
+        ig = IGMarketDataProvider(cache_path=Path(directory) / "ig.db")
+        ig.candle_store.upsert(
+            "WTI", Timeframe.M5, _candles(Timeframe.M5, 300), source="IG_STREAM",
+        )
+        with ig.candle_store._connection() as connection:
+            ig.candle_store._execute(
+                connection,
+                "UPDATE commodity_candles SET timeframe=? WHERE symbol=?",
+                (persisted_timeframe, "WTI"),
+            )
+            connection.commit()
+        router = HybridMarketDataProvider(
+            _UnavailableTD(), _HistoryYahoo(fail_m5=True), ig,
+        )
+        assert len(router.get_completed_candles("WTI", Timeframe.M5, 260)) == 260
+
+
+def test_unknown_persisted_symbol_and_timeframe_are_not_promoted(monkeypatch):
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    with TemporaryDirectory() as directory:
+        ig = IGMarketDataProvider(cache_path=Path(directory) / "ig.db")
+        ig.candle_store.upsert(
+            "NOT_WTI", Timeframe.M5, _candles(Timeframe.M5, 300),
+            source="IG_STREAM",
+        )
+        with ig.candle_store._connection() as connection:
+            ig.candle_store._execute(
+                connection,
+                "UPDATE commodity_candles SET timeframe=? WHERE symbol=?",
+                ("MINUTE_1", "NOT_WTI"),
+            )
+            connection.commit()
+        router = HybridMarketDataProvider(
+            _UnavailableTD(), _HistoryYahoo(fail_m5=True), ig,
+        )
+        with pytest.raises(MarketDataUnavailable):
+            router.get_completed_candles("WTI", Timeframe.M5, 260)
+
+
+def test_duplicate_sources_are_deduplicated_and_stream_has_priority(monkeypatch):
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    with TemporaryDirectory() as directory:
+        ig = IGMarketDataProvider(cache_path=Path(directory) / "ig.db")
+        stream = _candles(Timeframe.M5, 300, base=70.0)
+        rest = tuple(replace(candle, close=candle.close + 0.1) for candle in stream)
+        ig.candle_store.upsert("WTI", Timeframe.M5, rest, source="IG_REST")
+        ig.candle_store.upsert("WTI", Timeframe.M5, stream, source="IG_STREAM")
+        router = HybridMarketDataProvider(
+            _UnavailableTD(), _HistoryYahoo(fail_m5=True), ig,
+        )
+        selected = router.get_completed_candles("WTI", Timeframe.M5, 260)
+        assert len(selected) == 260
+        assert selected[-1].close == stream[-1].close
+
+
+def test_incomplete_current_m5_is_dropped_but_previous_completed_is_kept(monkeypatch):
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    with TemporaryDirectory() as directory:
+        ig = IGMarketDataProvider(cache_path=Path(directory) / "ig.db")
+        completed = list(_candles(Timeframe.M5, 260))
+        current_open = datetime.fromtimestamp(
+            (int(datetime.now(UTC).timestamp()) // 300) * 300, UTC,
+        )
+        current = replace(completed[-1], timestamp=current_open)
+        ig.candle_store.upsert(
+            "WTI", Timeframe.M5, (*completed, current),
+            source="IG_STREAM", completed=True,
+        )
+        router = HybridMarketDataProvider(
+            _UnavailableTD(), _HistoryYahoo(fail_m5=True), ig,
+        )
+        selected = router.get_completed_candles("WTI", Timeframe.M5, 260)
+        assert len(selected) == 260
+        assert selected[-1].timestamp == completed[-1].timestamp
+        assert selected[-1].timestamp < current_open

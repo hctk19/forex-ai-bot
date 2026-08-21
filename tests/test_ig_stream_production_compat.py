@@ -341,7 +341,7 @@ def test_strategy_files_match_authorized_signal_starvation_baseline():
     expected = {
         # decision.py is the sole strategy file explicitly authorized by the
         # signal-starvation task; every other safety-engine hash is unchanged.
-        "decision.py": "6d7865e12bd68438a1ad7807b84d34c6c94d9edcac5f4b80109cbf32d467e75f",
+        "decision.py": "6da9254c49ea0ff17d76f550d5bec36e543db5f679bb2d0875bbe3520256c12e",
         "multi_timeframe.py": "3513eebbb8d32e56f2eb79fc8af414a14a514fd6d6698437dafd7ede4888bbad",
         "trade_plan.py": "a0a0547a82bda65954b71380eee7ad75edab49df1ab4b6600749ada4e9ebf865",
         "price_action.py": "83deff8ae617df067921b1a2c220befcdd3b59557d9d407089dd36cc54825c3b",
