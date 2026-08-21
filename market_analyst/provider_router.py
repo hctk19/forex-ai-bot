@@ -9,7 +9,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Mapping
 
-from .commodity_store import IG_CANONICAL_SOURCES
+from .commodity_store import CommodityCandleStore, IG_CANONICAL_SOURCES
 from .ig_provider import (
     IG_MT5_SYMBOLS, IGMarketDataProvider, IGRateLimited, IGUnavailable,
 )
@@ -163,6 +163,7 @@ class HybridMarketDataProvider:
         return instrument.api_symbol
 
     def get_completed_candles(self, symbol, timeframe, limit, **kwargs):
+        timeframe = _coerce_timeframe(timeframe)
         cached = self._scan_cached(symbol, timeframe, limit)
         if cached is not None:
             record = self._commodity_tf.get((symbol, timeframe))
@@ -294,7 +295,7 @@ class HybridMarketDataProvider:
         # an unrelated IG REST allowance circuit from hiding valid stream data.
         runtime_persisted_m5 = (
             timeframe == Timeframe.M5
-            and isinstance(self.ig, IGMarketDataProvider)
+            and getattr(self.ig, "candle_store", None) is not None
         )
         if runtime_persisted_m5:
             persisted_ig, ig_reason = self._persistent_ig_m5(
@@ -306,6 +307,27 @@ class HybridMarketDataProvider:
                     requested_points=0, received_points=len(persisted_ig), persisted=0,
                     provider_reason="PERSISTED_IG_M5",
                 )
+            # Lightweight injected adapters used by integrations before the
+            # persistent store interface gained alias parameters retain their
+            # existing canonical method. Runtime CommodityCandleStore never
+            # takes this branch, so no IG REST request can be triggered here.
+            if not isinstance(store := getattr(self.ig, "candle_store", None), CommodityCandleStore):
+                try:
+                    candles = tuple(self.ig.get_completed_candles(
+                        symbol, timeframe, limit, **kwargs,
+                    ))
+                    accepted, validation_reason = self._valid_commodity_history(
+                        symbol, timeframe, candles, limit, **kwargs,
+                    )
+                    if accepted:
+                        return self._accept_commodity_series(
+                            symbol, timeframe, limit, candles, self.ig, kwargs,
+                            requested_points=limit, received_points=len(candles),
+                            persisted=0, provider_reason="IG_LEGACY_TEST_ADAPTER",
+                        )
+                    ig_reason = validation_reason
+                except (AttributeError, MarketDataUnavailable, TypeError) as exc:
+                    ig_reason = _ig_failure_reason(exc)
         else:
             # Higher timeframes retain the existing canonical/REST route.
             try:
@@ -400,7 +422,13 @@ class HybridMarketDataProvider:
 
     def _persistent_ig_m5(self, symbol: str, target: int, **kwargs):
         store = getattr(self.ig, "candle_store", None)
+        now = _market_data.datetime.now(UTC)
+        expected = _expected_latest_completed_candle(symbol, Timeframe.M5, now)
         if store is None:
+            self._log_persistent_m5_candidate(
+                symbol, 0, 0, None, expected, False,
+                "IG_PERSISTENT_STORE_UNAVAILABLE",
+            )
             return None, "IG_PERSISTENT_STORE_UNAVAILABLE"
         symbol_aliases = [IG_MT5_SYMBOLS.get(symbol, symbol)]
         market = getattr(self.ig, "_markets", {}).get(symbol)
@@ -414,10 +442,28 @@ class HybridMarketDataProvider:
                 symbol_aliases=tuple(symbol_aliases),
                 timeframe_aliases=IG_PERSISTED_M5_TIMEFRAME_ALIASES,
             ))
-        except (AttributeError, TypeError) as exc:
-            return None, _ig_failure_reason(exc)
+        except TypeError:
+            # Compatibility for injected stores implementing the earlier
+            # exact-key interface. This is still a direct persistent read and
+            # never invokes IG historical REST.
+            try:
+                candles = tuple(store.completed_candles(
+                    symbol, Timeframe.M5, target + 1,
+                    sources=IG_CANONICAL_SOURCES,
+                ))
+            except (AttributeError, TypeError) as exc:
+                reason = _ig_failure_reason(exc)
+                self._log_persistent_m5_candidate(
+                    symbol, 0, 0, None, expected, False, reason,
+                )
+                return None, reason
+        except AttributeError as exc:
+            reason = _ig_failure_reason(exc)
+            self._log_persistent_m5_candidate(
+                symbol, 0, 0, None, expected, False, reason,
+            )
+            return None, reason
         rows_found = len(candles)
-        now = _market_data.datetime.now(UTC)
         # A row can be incorrectly marked completed upstream while its M5
         # interval is still open.  Keep it for audit/persistence, but never
         # promote it into analysis; the previous truly completed row remains.
@@ -433,14 +479,10 @@ class HybridMarketDataProvider:
             candles[-1].timestamp.isoformat()
             if candles and hasattr(candles[-1], "timestamp") else "unknown"
         )
-        expected = _expected_latest_completed_candle(symbol, Timeframe.M5, now)
-        LOG.info(
-            "COMMODITY_M5_CANDIDATE | symbol=%s | source=ig_persistent | "
-            "rows_found=%s | valid_rows=%s | latest=%s | expected=%s | "
-            "fresh=%s | rejected_reason=%s",
-            symbol, rows_found, len(candles), latest,
-            expected.isoformat() if expected else "unknown",
-            str(accepted).lower(), "none" if accepted else reason,
+        self._log_persistent_m5_candidate(
+            symbol, rows_found, len(candles),
+            candles[-1].timestamp if candles else None,
+            expected, accepted, "none" if accepted else reason,
         )
         LOG.info(
             "COMMODITY_M5_SELECTION | symbol=%s | provider=ig_persistent | "
@@ -449,6 +491,20 @@ class HybridMarketDataProvider:
             str(accepted).lower(), reason,
         )
         return (candles, reason) if accepted else (None, reason)
+
+    @staticmethod
+    def _log_persistent_m5_candidate(
+        symbol, rows_found, valid_rows, latest, expected, fresh, rejected_reason,
+    ) -> None:
+        LOG.info(
+            "COMMODITY_M5_CANDIDATE | symbol=%s | source=ig_persistent | "
+            "rows_found=%s | valid_rows=%s | latest=%s | expected=%s | "
+            "fresh=%s | rejected_reason=%s",
+            symbol, rows_found, valid_rows,
+            latest.isoformat() if latest is not None else "unknown",
+            expected.isoformat() if expected is not None else "unknown",
+            str(bool(fresh)).lower(), rejected_reason,
+        )
 
     def _valid_commodity_history(self, symbol, timeframe, candles, required, **kwargs):
         if candles and not hasattr(candles[0], "timestamp"):
@@ -1214,6 +1270,26 @@ def _ig_failure_reason(exc: Exception) -> str:
     if "MARKET_NOT_FOUND" in detail:
         return "IG_MARKET_NOT_FOUND"
     return "IG_DATA_UNAVAILABLE"
+
+
+def _coerce_timeframe(value: Timeframe | str) -> Timeframe:
+    """Normalize the public router boundary; internal routing uses one enum."""
+    if isinstance(value, Timeframe):
+        return value
+    normalized = str(value).strip()
+    aliases = {
+        "M5": Timeframe.M5, "5M": Timeframe.M5, "5MIN": Timeframe.M5,
+        "MINUTE_5": Timeframe.M5, "5MINUTE": Timeframe.M5,
+        "M15": Timeframe.M15, "15M": Timeframe.M15, "15MIN": Timeframe.M15,
+        "H1": Timeframe.H1, "1H": Timeframe.H1,
+        "H4": Timeframe.H4, "4H": Timeframe.H4,
+        "D1": Timeframe.DAILY, "1D": Timeframe.DAILY,
+        "W1": Timeframe.WEEKLY, "1W": Timeframe.WEEKLY,
+    }
+    parsed = aliases.get(normalized.upper())
+    if parsed is None:
+        raise ValueError(f"Unsupported timeframe: {value!r}")
+    return parsed
 
 
 def _safe_provider_reason(value: object) -> str:

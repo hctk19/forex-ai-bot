@@ -846,6 +846,21 @@ def _log_signal_gate_audit(analysis, direction, diagnostic, audit, execution) ->
             _safe_log_value(actuals.get(gate, result)), result,
             _safe_log_value(reason),
         )
+    LOG.info(
+        "REGIME_GATE_AUDIT | symbol=%s | direction=%s | regime=%s | adx=%s | "
+        "volatility_state=%s | structure_state=%s | confirmation_tier=%s | "
+        "hard_block_condition=%s | actual=%s | result=%s | reason=%s",
+        analysis.asset, direction,
+        context.get("regime_gate_regime", getattr(analysis.regime, "value", analysis.regime)),
+        context.get("regime_gate_adx", "unavailable"),
+        context.get("regime_gate_volatility_state", "unavailable"),
+        context.get("regime_gate_structure_state", "unavailable"),
+        context.get("regime_gate_confirmation_tier", "CONFIRMATION_DATA_UNAVAILABLE"),
+        context.get("regime_gate_hard_block_condition", "MANIPULATION_OR_UNKNOWN_REGIME"),
+        context.get("regime_gate_actual", getattr(analysis.regime, "value", analysis.regime)),
+        context.get("regime_gate_result", "BLOCK"),
+        _safe_log_value(context.get("regime_gate_reason", "REGIME_AUDIT_UNAVAILABLE")),
+    )
     tier = str(context.get("confirmation_tier") or "CONFIRMATION_DATA_UNAVAILABLE")
     positive = int(context.get("confirmation_count") or 0)
     negative = int(context.get("confirmation_contradictions") or 0)
@@ -1441,7 +1456,10 @@ def _candidate_blocker(analysis) -> str:
         return "CORRELATION_CONTRADICTION"
     if "haber ve makro kanıtlar" in reason and "çelişiyor" in reason:
         return "MACRO_NEWS_CONFLICT"
-    if "teyitli kapanış ve yapı doğrulaması" in reason:
+    if (
+        "teyitli kapanış ve yapı doğrulaması" in reason
+        or "piyasa rejimi güvenilir biçimde sınıflandırılamadığı" in reason
+    ):
         return "REGIME_GATE"
     if any(token in reason for token in ("volatilite", "rollover anomalisi")):
         return "VOLATILITY_GATE"
@@ -1461,6 +1479,11 @@ def _candidate_blocker(analysis) -> str:
             else "CONFIRMATION_MISSING"
         )
     if any(token in reason for token in ("a/a+", "ek teyit")):
+        context = analysis.review_context if isinstance(analysis.review_context, dict) else {}
+        if context.get("confirmation_tier") == "CONFIRMATION_DATA_UNAVAILABLE":
+            return "CONFIRMATION_DATA_UNAVAILABLE"
+        if context.get("confirmation_tier") == "INSUFFICIENT_CONFIRMATION":
+            return "CONFIRMATION_MISSING"
         return "QUALITY_THRESHOLD"
     if any(token in reason for token in ("işlem planı", "kurulum atr", "referans fiyat")):
         return "TRADE_PLAN"

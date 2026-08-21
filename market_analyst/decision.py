@@ -171,6 +171,20 @@ def decide(
         execution=execution, technical=technical, price_action=price_action,
         correlation=correlation, adx=adx,
     )
+    regime_gate_result = (
+        "BLOCK"
+        if regime.regime in {MarketRegime.MANIPULATION, MarketRegime.UNKNOWN}
+        else "PASS"
+    )
+    regime_gate_reason = (
+        "UNSAFE_MANIPULATION_REGIME"
+        if regime.regime == MarketRegime.MANIPULATION
+        else "REGIME_DATA_UNAVAILABLE"
+        if regime.regime == MarketRegime.UNKNOWN
+        else "COMPRESSION_DEFERRED_TO_CONFIRMATION_TIER"
+        if regime.regime == MarketRegime.COMPRESSION
+        else "REGIME_COMPATIBLE"
+    )
     decision_diagnostics.update({
         "confirmation_tier": confirmation.tier.value,
         "confirmation_count": confirmation.confirmations,
@@ -178,6 +192,17 @@ def decide(
         "confirmation_signals": tuple(confirmation.evidence),
         "confirmation_data_available": confirmation.data_available,
         "confirmation_reason": confirmation.reason,
+        "regime_gate_regime": regime.regime.value,
+        "regime_gate_adx": technical.adx if technical is not None else "unavailable",
+        "regime_gate_volatility_state": (
+            volatility.state if volatility is not None else "unavailable"
+        ),
+        "regime_gate_structure_state": structure.bias.value,
+        "regime_gate_confirmation_tier": confirmation.tier.value,
+        "regime_gate_hard_block_condition": "MANIPULATION_OR_UNKNOWN_REGIME",
+        "regime_gate_actual": regime.regime.value,
+        "regime_gate_result": regime_gate_result,
+        "regime_gate_reason": regime_gate_reason,
     })
     breakdown = _confidence(trend, structure, context, execution, technical, price_action, volatility, correlation, session, adx)
     positive, negative = _reasons(trend, structure, regime, context, execution, technical, price_action, volatility, correlation, session, adx)
@@ -224,8 +249,12 @@ def decide(
     gate_audit["trend"] = "PASS"
     if regime.regime == MarketRegime.MANIPULATION:
         return finish(_no_trade(symbol, created_at, breakdown, regime, negative, "Manipülasyon rejiminde yeni giriş için risk kabul edilemez.", profile))
-    if regime.regime.value in {"compression", "unknown"}:
-        return finish(_wait(symbol, created_at, breakdown, regime, positive, negative, "Teyitli kapanış ve yapı doğrulaması beklenmeli.", profile, WaitSeverity.NOT_READY))
+    if regime.regime == MarketRegime.UNKNOWN:
+        return finish(_wait(
+            symbol, created_at, breakdown, regime, positive, negative,
+            "Piyasa rejimi güvenilir biçimde sınıflandırılamadığı için yeni giriş beklemeli.",
+            profile, WaitSeverity.NOT_READY,
+        ))
     if direction is None:
         severity = WaitSeverity.HARD_BLOCK if _strong_structure_contradiction(trend, structure) else WaitSeverity.NOT_READY
         gate_audit["structure"] = "BLOCK"
