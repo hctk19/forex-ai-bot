@@ -339,10 +339,10 @@ def test_near_miss_reports_known_first_failed_gate_count(caplog):
 
 def test_strategy_files_match_authorized_signal_starvation_baseline():
     expected = {
-        # The H4 target-audit patch changes only diagnostic symbol plumbing in
-        # decision.py and structured logging in trade_plan.py. Its regression
-        # tests separately prove that stop/target/RR behavior is unchanged.
-        "decision.py": "9b1fb5bc5bd6ff71d9f82ddb5aa03274811b17902fa0205187d96dbf00777402",
+        # The authorized correlation patch changes only candidate-relative
+        # correlation calibration/audit in decision.py. Dedicated regressions
+        # prove stop/target/RR and all other hard safety behavior is unchanged.
+        "decision.py": "b819b02f11bc5a5e611e7fd6a9ddfb6401e2e066fd15af9b1f65d17d743ba6be",
         "multi_timeframe.py": "3513eebbb8d32e56f2eb79fc8af414a14a514fd6d6698437dafd7ede4888bbad",
         "trade_plan.py": "102b4cfb715e6131491ebd692524cffe0d4d33b4d2b1e8d852fb6dbb1910b8ba",
         "price_action.py": "83deff8ae617df067921b1a2c220befcdd3b59557d9d407089dd36cc54825c3b",
