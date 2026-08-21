@@ -63,15 +63,21 @@ def _candles(timeframe: Timeframe, count: int, *, lag: int = 0, base: float = 10
 
 
 class _UnavailableTD:
-    def __init__(self) -> None:
+    def __init__(self, *, restricted=()) -> None:
         self.calls = []
+        self.restricted = set(restricted)
 
     def get_completed_candles(self, symbol, timeframe, limit, **_kwargs):
         self.calls.append((symbol, timeframe, limit))
+        if symbol in self.restricted:
+            raise MarketDataUnavailable("TWELVEDATA_PLAN_RESTRICTION")
         raise MarketDataUnavailable("TWELVEDATA_UNAVAILABLE")
 
-    def plan_restriction_active(self, _symbol):
-        return False
+    def plan_restriction_active(self, symbol):
+        return symbol in self.restricted
+
+    def log_plan_restriction_skip(self, *_args):
+        return None
 
 
 class _HistoryYahoo:
@@ -618,6 +624,77 @@ def test_persisted_ig_m5_accepts_only_approved_symbol_aliases(
         assert "fresh=true | rejected_reason=none" in caplog.text
 
 
+@pytest.mark.parametrize(
+    ("symbol", "db_symbol", "db_timeframe", "row_count", "restricted"),
+    (
+        ("WTI", "CC.D.CL.BMU.IP", "M5", 637, ()),
+        ("BRENT", "CC.D.LCO.BMU.IP", "MINUTE_5", 600, ("XBR/USD",)),
+        ("NATGAS", "EN.D.NG.FBMU3.IP", "5MINUTE", 615, ()),
+    ),
+)
+def test_production_epic_persisted_m5_uses_real_router_and_final_readiness(
+    symbol, db_symbol, db_timeframe, row_count, restricted, monkeypatch, caplog,
+):
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.delenv("IG_API_KEY", raising=False)
+    monkeypatch.delenv("IG_IDENTIFIER", raising=False)
+    monkeypatch.delenv("IG_PASSWORD", raising=False)
+    with TemporaryDirectory() as directory:
+        ig = IGMarketDataProvider(cache_path=Path(directory) / "ig.db")
+        persisted = _candles(Timeframe.M5, row_count, base=70.0)
+        ig.candle_store.upsert(
+            symbol, Timeframe.M5, persisted, source="IG_STREAM",
+        )
+        with ig.candle_store._connection() as connection:
+            ig.candle_store._execute(
+                connection,
+                "UPDATE commodity_candles SET symbol=?, timeframe=? WHERE symbol=?",
+                (db_symbol, db_timeframe, symbol),
+            )
+            connection.commit()
+        ig._historical_circuit_until = time.monotonic() + 3600
+        ig._historical_circuit_reason = "ACCOUNT_HISTORICAL_ALLOWANCE_EXCEEDED"
+        health = ig.stream._health[symbol]
+        health.price_connected = True
+        health.delayed_price = True
+        health.dealing_flag = "DEAL"
+        health.last_price_at = datetime.now(UTC)
+        health.last_mid = 100.0
+        assert ig.stream.reference(symbol) is None
+
+        yahoo = _HistoryYahoo()
+        router = HybridMarketDataProvider(
+            _UnavailableTD(restricted=restricted), yahoo, ig,
+        )
+        router.begin_scan(f"production-epic-{symbol}")
+        with caplog.at_level(logging.INFO):
+            direct = router.get_completed_candles(symbol, "5m", 260)
+            snapshot = build_provider_snapshot(symbol, router)
+            status = next(
+                item for item in router.commodity_data_status()
+                if item["symbol"] == symbol
+            )
+
+        assert len(direct) == 260
+        assert direct[-1].timestamp == persisted[-1].timestamp
+        assert snapshot.get(Timeframe.M5).provider == "ig"
+        assert status["timeframes"][Timeframe.M5]["provider"] == "ig"
+        assert status["timeframes"][Timeframe.M5]["selection_reason"] == "PERSISTED_IG_M5"
+        assert status["usable_for_analysis"] is True
+        assert status["readiness_reason"] == "READY"
+        assert not any(call[1] == Timeframe.M5 for call in yahoo.calls)
+        assert (
+            f"COMMODITY_M5_LOOKUP | requested_symbol={symbol} | "
+            f"canonical_symbol={symbol}"
+        ) in caplog.text
+        assert db_symbol in caplog.text
+        assert f"COMMODITY_M5_CANDIDATE | symbol={symbol}" in caplog.text
+        assert "fresh=true | rejected_reason=none" in caplog.text
+        assert (
+            f"COMMODITY_FINAL_READINESS | symbol={symbol} | usable=true"
+        ) in caplog.text
+
+
 @pytest.mark.parametrize("persisted_timeframe", ("M5", "MINUTE_5", "5MINUTE"))
 def test_persisted_ig_m5_accepts_known_timeframe_aliases(
     persisted_timeframe, monkeypatch,
@@ -641,7 +718,9 @@ def test_persisted_ig_m5_accepts_known_timeframe_aliases(
         assert len(router.get_completed_candles("WTI", Timeframe.M5, 260)) == 260
 
 
-def test_unknown_persisted_symbol_and_timeframe_are_not_promoted(monkeypatch):
+def test_unknown_persisted_symbol_and_timeframe_are_not_promoted(
+    monkeypatch, caplog,
+):
     monkeypatch.delenv("DATABASE_URL", raising=False)
     with TemporaryDirectory() as directory:
         ig = IGMarketDataProvider(cache_path=Path(directory) / "ig.db")
@@ -659,8 +738,12 @@ def test_unknown_persisted_symbol_and_timeframe_are_not_promoted(monkeypatch):
         router = HybridMarketDataProvider(
             _UnavailableTD(), _HistoryYahoo(fail_m5=True), ig,
         )
-        with pytest.raises(MarketDataUnavailable):
+        with caplog.at_level(logging.INFO), pytest.raises(MarketDataUnavailable):
             router.get_completed_candles("WTI", Timeframe.M5, 260)
+        assert "COMMODITY_M5_LOOKUP | requested_symbol=WTI" in caplog.text
+        assert "COMMODITY_M5_CANDIDATE | symbol=WTI" in caplog.text
+        assert "rows_found=0 | valid_rows=0" in caplog.text
+        assert "rejected_reason=NO_ROWS_FOUND" in caplog.text
 
 
 def test_duplicate_sources_are_deduplicated_and_stream_has_priority(monkeypatch):
