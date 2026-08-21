@@ -59,6 +59,12 @@ COMMODITY_TIMEFRAMES = (
     Timeframe.H1, Timeframe.M15, Timeframe.M5,
 )
 IG_PERSISTED_M5_TIMEFRAME_ALIASES = ("M5", "MINUTE_5", "5MINUTE")
+IG_PERSISTED_SYMBOL_ALIASES: Mapping[str, tuple[str, ...]] = {
+    "XAG/USD": ("XAGUSD", "MT.D.SI.FBMU2.IP"),
+    "WTI": ("USOIL", "CC.D.CL.BMU.IP", "CC.D.CL.USS.IP"),
+    "BRENT": ("UKOIL", "CC.D.LCO.BMU.IP", "CC.D.LCO.USS.IP"),
+    "NATGAS": ("NATGAS", "EN.D.NG.FBMU3.IP"),
+}
 
 
 class HybridMarketDataProvider:
@@ -293,10 +299,10 @@ class HybridMarketDataProvider:
         # M5 has an explicit production priority: TD -> persisted completed IG
         # CHART candles -> Yahoo.  Reading the durable store directly prevents
         # an unrelated IG REST allowance circuit from hiding valid stream data.
-        runtime_persisted_m5 = (
-            timeframe == Timeframe.M5
-            and getattr(self.ig, "candle_store", None) is not None
-        )
+        # Every commodity M5 fallback must pass through the persistent
+        # candidate audit, including a missing/unavailable store. This makes
+        # TD -> persisted IG -> Yahoo an unconditional, observable sequence.
+        runtime_persisted_m5 = timeframe == Timeframe.M5
         if runtime_persisted_m5:
             persisted_ig, ig_reason = self._persistent_ig_m5(
                 symbol, target, **kwargs,
@@ -424,18 +430,28 @@ class HybridMarketDataProvider:
         store = getattr(self.ig, "candle_store", None)
         now = _market_data.datetime.now(UTC)
         expected = _expected_latest_completed_candle(symbol, Timeframe.M5, now)
+        symbol_aliases = list(IG_PERSISTED_SYMBOL_ALIASES.get(symbol, ()))
+        mt5_symbol = IG_MT5_SYMBOLS.get(symbol)
+        if mt5_symbol:
+            symbol_aliases.append(mt5_symbol)
+        market = getattr(self.ig, "_markets", {}).get(symbol)
+        if market is not None:
+            epic = getattr(market, "ig_epic", None)
+            if epic:
+                symbol_aliases.append(str(epic))
+        all_symbols = tuple(dict.fromkeys((symbol, *symbol_aliases)))
+        LOG.info(
+            "COMMODITY_M5_LOOKUP | requested_symbol=%s | canonical_symbol=%s | "
+            "aliases=%s | timeframe_aliases=%s",
+            symbol, symbol, ",".join(all_symbols),
+            ",".join((Timeframe.M5.value, *IG_PERSISTED_M5_TIMEFRAME_ALIASES)),
+        )
         if store is None:
             self._log_persistent_m5_candidate(
                 symbol, 0, 0, None, expected, False,
                 "IG_PERSISTENT_STORE_UNAVAILABLE",
             )
             return None, "IG_PERSISTENT_STORE_UNAVAILABLE"
-        symbol_aliases = [IG_MT5_SYMBOLS.get(symbol, symbol)]
-        market = getattr(self.ig, "_markets", {}).get(symbol)
-        if market is not None:
-            epic = getattr(market, "ig_epic", None)
-            if epic:
-                symbol_aliases.append(str(epic))
         try:
             candles = tuple(store.completed_candles(
                 symbol, Timeframe.M5, target + 1, sources=IG_CANONICAL_SOURCES,
@@ -472,9 +488,12 @@ class HybridMarketDataProvider:
             if getattr(candle, "timestamp", now).astimezone(UTC) + timedelta(minutes=5) <= now
         )
         candles = valid[-target:]
-        accepted, reason = self._valid_commodity_history(
-            symbol, Timeframe.M5, candles, target, **kwargs,
-        )
+        if rows_found == 0:
+            accepted, reason = False, "NO_ROWS_FOUND"
+        else:
+            accepted, reason = self._valid_commodity_history(
+                symbol, Timeframe.M5, candles, target, **kwargs,
+            )
         latest = (
             candles[-1].timestamp.isoformat()
             if candles and hasattr(candles[-1], "timestamp") else "unknown"
