@@ -11,7 +11,9 @@ from tempfile import TemporaryDirectory
 
 import pytest
 
-from market_analyst.app import _log_signal_gate_audit, _log_signal_starvation_audit
+from market_analyst.app import (
+    _candidate_blocker, _log_signal_gate_audit, _log_signal_starvation_audit,
+)
 from market_analyst.context import ContextAssessment
 from market_analyst.decision import (
     ConfirmationTier, ExecutionQuality, TrendPath, assess_trend_path, decide,
@@ -115,11 +117,14 @@ def test_valid_persisted_ig_m5_is_selected_and_full_commodity_is_usable(
         router = HybridMarketDataProvider(_UnavailableTD(), yahoo, ig)
         router.begin_scan(f"persisted-{symbol}")
         with caplog.at_level(logging.INFO):
+            direct = router.get_completed_candles(symbol, "5m", 260)
             snapshot = build_provider_snapshot(symbol, router)
         status = next(item for item in router.commodity_data_status() if item["symbol"] == symbol)
         m5 = status["timeframes"][Timeframe.M5]
 
         selected = snapshot.get(Timeframe.M5).candles
+        assert len(direct) == 260
+        assert direct[-1].timestamp == selected[-1].timestamp
         expected = persisted[-len(selected):]
         assert [
             (item.timestamp, item.open, item.high, item.low, item.close)
@@ -136,6 +141,8 @@ def test_valid_persisted_ig_m5_is_selected_and_full_commodity_is_usable(
         assert not any(call[1] == Timeframe.M5 for call in yahoo.calls)
         assert "COMMODITY_M5_SELECTION" in caplog.text
         assert "reason=PERSISTED_IG_M5" in caplog.text
+        assert f"COMMODITY_M5_CANDIDATE | symbol={symbol}" in caplog.text
+        assert status["readiness_reason"] == "READY"
 
 
 def test_stale_persisted_ig_m5_is_not_promoted_when_no_valid_fallback(monkeypatch):
@@ -514,6 +521,75 @@ def test_confirmation_audit_is_explicit_and_never_unknown(caplog):
     assert "CONFIRMATION_EVIDENCE | symbol=NZD/JPY | direction=BUY" in caplog.text
     assert "gate=CONFIRMATION" in caplog.text
     assert "tier=unknown" not in caplog.text
+    assert "REGIME_GATE_AUDIT | symbol=NZD/JPY | direction=BUY" in caplog.text
+    assert "result=PASS | reason=REGIME_COMPATIBLE" in caplog.text
+
+
+def test_normal_and_strong_confirmation_pass_compatible_regime_gate():
+    normal = _decide_fixture(
+        "USD/CAD", TrendDirection.BEARISH,
+        price_action=_price_action(TrendDirection.BEARISH),
+        regime=MarketRegime.WEAK_TREND,
+    )
+    strong = _decide_fixture(
+        "GBP/JPY", TrendDirection.BULLISH,
+        technical=_technical(TrendDirection.BULLISH),
+        price_action=_price_action(TrendDirection.BULLISH),
+        regime=MarketRegime.STRONG_TREND,
+    )
+    assert normal.review_context["confirmation_tier"] == "NORMAL_CONFIRMATION"
+    assert strong.review_context["confirmation_tier"] == "STRONG_CONFIRMATION"
+    assert normal.review_context["regime_gate_result"] == "PASS"
+    assert strong.review_context["regime_gate_result"] == "PASS"
+    assert normal.decision == Decision.SELL
+    assert strong.decision == Decision.BUY
+
+
+def test_compression_no_longer_duplicates_confirmation_veto():
+    result = _decide_fixture(
+        "ETH/USD", TrendDirection.BULLISH,
+        technical=_technical(TrendDirection.BULLISH),
+        price_action=_price_action(TrendDirection.BULLISH),
+        regime=MarketRegime.COMPRESSION,
+    )
+    assert result.review_context["confirmation_tier"] == "NORMAL_CONFIRMATION"
+    assert result.review_context["regime_gate_result"] == "PASS"
+    assert result.review_context["regime_gate_reason"] == (
+        "COMPRESSION_DEFERRED_TO_CONFIRMATION_TIER"
+    )
+    assert result.decision == Decision.BUY
+
+
+@pytest.mark.parametrize(
+    ("regime", "expected_reason"),
+    (
+        (MarketRegime.MANIPULATION, "UNSAFE_MANIPULATION_REGIME"),
+        (MarketRegime.UNKNOWN, "REGIME_DATA_UNAVAILABLE"),
+    ),
+)
+def test_genuinely_unsafe_or_unknown_regime_still_fails_closed(
+    regime, expected_reason,
+):
+    result = _decide_fixture(
+        "USD/CAD", TrendDirection.BEARISH,
+        technical=_technical(TrendDirection.BEARISH),
+        price_action=_price_action(TrendDirection.BEARISH), regime=regime,
+    )
+    assert result.decision in {Decision.WAIT, Decision.NO_TRADE}
+    assert result.review_context["regime_gate_result"] == "BLOCK"
+    assert result.review_context["regime_gate_reason"] == expected_reason
+    assert _candidate_blocker(result) in {"REGIME_GATE", "MANIPULATION_REGIME"}
+
+
+def test_insufficient_confirmation_is_not_reported_as_regime_block():
+    result = _decide_fixture(
+        "EUR/USD", TrendDirection.BULLISH, technical=None,
+        price_action=_price_action(None, neutral=True), execution_score=45,
+        regime=MarketRegime.WEAK_TREND,
+    )
+    assert result.review_context["confirmation_tier"] == "INSUFFICIENT_CONFIRMATION"
+    assert result.review_context["regime_gate_result"] == "PASS"
+    assert _candidate_blocker(result) == "CONFIRMATION_MISSING"
 
 
 @pytest.mark.parametrize(
