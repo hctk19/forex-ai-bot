@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import logging
 import os
 from math import isfinite
 from typing import Sequence
 
 from .models import PriceZone, TradeIdea, TradePlanValidation, TradeTarget
 from .multi_timeframe import TrendDirection
+
+
+LOG = logging.getLogger("market_analyst.trade_plan")
 
 
 FAR_STOP_REASON = (
@@ -32,9 +36,16 @@ def build_trade_plan(
     target_zones: Sequence[PriceZone],
     setup_atr: float,
     minimum_rr: float,
+    audit_symbol: str = "unknown",
 ) -> tuple[TradeIdea | None, TradePlanValidation]:
     """Build levels from actual zones, then use ATR/RR only as validation."""
     if not _positive(reference_price) or not _positive(setup_atr):
+        _log_target_summary(
+            audit_symbol, direction, reference_price, reference_price_source,
+            _raw_target_count(direction, reference_price, target_zones), 0,
+            minimum_rr, None, None, "NO_TARGET",
+            "INVALID_REFERENCE_OR_ATR",
+        )
         return None, _invalid(
             reference_price, reference_price_source, setup_atr, minimum_rr,
             "Kurulum ATR veya referans fiyatı geçerli değil.",
@@ -42,6 +53,11 @@ def build_trade_plan(
 
     stop_zone = _nearest_stop_zone(direction, reference_price, entry_zones)
     if stop_zone is None:
+        _log_target_summary(
+            audit_symbol, direction, reference_price, reference_price_source,
+            _raw_target_count(direction, reference_price, target_zones), 0,
+            minimum_rr, None, None, "NO_TARGET", NO_STOP_REASON,
+        )
         return None, _invalid(
             reference_price, reference_price_source, setup_atr, minimum_rr, NO_STOP_REASON,
         )
@@ -54,6 +70,12 @@ def build_trade_plan(
         stop = stop_zone.upper + buffer
         stop_is_directionally_valid = stop > reference_price
     if not _positive(stop) or not stop_is_directionally_valid:
+        _log_target_summary(
+            audit_symbol, direction, reference_price, reference_price_source,
+            _raw_target_count(direction, reference_price, target_zones), 0,
+            minimum_rr, None, None, "NO_TARGET",
+            "INVALID_DIRECTIONAL_STOP",
+        )
         return None, _invalid(
             reference_price, reference_price_source, setup_atr, minimum_rr,
             "Yapısal stop girişin doğru tarafında sonlu ve pozitif bir fiyat üretmiyor.",
@@ -62,21 +84,45 @@ def build_trade_plan(
     stop_distance = abs(reference_price - stop)
     stop_atr_multiple = stop_distance / setup_atr
     stop_percent = stop_distance / reference_price * 100
+    _log_target_selection(
+        audit_symbol, direction, reference_price, reference_price_source, setup_atr,
+        minimum_rr, stop_zone, stop, stop_distance, stop_atr_multiple,
+    )
     minimum_stop = max(0.0, float(os.getenv("MIN_STOP_ATR_MULTIPLE", "0.50")))
     maximum_stop = max(minimum_stop, float(os.getenv("MAX_STOP_ATR_MULTIPLE", "2.50")))
     if stop_atr_multiple > maximum_stop:
+        _log_target_summary(
+            audit_symbol, direction, reference_price, reference_price_source,
+            _raw_target_count(direction, reference_price, target_zones), 0,
+            minimum_rr, None, None, "NO_TARGET", FAR_STOP_REASON,
+        )
         return None, _invalid(
             reference_price, reference_price_source, setup_atr, minimum_rr, FAR_STOP_REASON,
             stop_distance, stop_atr_multiple, stop_percent,
         )
     if stop_atr_multiple < minimum_stop:
+        _log_target_summary(
+            audit_symbol, direction, reference_price, reference_price_source,
+            _raw_target_count(direction, reference_price, target_zones), 0,
+            minimum_rr, None, None, "NO_TARGET", TIGHT_STOP_REASON,
+        )
         return None, _invalid(
             reference_price, reference_price_source, setup_atr, minimum_rr, TIGHT_STOP_REASON,
             stop_distance, stop_atr_multiple, stop_percent,
         )
 
     candidates = _target_candidates(direction, reference_price, target_zones, setup_atr)
+    _log_target_candidates(
+        audit_symbol, direction, reference_price, setup_atr, stop_distance,
+        target_zones, candidates,
+    )
     if not candidates:
+        _log_target_summary(
+            audit_symbol, direction, reference_price, reference_price_source,
+            _raw_target_count(direction, reference_price, target_zones),
+            len(candidates), minimum_rr, None, None,
+            "NO_TARGET", NO_TARGET_REASON,
+        )
         return None, _invalid(
             reference_price, reference_price_source, setup_atr, minimum_rr, NO_TARGET_REASON,
             stop_distance, stop_atr_multiple, stop_percent,
@@ -85,6 +131,13 @@ def build_trade_plan(
     first_price, first_zone = candidates[0]
     first_rr = abs(first_price - reference_price) / stop_distance
     if first_rr < minimum_rr:
+        _log_target_summary(
+            audit_symbol, direction, reference_price, reference_price_source,
+            _raw_target_count(direction, reference_price, target_zones),
+            len(candidates), minimum_rr, first_price,
+            first_zone, "MIN_RR_BLOCK",
+            LOW_RR_REASON, selected_rr=first_rr,
+        )
         return None, _invalid(
             reference_price, reference_price_source, setup_atr, minimum_rr, LOW_RR_REASON,
             stop_distance, stop_atr_multiple, stop_percent, (first_rr,),
@@ -111,6 +164,13 @@ def build_trade_plan(
             f"Stop kaynağı: {_zone_source(stop_zone)}",
             *(f"Hedef kaynağı: {item.source_zone}" for item in target_details),
         ),
+    )
+    _log_target_summary(
+        audit_symbol, direction, reference_price, reference_price_source,
+        _raw_target_count(direction, reference_price, target_zones),
+        len(candidates), minimum_rr, first_price,
+        first_zone, "PASS", "TARGET_VALIDATED",
+        selected_rr=first_rr,
     )
     entry_half_width = setup_atr * 0.05
     idea = TradeIdea(
@@ -169,6 +229,96 @@ def _target_candidates(
             continue
         result.append((price, zone))
     return result
+
+
+def _raw_target_candidates(
+    direction: TrendDirection, reference_price: float,
+    zones: Sequence[PriceZone],
+) -> list[tuple[float, PriceZone]]:
+    if direction == TrendDirection.BULLISH:
+        return sorted(
+            ((zone.lower, zone) for zone in zones if zone.kind == "resistance" and zone.lower > reference_price),
+            key=lambda item: item[0],
+        )
+    return sorted(
+        ((zone.upper, zone) for zone in zones if zone.kind == "support" and zone.upper < reference_price),
+        key=lambda item: item[0], reverse=True,
+    )
+
+
+def _raw_target_count(
+    direction: TrendDirection, reference_price: float, zones: Sequence[PriceZone],
+) -> int:
+    return len(_raw_target_candidates(direction, reference_price, zones))
+
+
+def _log_target_selection(
+    symbol, direction, reference_price, reference_source, setup_atr, minimum_rr,
+    stop_zone, stop_price, stop_distance, stop_distance_atr,
+) -> None:
+    LOG.info(
+        "TARGET_SELECTION_AUDIT | symbol=%s | direction=%s | "
+        "reference_price=%s | reference_source=%s | setup_atr=%s | minimum_rr=%s | "
+        "stop_zone_timeframe=%s | stop_zone_label=%s | stop_zone_kind=%s | "
+        "stop_zone_lower=%s | stop_zone_upper=%s | stop_zone_strength=%s | "
+        "stop_price=%s | stop_distance=%s | stop_distance_atr=%s",
+        symbol, direction.value, reference_price, reference_source, setup_atr, minimum_rr,
+        stop_zone.timeframe.value, stop_zone.label, stop_zone.kind,
+        stop_zone.lower, stop_zone.upper, stop_zone.strength,
+        stop_price, stop_distance, stop_distance_atr,
+    )
+
+
+def _log_target_candidates(
+    symbol, direction, reference_price, setup_atr, stop_distance, raw_zones, candidates,
+) -> None:
+    raw = _raw_target_candidates(direction, reference_price, raw_zones)
+    for rank, (price, zone) in enumerate(raw, 1):
+        present = any(
+            candidate_zone is zone and candidate_price == price
+            for candidate_price, candidate_zone in candidates
+        )
+        selected = bool(
+            candidates and candidates[0][1] is zone and candidates[0][0] == price
+        )
+        valid_price = _positive(price)
+        deduplicated = bool(valid_price and not present)
+        reason = (
+            "SELECTED_NEAREST_OPPOSING_ZONE" if selected
+            else "ELIGIBLE_NOT_SELECTED" if present
+            else "DEDUPLICATED_OVERLAP" if deduplicated
+            else "INELIGIBLE_NON_POSITIVE_PRICE"
+        )
+        distance = abs(price - reference_price) if valid_price else 0.0
+        LOG.info(
+            "TARGET_CANDIDATE_AUDIT | symbol=%s | rank=%s | "
+            "timeframe=%s | label=%s | kind=%s | strength=%s | zone_lower=%s | "
+            "zone_upper=%s | target_price=%s | distance=%s | distance_atr=%s | "
+            "candidate_rr=%s | selected=%s | deduplicated=%s | decision_reason=%s",
+            symbol, rank, zone.timeframe.value, zone.label, zone.kind, zone.strength,
+            zone.lower, zone.upper, price, distance,
+            distance / setup_atr if setup_atr else 0.0,
+            distance / stop_distance if stop_distance else 0.0,
+            str(selected).lower(), str(deduplicated).lower(), reason,
+        )
+
+
+def _log_target_summary(
+    symbol, direction, reference_price, reference_source, raw_zone_count,
+    eligible_candidate_count, minimum_rr,
+    selected_price, selected_zone, result, reason, *, selected_rr=0.0,
+) -> None:
+    LOG.info(
+        "TARGET_SELECTION_SUMMARY | symbol=%s | direction=%s | "
+        "raw_zone_count=%s | eligible_candidate_count=%s | selected_timeframe=%s | "
+        "selected_label=%s | selected_target_price=%s | selected_rr=%s | "
+        "minimum_rr=%s | result=%s | reason=%s | reference_source=%s",
+        symbol, direction.value, raw_zone_count, eligible_candidate_count,
+        selected_zone.timeframe.value if selected_zone is not None else "none",
+        selected_zone.label if selected_zone is not None else "none",
+        selected_price if selected_price is not None else "none", selected_rr,
+        minimum_rr, result, reason, reference_source,
+    )
 
 
 def _zone_source(zone: PriceZone) -> str:

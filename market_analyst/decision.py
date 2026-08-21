@@ -301,6 +301,7 @@ def decide(
         target_zones=tuple(planning_zones) if planning_zones is not None else tuple(structure.zones),
         setup_atr=setup_atr if setup_atr is not None else technical.atr if technical else 0,
         minimum_rr=profile.minimum_rr if profile else 1.5,
+        audit_symbol=symbol,
     )
     if idea is None:
         reason = validation.problems[0] if validation.problems else "Savunulabilir bir işlem planı bulunmuyor."

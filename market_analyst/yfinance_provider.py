@@ -116,6 +116,7 @@ class YFinanceProvider:
         self._rate_limit_reason: str | None = None
         self._recovery_probe_used = False
         self._scan_refresh: dict[tuple[str, Timeframe], str] = {}
+        self._scan_success_depth: dict[tuple[str, Timeframe], int] = {}
         self._scan_cache_used: dict[tuple[str, Timeframe], bool] = {}
         self._circuit_skip_logs: set[tuple[str, Timeframe]] = set()
         self._initialize()
@@ -129,18 +130,46 @@ class YFinanceProvider:
         if cached is not None and len(cached) >= minimum_valid:
             self._scan_cache_used[key] = True
             return cached
-        if key in self._scan_refresh:
+        scan_result = self._scan_refresh.get(key)
+        if scan_result is not None and scan_result != "SUCCESS":
             return self._stale_cache_or_unavailable(
                 symbol, timeframe, limit, minimum_valid,
-                reason=self._scan_refresh[key],
+                reason=scan_result,
+            )
+        if scan_result == "SUCCESS":
+            # Only a fetch at this depth (or deeper) during the current scan
+            # may authorize in-scan reuse without another wall-clock freshness
+            # check. A shallow success must never promote an old deep cache.
+            if self._scan_success_depth.get(key, 0) >= limit:
+                in_scan_cached = self.cached_candles(
+                    symbol, timeframe, limit, allow_stale=True,
+                    minimum_refresh_seconds=minimum_refresh_seconds,
+                )
+                if in_scan_cached is not None and len(in_scan_cached) >= minimum_valid:
+                    self._scan_cache_used[key] = True
+                    return in_scan_cached
+            # A successful shallower request is not evidence that this deeper
+            # request was satisfied. Exact/superset cache lookup above already
+            # failed, so allow one bounded depth upgrade in this scan.
+            LOG.info(
+                "YF_CACHE_DEPTH | symbol=%s | timeframe=%s | requested=%s | "
+                "scan_result=SUCCESS | sufficient_cache=false | action=DEEPER_FETCH",
+                symbol, timeframe.value, limit,
             )
         if timeframe == Timeframe.H4:
             source_limit = max(H1_FOR_H4_HISTORY, limit) if limit >= 200 else max(limit * 4 + 8, limit)
             hourly = self.get_completed_candles(symbol, Timeframe.H1, source_limit, minimum_refresh_seconds=minimum_refresh_seconds)
+            candles = _aggregate(hourly, timeframe, 4)[-limit:]
+            if len(candles) < minimum_valid:
+                self._scan_refresh[key] = "H4_RESAMPLE_INSUFFICIENT_VALID_CANDLES"
+                return self._stale_cache_or_unavailable(
+                    symbol, timeframe, limit, minimum_valid,
+                    reason="H4_RESAMPLE_INSUFFICIENT_VALID_CANDLES",
+                    detail=f"source_h1={len(hourly)} aggregated_h4={len(candles)} required={minimum_valid}",
+                )
             self._write_cache(symbol, Timeframe.H1, REQUIRED_HISTORY[Timeframe.H1], tuple(hourly[-REQUIRED_HISTORY[Timeframe.H1]:]))
             if limit != REQUIRED_HISTORY[Timeframe.H1]:
                 self._write_cache(symbol, Timeframe.H1, limit, tuple(hourly[-limit:]))
-            candles = _aggregate(hourly, timeframe, 4)[-limit:]
         else:
             if not self._network_permitted(symbol, timeframe):
                 return self._stale_cache_or_unavailable(
@@ -163,12 +192,34 @@ class YFinanceProvider:
                     symbol, timeframe, limit, minimum_valid,
                     reason=self._scan_refresh[key], detail=exc,
                 )
-            candles = self._normalize_frame(symbol, timeframe, frame, required_rows=limit)[-limit:]
+            try:
+                candles = self._normalize_frame(
+                    symbol, timeframe, frame, required_rows=limit,
+                )[-limit:]
+            except MarketDataUnavailable as exc:
+                reason = (
+                    "INSUFFICIENT_COMPLETED_H1_ROWS_FOR_H4"
+                    if timeframe == Timeframe.H1 and limit >= H1_FOR_H4_HISTORY
+                    else "YFINANCE_SANITIZE_UNAVAILABLE"
+                )
+                self._scan_refresh[key] = reason
+                return self._stale_cache_or_unavailable(
+                    symbol, timeframe, limit, minimum_valid,
+                    reason=reason, detail=exc,
+                )
         if len(candles) < minimum_valid:
-            raise MarketDataUnavailable(f"{symbol} {timeframe.value} has no completed Yahoo Finance candles.")
+            reason = (
+                "INSUFFICIENT_COMPLETED_H1_ROWS_FOR_H4"
+                if timeframe == Timeframe.H1 and limit >= H1_FOR_H4_HISTORY
+                else "INSUFFICIENT_COMPLETED_ROWS"
+            )
+            self._scan_refresh[key] = reason
+            return self._stale_cache_or_unavailable(
+                symbol, timeframe, limit, minimum_valid, reason=reason,
+                detail=f"valid={len(candles)} required={minimum_valid}",
+            )
         self._write_cache(symbol, timeframe, limit, tuple(candles))
-        self._scan_refresh[key] = "SUCCESS"
-        self._scan_cache_used[key] = False
+        self._mark_scan_success(symbol, timeframe, limit)
         self._recover_rate_limit_circuit()
         return tuple(candles)
 
@@ -293,25 +344,20 @@ class YFinanceProvider:
                     self._scan_refresh[(symbol, timeframe)] = "RATE_LIMITED"
                     continue
                 try:
-                    self._store_downloaded_frame(
+                    stored = self._store_downloaded_frame(
                         symbol, ticker, timeframe, limit, frame, ticker_count=len(tickers),
                     )
-                    self._scan_refresh[(symbol, timeframe)] = "SUCCESS"
-                    self._scan_cache_used[(symbol, timeframe)] = False
+                    self._mark_stored_scan_success(symbol, stored)
                 except Exception:
                     self._scan_refresh[(symbol, timeframe)] = "UNAVAILABLE"
             return
         stored_any = False
         for symbol, ticker in zip(symbols, tickers):
             try:
-                self._store_downloaded_frame(
+                stored = self._store_downloaded_frame(
                     symbol, ticker, timeframe, limit, frame, ticker_count=len(tickers),
                 )
-                self._scan_refresh[(symbol, timeframe)] = "SUCCESS"
-                self._scan_cache_used[(symbol, timeframe)] = False
-                if timeframe == Timeframe.H1:
-                    self._scan_refresh[(symbol, Timeframe.H4)] = "SUCCESS"
-                    self._scan_cache_used[(symbol, Timeframe.H4)] = False
+                self._mark_stored_scan_success(symbol, stored)
                 stored_any = True
             except Exception as exc:
                 transient = self._last_batch_failures.get(ticker.upper())
@@ -328,7 +374,7 @@ class YFinanceProvider:
     def _store_downloaded_frame(
         self, symbol: str, ticker: str, timeframe: Timeframe, limit: int,
         frame, *, ticker_count: int,
-    ) -> None:
+    ) -> Mapping[Timeframe, int]:
         selected = _select_ticker_frame(frame, ticker, ticker_count)
         source_limit = (
             max(H1_FOR_H4_HISTORY, REQUIRED_HISTORY[Timeframe.H1])
@@ -345,14 +391,18 @@ class YFinanceProvider:
         if timeframe == Timeframe.H1:
             hourly = tuple(candles[-source_limit:])
             self._write_cache(symbol, Timeframe.H1, source_limit, hourly)
+            stored = {Timeframe.H1: source_limit}
             h1_limit = limit if limit < REQUIRED_HISTORY[Timeframe.H1] else REQUIRED_HISTORY[Timeframe.H1]
             self._write_cache(symbol, Timeframe.H1, h1_limit, tuple(hourly[-h1_limit:]))
             h4_limit = limit if limit < REQUIRED_HISTORY[Timeframe.H4] else REQUIRED_HISTORY[Timeframe.H4]
             h4 = _aggregate(hourly, Timeframe.H4, 4)[-h4_limit:]
             if len(h4) >= _minimum_valid(h4_limit):
                 self._write_cache(symbol, Timeframe.H4, h4_limit, tuple(h4))
+                stored[Timeframe.H4] = h4_limit
+            return stored
         else:
             self._write_cache(symbol, timeframe, limit, tuple(candles[-limit:]))
+            return {timeframe: limit}
 
     def _retry_failed_symbol(
         self, symbol: str, ticker: str, timeframe: Timeframe, limit: int,
@@ -376,11 +426,10 @@ class YFinanceProvider:
             try:
                 self._metrics["downloads"] += 1
                 frame = self._download(ticker, interval, period)
-                self._store_downloaded_frame(
+                stored = self._store_downloaded_frame(
                     symbol, ticker, timeframe, limit, frame, ticker_count=1,
                 )
-                self._scan_refresh[(symbol, timeframe)] = "SUCCESS"
-                self._scan_cache_used[(symbol, timeframe)] = False
+                self._mark_stored_scan_success(symbol, stored)
                 self._recover_rate_limit_circuit()
                 return True
             except Exception as exc:
@@ -635,32 +684,43 @@ class YFinanceProvider:
     ) -> tuple[Candle, ...] | None:
         now = datetime.now(UTC)
         with closing(sqlite3.connect(self.cache_path)) as connection:
-            row = connection.execute(
-                "SELECT fetched_at,expires_at,payload FROM yfinance_cache WHERE symbol=? AND timeframe=? AND candle_limit=?",
+            rows = connection.execute(
+                "SELECT fetched_at,expires_at,payload,candle_limit FROM yfinance_cache "
+                "WHERE symbol=? AND timeframe=? AND candle_limit>=? "
+                "ORDER BY fetched_at DESC, candle_limit DESC",
                 (symbol, timeframe.value, limit),
-            ).fetchone()
-        if not row:
-            self._metrics["cache_misses"] += 1
-            return None
-        fetched_at, expires_at = datetime.fromisoformat(row[0]), datetime.fromisoformat(row[1])
-        try:
-            candles = tuple(Candle(datetime.fromisoformat(item["timestamp"]), item["open"], item["high"], item["low"], item["close"], item["volume"]) for item in json.loads(row[2]))
-        except (KeyError, TypeError, ValueError, json.JSONDecodeError):
-            self._metrics["cache_misses"] += 1
-            return None
-        if not allow_stale and _cached_dataset_requires_refresh(
-            symbol, timeframe, candles, fetched_at, expires_at,
-            minimum_refresh_seconds=minimum_refresh_seconds, now=now,
-        ):
-            self._metrics["cache_misses"] += 1
-            return None
-        self._metrics["cache_hits"] += 1
-        return candles
+            ).fetchall()
+        minimum_valid = _minimum_valid(limit)
+        for row in rows:
+            try:
+                fetched_at = datetime.fromisoformat(row[0])
+                expires_at = datetime.fromisoformat(row[1])
+                candles = tuple(
+                    Candle(
+                        datetime.fromisoformat(item["timestamp"]), item["open"],
+                        item["high"], item["low"], item["close"], item["volume"],
+                    )
+                    for item in json.loads(row[2])
+                )
+            except (KeyError, TypeError, ValueError, json.JSONDecodeError):
+                continue
+            if len(candles) < minimum_valid:
+                continue
+            if not allow_stale and _cached_dataset_requires_refresh(
+                symbol, timeframe, candles, fetched_at, expires_at,
+                minimum_refresh_seconds=minimum_refresh_seconds, now=now,
+            ):
+                continue
+            self._metrics["cache_hits"] += 1
+            return tuple(candles[-limit:])
+        self._metrics["cache_misses"] += 1
+        return None
 
     def cache_fetched_at(self, symbol: str, timeframe: Timeframe, limit: int) -> datetime | None:
         with closing(sqlite3.connect(self.cache_path)) as connection:
             row = connection.execute(
-                "SELECT fetched_at FROM yfinance_cache WHERE symbol=? AND timeframe=? AND candle_limit=?",
+                "SELECT fetched_at FROM yfinance_cache WHERE symbol=? AND timeframe=? "
+                "AND candle_limit>=? ORDER BY fetched_at DESC, candle_limit DESC LIMIT 1",
                 (symbol, timeframe.value, limit),
             ).fetchone()
         return datetime.fromisoformat(row[0]) if row else None
@@ -700,6 +760,7 @@ class YFinanceProvider:
     def reset_scan_metrics(self) -> None:
         self._metrics = _empty_metrics()
         self._scan_refresh = {}
+        self._scan_success_depth = {}
         self._scan_cache_used = {}
         self._circuit_skip_logs = set()
         self._recovery_probe_used = False
@@ -726,6 +787,22 @@ class YFinanceProvider:
             )
         self._metrics["rows_cached"] += len(candles)
         self._metrics["max_rows_cached"] = max(self._metrics["max_rows_cached"], len(candles))
+
+    def _mark_scan_success(
+        self, symbol: str, timeframe: Timeframe, requested_depth: int,
+    ) -> None:
+        key = (symbol, timeframe)
+        self._scan_refresh[key] = "SUCCESS"
+        self._scan_success_depth[key] = max(
+            self._scan_success_depth.get(key, 0), int(requested_depth),
+        )
+        self._scan_cache_used[key] = False
+
+    def _mark_stored_scan_success(
+        self, symbol: str, stored: Mapping[Timeframe, int],
+    ) -> None:
+        for timeframe, depth in stored.items():
+            self._mark_scan_success(symbol, timeframe, depth)
 
     def _initialize(self) -> None:
         with closing(sqlite3.connect(self.cache_path)) as connection, connection:

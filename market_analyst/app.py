@@ -1760,6 +1760,21 @@ def _log_market_data_summary(
 
 def _data_unavailable_cause(exc: Exception) -> str:
     message = str(exc).lower()
+    # In a multi-provider failure the terminal Yahoo fallback is more useful
+    # than the earlier IG circuit reason. Preserve its precise failure class.
+    if "yfinance=" in message or "yf_data_unavailable" in message:
+        if "h4_resample_insufficient_valid_candles" in message:
+            return "YFINANCE_H4_RESAMPLE_INSUFFICIENT"
+        if "insufficient_completed_h1_rows_for_h4" in message:
+            return "YFINANCE_H1_DEPTH_INSUFFICIENT"
+        if "cache_depth_insufficient" in message:
+            return "YFINANCE_CACHE_DEPTH_INSUFFICIENT"
+        if "rate_limited" in message or "skipped_circuit" in message:
+            return "YFINANCE_RATE_LIMITED"
+        if "reason=unavailable" in message:
+            return "YFINANCE_NETWORK_UNAVAILABLE"
+        if "reason=success" in message:
+            return "YFINANCE_INVALID_SUCCESS_STATE"
     for category in (
         "IG_MARKET_CLOSED", "IG_HISTORICAL_UNAVAILABLE", "IG_QUOTE_UNAVAILABLE",
         "IG_AUTH_UNAVAILABLE", "IG_RATE_LIMITED", "IG_UNSUPPORTED_RESOLUTION",
