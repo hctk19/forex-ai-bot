@@ -6,7 +6,7 @@ import logging
 import sqlite3
 from contextlib import closing
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -121,7 +121,7 @@ def test_daily_output_token_limit_blocks_without_http(tmp_path, monkeypatch):
     with closing(sqlite3.connect(gateway.database_path)) as connection, connection:
         connection.execute(
             "INSERT INTO openai_request_budget VALUES(?,?,?,?)",
-            (datetime.now(UTC).date().isoformat(), 0, 0, 10),
+            (date.today().isoformat(), 0, 0, 10),
         )
     gateway.begin_scan("instance", 1)
     client, create = _client()

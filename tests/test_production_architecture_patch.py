@@ -7,7 +7,7 @@ import sqlite3
 import sys
 import time
 from contextlib import closing
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -322,7 +322,7 @@ def test_estimated_stage_reserve_blocks_before_http_and_is_not_real_usage(tmp_pa
     with closing(sqlite3.connect(gateway.database_path)) as connection, connection:
         connection.execute(
             "INSERT INTO openai_request_budget VALUES(?,?,?,?)",
-            (datetime.now(UTC).date().isoformat(), 0, 81, 0),
+            (date.today().isoformat(), 0, 81, 0),
         )
     gateway.begin_scan("instance", 1)
     client = SimpleNamespace(responses=SimpleNamespace(create=Mock()))

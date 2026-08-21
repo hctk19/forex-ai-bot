@@ -51,13 +51,19 @@ def test_twelvedata_plan_restriction_is_symbol_wide_persistent_and_falls_back(ca
             _candle(datetime.now(UTC) - timedelta(minutes=10), 100),
             _candle(datetime.now(UTC) - timedelta(minutes=5), 101),
         )
-        yahoo.get_completed_candles.return_value = fallback
+        fallback_m15 = (
+            _candle(datetime.now(UTC) - timedelta(minutes=30), 100),
+            _candle(datetime.now(UTC) - timedelta(minutes=15), 101),
+        )
+        yahoo.get_completed_candles.side_effect = lambda _symbol, timeframe, *_args, **_kwargs: (
+            fallback_m15 if timeframe == Timeframe.M15 else fallback
+        )
         ig = Mock(configured=False)
         router = HybridMarketDataProvider(twelve, yahoo, ig)
 
         assert router.get_completed_candles("XAG/USD", Timeframe.M5, 2) == fallback
         twelve.reset_scan_metrics()
-        assert router.get_completed_candles("XAG/USD", Timeframe.M15, 2) == fallback
+        assert router.get_completed_candles("XAG/USD", Timeframe.M15, 2) == fallback_m15
         assert twelve._perform_http_request.call_count == 1
         assert yahoo.get_completed_candles.call_count == 2
         assert router.effective_provider_name("XAG/USD", Timeframe.M15) == "yfinance"

@@ -337,9 +337,11 @@ def test_near_miss_reports_known_first_failed_gate_count(caplog):
     assert "failed_gate_count=1" in caplog.text
 
 
-def test_strategy_files_match_authorized_execution_distance_baseline():
+def test_strategy_files_match_authorized_signal_starvation_baseline():
     expected = {
-        "decision.py": "65fd12e858b00b08bca2a5d7514da31ff39dd204c1004dd646bd5bc84ce5842a",
+        # decision.py is the sole strategy file explicitly authorized by the
+        # signal-starvation task; every other safety-engine hash is unchanged.
+        "decision.py": "6d7865e12bd68438a1ad7807b84d34c6c94d9edcac5f4b80109cbf32d467e75f",
         "multi_timeframe.py": "3513eebbb8d32e56f2eb79fc8af414a14a514fd6d6698437dafd7ede4888bbad",
         "trade_plan.py": "a0a0547a82bda65954b71380eee7ad75edab49df1ab4b6600749ada4e9ebf865",
         "price_action.py": "83deff8ae617df067921b1a2c220befcdd3b59557d9d407089dd36cc54825c3b",
