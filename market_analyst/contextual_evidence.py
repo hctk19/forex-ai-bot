@@ -18,6 +18,9 @@ class CorrelationAssessment:
     score: int
     confirmations: Sequence[str]
     contradictions: Sequence[str]
+    bullish_sources: Sequence[str] = ()
+    bearish_sources: Sequence[str] = ()
+    source_details: Sequence[str] = ()
 
 
 @dataclass(frozen=True)
@@ -37,6 +40,7 @@ def assess_correlations(profile: AssetProfile, observations: Sequence[MacroObser
     }
     bullish = bearish = 0
     confirmations, contradictions = [], []
+    bullish_sources, bearish_sources, source_details = [], [], []
     for rule in profile.correlation_rules:
         observation = latest.get(rule.related_symbol.upper())
         if observation is None or observation.change_percent == 0:
@@ -45,16 +49,27 @@ def assess_correlations(profile: AssetProfile, observations: Sequence[MacroObser
         supports_up = related_up if rule.relationship == "positive" else not related_up
         if supports_up:
             bullish += rule.weight
+            bullish_sources.append(rule.related_symbol)
             confirmations.append(f"{rule.related_symbol} %{observation.change_percent:+.2f} değişimi yükseliş yönünü destekliyor; katalog ilişkisi={rule.relationship}.")
         else:
             bearish += rule.weight
+            bearish_sources.append(rule.related_symbol)
             contradictions.append(f"{rule.related_symbol} %{observation.change_percent:+.2f} değişimi düşüş yönünü destekliyor; katalog ilişkisi={rule.relationship}.")
+        source_details.append(
+            f"{rule.related_symbol}:{rule.relationship}:"
+            f"change={observation.change_percent:+.2f}:weight={rule.weight}:"
+            f"supports={'BULLISH' if supports_up else 'BEARISH'}"
+        )
     if bullish == bearish:
         direction = EvidenceDirection.NEUTRAL
     else:
         direction = EvidenceDirection.BULLISH if bullish > bearish else EvidenceDirection.BEARISH
     score = min(100, 50 + abs(bullish - bearish)) if bullish or bearish else 50
-    return CorrelationAssessment(direction, score, tuple(confirmations), tuple(contradictions))
+    return CorrelationAssessment(
+        direction, score, tuple(confirmations), tuple(contradictions),
+        tuple(dict.fromkeys(bullish_sources)), tuple(dict.fromkeys(bearish_sources)),
+        tuple(source_details),
+    )
 
 
 def assess_session(profile: AssetProfile, now: datetime) -> SessionAssessment:

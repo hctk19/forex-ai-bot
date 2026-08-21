@@ -40,7 +40,7 @@ from .semantic_news_cache import PersistentSemanticNewsCache
 from .openai_usage import (
     OpenAIUsageStore, combine_usage, log_token_value, token_usage_from_metrics,
 )
-from .openai_gateway import OpenAIGateway
+from .openai_gateway import OpenAIGateway, OpenAIStage
 from .contextual_evidence import assess_session
 from .trade_ai import OpenAITradeReviewer
 from .web_research import OpenAITradeWebResearcher
@@ -449,6 +449,18 @@ def _scan_once_impl(
         starvation["telegram_sent"], _top_blockers(candidate_blockers),
         starvation["status"],
     )
+    delivery = memory.signal_delivery_status(scan_started_at)
+    LOG.info(
+        "SIGNAL_DELIVERY_STATUS | window=24h | scans=%s | "
+        "deterministic_occurrences=%s | ai_selected=%s | ai_approved=%s | "
+        "cooldown_pre_ai_skips=%s | web_budget_blocks=%s | "
+        "trade_ai_budget_blocks=%s | telegram_failed=%s | telegram_sent=%s | status=%s",
+        delivery["scans"], delivery["deterministic_occurrences"],
+        delivery["ai_selected"], delivery["ai_approved"],
+        delivery["cooldown_pre_ai_skips"], delivery["web_budget_blocks"],
+        delivery["trade_ai_budget_blocks"], delivery["telegram_failed"],
+        delivery["telegram_sent"], delivery["status"],
+    )
     LOG.info("SCAN_STAGE | stage=twelvedata | seconds=%.4f", twelvedata_seconds)
     LOG.info("SCAN_STAGE | stage=analysis | seconds=%.4f", analysis_seconds)
     LOG.info(
@@ -517,11 +529,27 @@ def _finalize_pending_analyses(
         if item["analysis"].decision in {Decision.BUY, Decision.SELL}
         and item["analysis"].setup_quality in {SetupQuality.A, SetupQuality.A_PLUS}
     ]
-    selected = _select_ai_review_candidate(candidates)
+    cooldown_blocked: dict[int, object] = {}
+    eligible_candidates = []
+    for item in candidates:
+        status = cooldown.status(item["profile"].symbol, now=item["now"])
+        if status.allowed:
+            eligible_candidates.append(item)
+            continue
+        cooldown_blocked[id(item)] = status
+        LOG.info(
+            "AI_CANDIDATE_COOLDOWN_SKIP | symbol=%s | direction=%s | "
+            "remaining_seconds=%s | action=SKIP_OPENAI_AND_TELEGRAM",
+            item["profile"].symbol, item["analysis"].decision.value,
+            getattr(status, "remaining_seconds", 0),
+        )
+    selected = _select_ai_review_candidate(eligible_candidates)
     pipeline = {
         "deterministic_actionable": len(candidates), "ai_selected": int(selected is not None),
         "web_passed": 0, "trade_ai_approved": 0,
         "telegram_attempted": 0, "telegram_sent": 0, "telegram_failed": 0,
+        "cooldown_pre_ai_skips": len(cooldown_blocked),
+        "web_budget_blocks": 0, "trade_ai_budget_blocks": 0,
     }
     for item in pending:
         profile = item["profile"]
@@ -532,13 +560,23 @@ def _finalize_pending_analyses(
         review = None
         review_persisted = False
         try:
-            if item in candidates and item is not selected:
+            if id(item) in cooldown_blocked:
+                counts["COOLDOWN"] += 1
+                analysis = _cooldown_wait(analysis)
+            elif item in candidates and item is not selected:
                 counts["AI_REVIEW_BUDGET_NOT_SELECTED"] += 1
                 analysis = _ai_review_wait(analysis, "AI_REVIEW_BUDGET_NOT_SELECTED")
             elif item is selected:
                 web_research = None
                 if researcher is not None and researcher.should_research(analysis):
+                    web_blocks_before = _component_stage_blocks(
+                        researcher, OpenAIStage.WEB_RESEARCH,
+                    )
                     web_result = researcher.research_candidate(analysis)
+                    pipeline["web_budget_blocks"] += max(
+                        0, _component_stage_blocks(researcher, OpenAIStage.WEB_RESEARCH)
+                        - web_blocks_before,
+                    )
                     web_research = web_result.research
                     analysis = replace(analysis, web_research=web_research)
                 required_web_unavailable = (
@@ -556,7 +594,14 @@ def _finalize_pending_analyses(
                     if web_research is None or web_research.status != TradeWebResearchStatus.UNAVAILABLE:
                         pipeline["web_passed"] += 1
                     reviewed_candidate = analysis
+                    trade_blocks_before = _component_stage_blocks(
+                        reviewer, OpenAIStage.TRADE_AI,
+                    )
                     review_result = reviewer.review_candidate(analysis)
+                    pipeline["trade_ai_budget_blocks"] += max(
+                        0, _component_stage_blocks(reviewer, OpenAIStage.TRADE_AI)
+                        - trade_blocks_before,
+                    )
                     review = review_result.review
                     analysis = replace(analysis, ai_review=review)
                     LOG.info(
@@ -652,13 +697,22 @@ def _finalize_pending_analyses(
     LOG.info(
         "SIGNAL_PIPELINE | deterministic_actionable=%s | ai_selected=%s | "
         "web_passed=%s | trade_ai_approved=%s | telegram_attempted=%s | "
-        "telegram_sent=%s | telegram_failed=%s",
+        "telegram_sent=%s | telegram_failed=%s | cooldown_pre_ai_skips=%s | "
+        "web_budget_blocks=%s | trade_ai_budget_blocks=%s",
         pipeline["deterministic_actionable"], pipeline["ai_selected"],
         pipeline["web_passed"], pipeline["trade_ai_approved"],
         pipeline["telegram_attempted"], pipeline["telegram_sent"],
-        pipeline["telegram_failed"],
+        pipeline["telegram_failed"], pipeline["cooldown_pre_ai_skips"],
+        pipeline["web_budget_blocks"], pipeline["trade_ai_budget_blocks"],
     )
     return pipeline
+
+
+def _component_stage_blocks(component, stage: OpenAIStage) -> int:
+    gateway = getattr(component, "gateway", None)
+    if gateway is None or not hasattr(gateway, "stage_blocks"):
+        return 0
+    return int(gateway.stage_blocks(stage))
 
 
 def _select_ai_review_candidate(candidates):
@@ -1517,6 +1571,22 @@ def _ai_review_wait(analysis, code: str):
         "AI_REVIEW_BUDGET_NOT_SELECTED": "AI_REVIEW_BUDGET_NOT_SELECTED: Bu scan için daha güçlü A/A+ adayı seçildi; zorunlu AI kontrolü yapılmadan sinyal gönderilmedi.",
     }[code]
     evidence = AnalysisReason("ai_trade_review", reason, -100, "OpenAITradeReviewer")
+    return replace(
+        analysis, decision=Decision.WAIT, trade_idea=None,
+        summary=f"WAIT: {reason}",
+        reasons_against=tuple(analysis.reasons_against) + (evidence,),
+        waiting_conditions=tuple(analysis.waiting_conditions) + (reason,),
+        wait_severity=WaitSeverity.HARD_BLOCK,
+    )
+
+
+def _cooldown_wait(analysis):
+    """Convert a pre-AI cooldown skip to WAIT without blaming OpenAI."""
+    reason = (
+        "COOLDOWN: Bu sembol için önceki sinyalin kalıcı bekleme süresi "
+        "henüz tamamlanmadı; OpenAI ve Telegram aşamaları çalıştırılmadı."
+    )
+    evidence = AnalysisReason("cooldown", reason, -100, "PersistentCooldown")
     return replace(
         analysis, decision=Decision.WAIT, trade_idea=None,
         summary=f"WAIT: {reason}",

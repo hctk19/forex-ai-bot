@@ -127,16 +127,51 @@ class AnalysisMemory:
             connection.execute(
                 """INSERT INTO signal_pipeline_scans
                 (created_at,deterministic_actionable,ai_selected,trade_ai_approved,
-                telegram_attempted,telegram_sent,telegram_failed,a_plus,a_quality)
-                VALUES(?,?,?,?,?,?,?,?,?)""",
+                telegram_attempted,telegram_sent,telegram_failed,a_plus,a_quality,
+                cooldown_pre_ai_skips,web_budget_blocks,trade_ai_budget_blocks)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     created_at.isoformat(), pipeline.get("deterministic_actionable", 0),
                     pipeline.get("ai_selected", 0), pipeline.get("trade_ai_approved", 0),
                     pipeline.get("telegram_attempted", 0), pipeline.get("telegram_sent", 0),
                     pipeline.get("telegram_failed", 0), quality_counts.get("A+", 0),
-                    quality_counts.get("A", 0),
+                    quality_counts.get("A", 0), pipeline.get("cooldown_pre_ai_skips", 0),
+                    pipeline.get("web_budget_blocks", 0),
+                    pipeline.get("trade_ai_budget_blocks", 0),
                 ),
             )
+
+    def signal_delivery_status(self, now: datetime) -> dict[str, int | str]:
+        since = (now - timedelta(hours=24)).isoformat()
+        with closing(sqlite3.connect(self.database_path)) as connection:
+            row = connection.execute(
+                """SELECT COUNT(*),COALESCE(SUM(deterministic_actionable),0),
+                COALESCE(SUM(ai_selected),0),COALESCE(SUM(trade_ai_approved),0),
+                COALESCE(SUM(cooldown_pre_ai_skips),0),
+                COALESCE(SUM(web_budget_blocks),0),
+                COALESCE(SUM(trade_ai_budget_blocks),0),
+                COALESCE(SUM(telegram_failed),0),
+                COALESCE(SUM(telegram_sent),0)
+                FROM signal_pipeline_scans WHERE created_at>=?""",
+                (since,),
+            ).fetchone()
+        scans, occurrences, selected, approved, cooldown_skips, web_blocks, trade_blocks, failed, sent = map(int, row)
+        blockers = cooldown_skips + web_blocks + trade_blocks
+        delivery_gap = occurrences > sent
+        starved = (
+            failed > 0
+            or occurrences >= 2 and sent == 0
+            or delivery_gap and blockers > 0
+        )
+        return {
+            "scans": scans, "deterministic_occurrences": occurrences,
+            "ai_selected": selected, "ai_approved": approved,
+            "cooldown_pre_ai_skips": cooldown_skips,
+            "web_budget_blocks": web_blocks,
+            "trade_ai_budget_blocks": trade_blocks,
+            "telegram_failed": failed, "telegram_sent": sent,
+            "status": "WARNING" if starved else "NORMAL",
+        }
 
     def signal_starvation_status(self, now: datetime) -> dict[str, int | str]:
         since = (now - timedelta(hours=24)).isoformat()
@@ -367,12 +402,29 @@ class AnalysisMemory:
                 deterministic_actionable INTEGER NOT NULL,ai_selected INTEGER NOT NULL,
                 trade_ai_approved INTEGER NOT NULL,telegram_attempted INTEGER NOT NULL,
                 telegram_sent INTEGER NOT NULL,telegram_failed INTEGER NOT NULL,
-                a_plus INTEGER NOT NULL,a_quality INTEGER NOT NULL)"""
+                a_plus INTEGER NOT NULL,a_quality INTEGER NOT NULL,
+                cooldown_pre_ai_skips INTEGER NOT NULL DEFAULT 0,
+                web_budget_blocks INTEGER NOT NULL DEFAULT 0,
+                trade_ai_budget_blocks INTEGER NOT NULL DEFAULT 0)"""
             )
             connection.execute(
                 "CREATE INDEX IF NOT EXISTS signal_pipeline_scans_created_at "
                 "ON signal_pipeline_scans(created_at)"
             )
+            pipeline_columns = {
+                row[1] for row in connection.execute(
+                    "PRAGMA table_info(signal_pipeline_scans)"
+                )
+            }
+            for name in (
+                "cooldown_pre_ai_skips", "web_budget_blocks",
+                "trade_ai_budget_blocks",
+            ):
+                if name not in pipeline_columns:
+                    connection.execute(
+                        f"ALTER TABLE signal_pipeline_scans ADD COLUMN {name} "
+                        "INTEGER NOT NULL DEFAULT 0"
+                    )
             review_columns = {row[1] for row in connection.execute("PRAGMA table_info(trade_ai_reviews)")}
             for name, column_type in {
                 "web_research_status": "TEXT", "web_research_summary": "TEXT",

@@ -7,6 +7,7 @@ from datetime import datetime
 from enum import Enum
 from math import isfinite
 import os
+import logging
 from typing import Mapping, Sequence
 
 from .assets import AssetProfile
@@ -27,6 +28,9 @@ from .technical_evidence import AdxState, EvidenceDirection, TechnicalAssessment
 from .trade_plan import build_trade_plan
 from .execution_distance import EXECUTION_DISTANCE_CODE, assess_execution_distance
 from .volatility import VolatilityAssessment
+
+
+LOG = logging.getLogger("market_analyst.decision")
 
 
 class SpreadState(str, Enum):
@@ -204,8 +208,14 @@ def decide(
         "regime_gate_result": regime_gate_result,
         "regime_gate_reason": regime_gate_reason,
     })
-    breakdown = _confidence(trend, structure, context, execution, technical, price_action, volatility, correlation, session, adx)
-    positive, negative = _reasons(trend, structure, regime, context, execution, technical, price_action, volatility, correlation, session, adx)
+    breakdown = _confidence(
+        trend, structure, context, execution, technical, price_action,
+        volatility, correlation, session, adx, setup_direction=direction,
+    )
+    positive, negative = _reasons(
+        trend, structure, regime, context, execution, technical, price_action,
+        volatility, correlation, session, adx, setup_direction=direction,
+    )
     if context.has_high_impact_event or (news_macro and any(item.is_high_impact for item in news_macro.related_calendar_events)):
         return finish(_no_trade(symbol, created_at, breakdown, regime, negative, "Yüksek etkili veri riski tanımlanan zaman aralığında.", profile))
     if volatility and volatility.data_anomaly:
@@ -282,15 +292,29 @@ def decide(
         return finish(_wait(symbol, created_at, breakdown, regime, positive, negative, "Haber ve makro kanıtlar teknik yönle belirgin biçimde çelişiyor.", profile, WaitSeverity.SOFT_CONFLICT))
     if news_macro and "beklemek" in news_macro.narrative.lower():
         return finish(_wait(symbol, created_at, breakdown, regime, positive, negative, news_macro.narrative, profile, WaitSeverity.NOT_READY))
-    if correlation and correlation.direction not in {EvidenceDirection.NEUTRAL, evidence_direction} and correlation.score >= 70:
-        decision_diagnostics["correlation_direction"] = correlation.direction.value
-        decision_diagnostics["correlation_score"] = correlation.score
+    correlation_audit = _correlation_gate_assessment(correlation, evidence_direction)
+    decision_diagnostics.update({
+        "correlation_direction": correlation_audit["direction"],
+        "correlation_score": correlation_audit["score"],
+        "correlation_independent_sources": correlation_audit["independent_sources"],
+        "correlation_gate_result": correlation_audit["result"],
+        "correlation_gate_reason": correlation_audit["reason"],
+    })
+    LOG.info(
+        "CORRELATION_GATE_AUDIT | symbol=%s | candidate_direction=%s | "
+        "correlation_direction=%s | score=%s | independent_sources=%s | "
+        "source_details=%s | result=%s | reason=%s",
+        symbol, evidence_direction.value, correlation_audit["direction"],
+        correlation_audit["score"], correlation_audit["independent_sources"],
+        correlation_audit["source_details"], correlation_audit["result"],
+        correlation_audit["reason"],
+    )
+    if correlation_audit["result"] == "HARD_BLOCK":
         gate_audit["correlation"] = "BLOCK"
         return finish(_wait(symbol, created_at, breakdown, regime, positive, negative, "Varlık kataloğundaki korelasyon kanıtları kurulumla belirgin biçimde çelişiyor.", profile, WaitSeverity.SOFT_CONFLICT))
     gate_audit["correlation"] = "PASS"
-    if correlation:
-        decision_diagnostics["correlation_direction"] = correlation.direction.value
-        decision_diagnostics["correlation_score"] = correlation.score
+    if correlation_audit["result"] == "SOFT_CONFLICT":
+        soft_penalties.append("CORRELATION_SOFT_CONFLICT")
     if _is_chase(direction, technical, price_action, structure.zones, price):
         return finish(_wait(symbol, created_at, breakdown, regime, positive, negative, "Kurulum yönsel olarak güçlü ancak karşıt bölge yakınında fazla uzamış; fiyat kovalanmamalı.", profile, WaitSeverity.HARD_BLOCK))
     idea, validation = build_trade_plan(
@@ -448,7 +472,7 @@ def _adx_state_name(state: AdxState) -> str:
     }[state]
 
 
-def _confidence(trend, structure, context, execution, technical=None, price_action=None, volatility=None, correlation=None, session=None, adx=None):
+def _confidence(trend, structure, context, execution, technical=None, price_action=None, volatility=None, correlation=None, session=None, adx=None, setup_direction=None):
     technical_score = _finite_score(technical.quality_score if technical else (80 if structure.bias != StructureBias.NEUTRAL else 45))
     if adx:
         technical_score = min(100, max(0, technical_score + adx.adjustment))
@@ -458,8 +482,54 @@ def _confidence(trend, structure, context, execution, technical=None, price_acti
     return ConfidenceBreakdown(
         technical_score, _finite_score(context.macro_score), _finite_score(context.news_score), liquidity, trend_score, _finite_score(execution.score),
         structure_score, _finite_score(volatility.quality_score) if volatility else 50,
-        _finite_score(correlation.score) if correlation else 50, _finite_score(session.liquidity_quality) if session else 50,
+        _candidate_relative_correlation_score(correlation, setup_direction),
+        _finite_score(session.liquidity_quality) if session else 50,
     )
+
+
+def _candidate_relative_correlation_score(correlation, setup_direction) -> int:
+    """Express correlation confidence relative to the actual setup direction."""
+    if correlation is None or setup_direction not in {TrendDirection.BULLISH, TrendDirection.BEARISH}:
+        return 50
+    expected = EvidenceDirection.BULLISH if setup_direction == TrendDirection.BULLISH else EvidenceDirection.BEARISH
+    if correlation.direction == EvidenceDirection.NEUTRAL:
+        return 50
+    score = _finite_score(correlation.score, 50)
+    return score if correlation.direction == expected else max(0, 100 - score)
+
+
+def _correlation_gate_assessment(correlation, expected: EvidenceDirection) -> dict[str, object]:
+    if correlation is None:
+        return {
+            "direction": EvidenceDirection.NEUTRAL.value, "score": 50,
+            "independent_sources": 0, "source_details": "none",
+            "result": "PASS", "reason": "NO_CORRELATION_EVIDENCE",
+        }
+    opposite = correlation.direction not in {EvidenceDirection.NEUTRAL, expected}
+    if correlation.direction == EvidenceDirection.BULLISH:
+        sources = tuple(getattr(correlation, "bullish_sources", ()) or ())
+        fallback_details = tuple(correlation.confirmations)
+    elif correlation.direction == EvidenceDirection.BEARISH:
+        sources = tuple(getattr(correlation, "bearish_sources", ()) or ())
+        fallback_details = tuple(correlation.contradictions)
+    else:
+        sources, fallback_details = (), ()
+    independent_sources = len(set(sources))
+    if opposite and independent_sources == 0 and fallback_details:
+        independent_sources = 1
+    details = tuple(getattr(correlation, "source_details", ()) or ()) or fallback_details
+    if not opposite:
+        result, reason = "PASS", "ALIGNED_OR_NEUTRAL"
+    elif correlation.score >= 80 and independent_sources >= 2:
+        result, reason = "HARD_BLOCK", "OPPOSITE_SCORE_80_PLUS_WITH_TWO_SOURCES"
+    else:
+        result, reason = "SOFT_CONFLICT", "OPPOSITE_EVIDENCE_BELOW_HARD_BLOCK_REQUIREMENTS"
+    return {
+        "direction": correlation.direction.value, "score": correlation.score,
+        "independent_sources": independent_sources,
+        "source_details": ";".join(str(item).replace("|", "/") for item in details) or "none",
+        "result": result, "reason": reason,
+    }
 
 
 def _finite_score(value, fallback: int = 0) -> int:
@@ -472,7 +542,7 @@ def _finite_score(value, fallback: int = 0) -> int:
     return max(0, min(100, round(numeric)))
 
 
-def _reasons(trend, structure, regime, context, execution, technical=None, price_action=None, volatility=None, correlation=None, session=None, adx=None):
+def _reasons(trend, structure, regime, context, execution, technical=None, price_action=None, volatility=None, correlation=None, session=None, adx=None, setup_direction=None):
     positive = [AnalysisReason("trend", item, 20, "multi_timeframe") for item in trend.rationale]
     positive += [AnalysisReason("structure", item, 15, "market_structure") for item in structure.rationale]
     negative = [AnalysisReason("regime", item, -15, "market_regime") for item in regime.rationale if regime.regime.value in {"news_driven", "compression", "manipulation", "unknown"}]
@@ -488,8 +558,15 @@ def _reasons(trend, structure, regime, context, execution, technical=None, price
         target = negative if volatility.data_anomaly or volatility.news_spike else positive
         target += [AnalysisReason("volatility", item, -30 if target is negative else 8, "volatility") for item in volatility.rationale]
     if correlation:
-        positive += [AnalysisReason("correlation", item, 10, "asset_catalogue") for item in correlation.confirmations]
-        negative += [AnalysisReason("correlation", item, -15, "asset_catalogue") for item in correlation.contradictions]
+        if setup_direction == TrendDirection.BEARISH:
+            # Catalogue confirmations describe bullish asset pressure and are
+            # therefore contradictory to a SELL setup; bearish observations
+            # support it. Never reward an opposite absolute score.
+            negative += [AnalysisReason("correlation", item, -15, "asset_catalogue") for item in correlation.confirmations]
+            positive += [AnalysisReason("correlation", item, 10, "asset_catalogue") for item in correlation.contradictions]
+        else:
+            positive += [AnalysisReason("correlation", item, 10, "asset_catalogue") for item in correlation.confirmations]
+            negative += [AnalysisReason("correlation", item, -15, "asset_catalogue") for item in correlation.contradictions]
     if session:
         target = positive if session.relevant else negative
         target += [AnalysisReason("session", item, 8 if session.relevant else -10, "session_intelligence") for item in session.rationale]
@@ -722,9 +799,10 @@ def assess_confirmation(
         and correlation.direction not in {EvidenceDirection.NEUTRAL, expected}
     ):
         contradictions += 1
+        audit = _correlation_gate_assessment(correlation, expected)
         evidence.append(
             "CORRELATION_CONTRADICTION"
-            if correlation.score >= 70 else "CORRELATION_SOFT_CONFLICT"
+            if audit["result"] == "HARD_BLOCK" else "CORRELATION_SOFT_CONFLICT"
         )
     if confirmations >= 6 and contradictions == 0:
         tier = ConfirmationTier.STRONG_CONFIRMATION

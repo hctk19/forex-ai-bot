@@ -67,6 +67,7 @@ class OpenAIGateway:
         self._request_seq = 0
         self._scan_calls = 0
         self._stage_calls = {stage: 0 for stage in OpenAIStage}
+        self._stage_blocks = {stage: 0 for stage in OpenAIStage}
         self._model_usage: dict[str, dict[str, object]] = {}
         self._initialize()
 
@@ -77,6 +78,7 @@ class OpenAIGateway:
             self._request_seq = 0
             self._scan_calls = 0
             self._stage_calls = {stage: 0 for stage in OpenAIStage}
+            self._stage_blocks = {stage: 0 for stage in OpenAIStage}
             self._model_usage = {}
 
     def responses_create(
@@ -204,6 +206,7 @@ class OpenAIGateway:
                 model_state["output_tokens"] = int(model_state["output_tokens"]) + int(usage.output_tokens or 0)
 
     def _block(self, stage: OpenAIStage, reason: str, used: int, limit: int) -> None:
+        self._stage_blocks[stage] += 1
         LOG.warning(
             "OPENAI_BUDGET_BLOCK | instance_id=%s | scan_id=%s | stage=%s | "
             "reason=%s | used=%s | limit=%s",
@@ -213,6 +216,10 @@ class OpenAIGateway:
 
     def stage_calls(self, stage: OpenAIStage) -> int:
         return self._stage_calls[stage]
+
+    def stage_blocks(self, stage: OpenAIStage) -> int:
+        """Return fail-closed budget blocks without counting HTTP requests."""
+        return self._stage_blocks[stage]
 
     def scan_calls(self) -> int:
         return self._scan_calls
