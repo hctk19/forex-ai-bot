@@ -14,6 +14,7 @@ import pytest
 from market_analyst.app import (
     _candidate_blocker, _log_signal_gate_audit, _log_signal_starvation_audit,
 )
+from market_analyst.assets import ALL_TIMEFRAMES, get_asset_profile
 from market_analyst.context import ContextAssessment
 from market_analyst.decision import (
     ConfirmationTier, ExecutionQuality, TrendPath, assess_trend_path, decide,
@@ -624,6 +625,23 @@ def test_persisted_ig_m5_accepts_only_approved_symbol_aliases(
         assert "fresh=true | rejected_reason=none" in caplog.text
 
 
+@pytest.mark.parametrize("symbol", ("WTI", "BRENT", "NATGAS"))
+def test_energy_profiles_require_m5_and_snapshot_requests_it(symbol):
+    profile = get_asset_profile(symbol)
+    assert tuple(profile.preferred_timeframes) == ALL_TIMEFRAMES
+    provider = _HistoryYahoo()
+    snapshot = build_provider_snapshot(
+        symbol, provider, timeframes=profile.preferred_timeframes,
+    )
+    assert Timeframe.M5 in snapshot.series
+    assert any(call[1] == Timeframe.M5 for call in provider.calls)
+
+
+@pytest.mark.parametrize("symbol", ("XAU/USD", "XAG/USD"))
+def test_metal_profile_timeframes_remain_unchanged(symbol):
+    assert tuple(get_asset_profile(symbol).preferred_timeframes) == ALL_TIMEFRAMES
+
+
 @pytest.mark.parametrize(
     ("symbol", "db_symbol", "db_timeframe", "row_count", "restricted"),
     (
@@ -669,7 +687,10 @@ def test_production_epic_persisted_m5_uses_real_router_and_final_readiness(
         router.begin_scan(f"production-epic-{symbol}")
         with caplog.at_level(logging.INFO):
             direct = router.get_completed_candles(symbol, "5m", 260)
-            snapshot = build_provider_snapshot(symbol, router)
+            snapshot = build_provider_snapshot(
+                symbol, router,
+                timeframes=get_asset_profile(symbol).preferred_timeframes,
+            )
             status = next(
                 item for item in router.commodity_data_status()
                 if item["symbol"] == symbol

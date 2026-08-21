@@ -48,7 +48,8 @@ class FullUniverseColdStartTests(unittest.TestCase):
         self.assertEqual(48, len(profiles))
         self.assertEqual(4, sum(router.provider_name(item.symbol) == "twelvedata" for item in profiles))
         self.assertEqual(44, sum(router.provider_name(item.symbol) == "yfinance" for item in profiles))
-        self.assertEqual(22, first_td)
+        # WTI and BRENT now include their required M5 profile series.
+        self.assertEqual(24, first_td)
         self.assertEqual(34, first_yf)
         self.assertEqual(0, len(td_calls) - first_td)
         self.assertEqual(0, len(yf_calls) - first_yf)
@@ -147,7 +148,8 @@ class TwentyFourHourProductionCacheSimulationTests(unittest.TestCase):
         self.assertEqual(8, counters["4h"])
         self.assertEqual(20, counters["1h"])
         self.assertEqual(40, counters["15min"])
-        self.assertEqual(132, counters["5min"])
+        # Includes the newly required WTI/BRENT M5 profile refreshes.
+        self.assertEqual(198, counters["5min"])
         self.assertEqual(96, counters["quote"])
         self.assertLess(counters["5min"], 8 * 24 * 60 // 5)
         self.assertLess(total, 650)
