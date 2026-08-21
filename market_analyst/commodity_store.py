@@ -100,31 +100,54 @@ class CommodityCandleStore:
     def completed_candles(
         self, symbol: str, timeframe: Timeframe, limit: int,
         *, sources: Sequence[str] = IG_CANONICAL_SOURCES,
+        symbol_aliases: Sequence[str] = (),
+        timeframe_aliases: Sequence[str] = (),
     ) -> tuple[Candle, ...]:
         if limit <= 0:
             return ()
         selected_sources = tuple(item for item in sources if item in KNOWN_CANDLE_SOURCES)
         if not selected_sources:
             return ()
-        placeholders = ",".join("?" for _ in selected_sources)
+        symbols = tuple(dict.fromkeys(
+            item.strip().upper() for item in (symbol, *symbol_aliases)
+            if isinstance(item, str) and item.strip()
+        ))
+        timeframes = tuple(dict.fromkeys(
+            item.strip().lower() for item in (timeframe.value, *timeframe_aliases)
+            if isinstance(item, str) and item.strip()
+        ))
+        normalized_sources = tuple(dict.fromkeys(
+            _normalized_source(item) for item in selected_sources
+        ))
+        symbol_marks = ",".join("?" for _ in symbols)
+        timeframe_marks = ",".join("?" for _ in timeframes)
+        source_marks = ",".join("?" for _ in normalized_sources)
         with self._lock, self._connection() as connection:
             rows = self._execute(
                 connection,
                 f"""SELECT open_time_utc,\"open\",high,low,close,source
                 FROM commodity_candles
-                WHERE symbol=? AND timeframe=? AND completed=?
-                AND source IN ({placeholders})
+                WHERE UPPER(symbol) IN ({symbol_marks})
+                AND LOWER(timeframe) IN ({timeframe_marks}) AND completed=?
+                AND UPPER(REPLACE(source,'-','_')) IN ({source_marks})
                 ORDER BY open_time_utc DESC LIMIT ?""",
-                (symbol, timeframe.value, True, *selected_sources, limit * len(selected_sources) * 2),
+                (
+                    *symbols, *timeframes, True, *normalized_sources,
+                    limit * max(1, len(symbols)) * max(1, len(timeframes))
+                    * len(normalized_sources) * 2,
+                ),
             ).fetchall()
         # IG_STREAM wins over IG_REST for the same timestamp, but both remain
         # one coherent IG price family.  Third-party rows are never selected.
-        priority = {source: len(selected_sources) - index for index, source in enumerate(selected_sources)}
+        priority = {
+            _normalized_source(source): len(selected_sources) - index
+            for index, source in enumerate(selected_sources)
+        }
         by_time: dict[datetime, tuple[int, Candle]] = {}
         for raw_time, open_, high, low, close, source in rows:
             timestamp = _as_utc(raw_time)
             candidate = Candle(timestamp, float(open_), float(high), float(low), float(close))
-            score = priority.get(str(source), 0)
+            score = priority.get(_normalized_source(str(source)), 0)
             if timestamp not in by_time or score > by_time[timestamp][0]:
                 by_time[timestamp] = (score, candidate)
         return tuple(item[1] for item in sorted(by_time.values(), key=lambda value: value[1].timestamp)[-limit:])
@@ -339,3 +362,8 @@ def _as_utc(value: object) -> datetime:
     else:
         parsed = datetime.fromisoformat(str(value))
     return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
+
+
+def _normalized_source(value: str) -> str:
+    """Normalize persisted spelling without widening the approved source family."""
+    return value.strip().upper().replace("-", "_")

@@ -85,6 +85,7 @@ class ConfirmationTier(str, Enum):
     STRONG_CONFIRMATION = "STRONG_CONFIRMATION"
     NORMAL_CONFIRMATION = "NORMAL_CONFIRMATION"
     INSUFFICIENT_CONFIRMATION = "INSUFFICIENT_CONFIRMATION"
+    CONFIRMATION_DATA_UNAVAILABLE = "CONFIRMATION_DATA_UNAVAILABLE"
 
 
 @dataclass(frozen=True)
@@ -93,6 +94,8 @@ class ConfirmationAssessment:
     confirmations: int
     contradictions: int
     evidence: Sequence[str]
+    data_available: bool = True
+    reason: str = "EVIDENCE_EVALUATED"
 
 
 @dataclass(frozen=True)
@@ -163,6 +166,19 @@ def decide(
 
     direction = _direction(trend, structure)
     adx = assess_regime_adx(technical, regime, price_action, setup_direction=direction)
+    confirmation = assess_confirmation(
+        direction=direction, trend=trend, structure=structure, regime=regime,
+        execution=execution, technical=technical, price_action=price_action,
+        correlation=correlation, adx=adx,
+    )
+    decision_diagnostics.update({
+        "confirmation_tier": confirmation.tier.value,
+        "confirmation_count": confirmation.confirmations,
+        "confirmation_contradictions": confirmation.contradictions,
+        "confirmation_signals": tuple(confirmation.evidence),
+        "confirmation_data_available": confirmation.data_available,
+        "confirmation_reason": confirmation.reason,
+    })
     breakdown = _confidence(trend, structure, context, execution, technical, price_action, volatility, correlation, session, adx)
     positive, negative = _reasons(trend, structure, regime, context, execution, technical, price_action, volatility, correlation, session, adx)
     if context.has_high_impact_event or (news_macro and any(item.is_high_impact for item in news_macro.related_calendar_events)):
@@ -289,27 +305,28 @@ def decide(
             trade_plan_validation=blocked_validation,
         ))
     gate_audit["execution_distance"] = "PASS"
-    confirmation = assess_confirmation(
-        direction=direction, trend=trend, structure=structure, regime=regime,
-        execution=execution, technical=technical, price_action=price_action,
-        correlation=correlation, adx=adx,
-    )
-    decision_diagnostics["confirmation_tier"] = confirmation.tier.value
-    decision_diagnostics["confirmation_count"] = confirmation.confirmations
-    decision_diagnostics["confirmation_contradictions"] = confirmation.contradictions
     # Keep the public classifier as the decision seam.  The explicit
     # assessment above is diagnostic metadata only; calling the established
     # classifier preserves integrations/tests that safely override it.
-    quality = classify_setup_quality(
-        direction=direction, trend=trend, structure=structure, regime=regime,
-        execution=execution, technical=technical, price_action=price_action,
-        correlation=correlation, adx=adx,
+    quality = (
+        SetupQuality.B
+        if confirmation.tier == ConfirmationTier.CONFIRMATION_DATA_UNAVAILABLE
+        else classify_setup_quality(
+            direction=direction, trend=trend, structure=structure, regime=regime,
+            execution=execution, technical=technical, price_action=price_action,
+            correlation=correlation, adx=adx,
+        )
     )
     if quality == SetupQuality.B:
         gate_audit["quality"] = "BLOCK"
+        quality_reason = (
+            "Confirmation değerlendirmesi için gerekli yönsel veri mevcut değil."
+            if confirmation.tier == ConfirmationTier.CONFIRMATION_DATA_UNAVAILABLE
+            else "Kurulum oluşuyor ancak A/A+ işlem kalitesi için ek teyit gerekiyor."
+        )
         return finish(_wait(
             symbol, created_at, breakdown, regime, positive, negative,
-            "Kurulum oluşuyor ancak A/A+ işlem kalitesi için ek teyit gerekiyor.",
+            quality_reason,
             profile, WaitSeverity.NOT_READY, quality,
         ))
     gate_audit["quality"] = "PASS"
@@ -623,10 +640,17 @@ def assess_confirmation(
     price_action=None, correlation=None, adx=None,
 ) -> ConfirmationAssessment:
     """Separate absent/neutral evidence from actual directional contradiction."""
-    if direction not in {TrendDirection.BULLISH, TrendDirection.BEARISH}:
+    data_unavailable = (
+        direction not in {TrendDirection.BULLISH, TrendDirection.BEARISH}
+        or trend.state == AlignmentState.INSUFFICIENT_DATA
+        or structure.bias == StructureBias.INSUFFICIENT_DATA
+        or technical is not None and technical.quality_score == 0
+    )
+    if data_unavailable:
         return ConfirmationAssessment(
-            ConfirmationTier.INSUFFICIENT_CONFIRMATION, 0, 0,
-            ("DIRECTION_UNAVAILABLE",),
+            ConfirmationTier.CONFIRMATION_DATA_UNAVAILABLE, 0, 0,
+            ("CONFIRMATION_DATA_UNAVAILABLE",), False,
+            "REQUIRED_DIRECTIONAL_EVIDENCE_UNAVAILABLE",
         )
     expected = EvidenceDirection.BULLISH if direction == TrendDirection.BULLISH else EvidenceDirection.BEARISH
     confirmations = 1  # Directional structure is required before this function.
@@ -678,7 +702,14 @@ def assess_confirmation(
         tier = ConfirmationTier.NORMAL_CONFIRMATION
     else:
         tier = ConfirmationTier.INSUFFICIENT_CONFIRMATION
-    return ConfirmationAssessment(tier, confirmations, contradictions, tuple(evidence))
+    reason = (
+        "STRONG_CONFLUENCE" if tier == ConfirmationTier.STRONG_CONFIRMATION
+        else "NORMAL_CONFLUENCE" if tier == ConfirmationTier.NORMAL_CONFIRMATION
+        else "INSUFFICIENT_INDEPENDENT_CONFIRMATION"
+    )
+    return ConfirmationAssessment(
+        tier, confirmations, contradictions, tuple(evidence), True, reason,
+    )
 
 
 def _quality_from_confirmation(confirmation: ConfirmationAssessment) -> SetupQuality:

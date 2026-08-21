@@ -10,7 +10,9 @@ from pathlib import Path
 from typing import Mapping
 
 from .commodity_store import IG_CANONICAL_SOURCES
-from .ig_provider import IGMarketDataProvider, IGRateLimited, IGUnavailable
+from .ig_provider import (
+    IG_MT5_SYMBOLS, IGMarketDataProvider, IGRateLimited, IGUnavailable,
+)
 from . import market_data as _market_data
 from .market_data import MarketDataUnavailable, TwelveDataV2Provider, evaluate_freshness
 from .models import Timeframe
@@ -56,6 +58,7 @@ COMMODITY_TIMEFRAMES = (
     Timeframe.WEEKLY, Timeframe.DAILY, Timeframe.H4,
     Timeframe.H1, Timeframe.M15, Timeframe.M5,
 )
+IG_PERSISTED_M5_TIMEFRAME_ALIASES = ("M5", "MINUTE_5", "5MINUTE")
 
 
 class HybridMarketDataProvider:
@@ -399,18 +402,45 @@ class HybridMarketDataProvider:
         store = getattr(self.ig, "candle_store", None)
         if store is None:
             return None, "IG_PERSISTENT_STORE_UNAVAILABLE"
+        symbol_aliases = [IG_MT5_SYMBOLS.get(symbol, symbol)]
+        market = getattr(self.ig, "_markets", {}).get(symbol)
+        if market is not None:
+            epic = getattr(market, "ig_epic", None)
+            if epic:
+                symbol_aliases.append(str(epic))
         try:
             candles = tuple(store.completed_candles(
-                symbol, Timeframe.M5, target, sources=IG_CANONICAL_SOURCES,
+                symbol, Timeframe.M5, target + 1, sources=IG_CANONICAL_SOURCES,
+                symbol_aliases=tuple(symbol_aliases),
+                timeframe_aliases=IG_PERSISTED_M5_TIMEFRAME_ALIASES,
             ))
         except (AttributeError, TypeError) as exc:
             return None, _ig_failure_reason(exc)
+        rows_found = len(candles)
+        now = _market_data.datetime.now(UTC)
+        # A row can be incorrectly marked completed upstream while its M5
+        # interval is still open.  Keep it for audit/persistence, but never
+        # promote it into analysis; the previous truly completed row remains.
+        valid = tuple(
+            candle for candle in candles
+            if getattr(candle, "timestamp", now).astimezone(UTC) + timedelta(minutes=5) <= now
+        )
+        candles = valid[-target:]
         accepted, reason = self._valid_commodity_history(
             symbol, Timeframe.M5, candles, target, **kwargs,
         )
         latest = (
             candles[-1].timestamp.isoformat()
             if candles and hasattr(candles[-1], "timestamp") else "unknown"
+        )
+        expected = _expected_latest_completed_candle(symbol, Timeframe.M5, now)
+        LOG.info(
+            "COMMODITY_M5_CANDIDATE | symbol=%s | source=ig_persistent | "
+            "rows_found=%s | valid_rows=%s | latest=%s | expected=%s | "
+            "fresh=%s | rejected_reason=%s",
+            symbol, rows_found, len(candles), latest,
+            expected.isoformat() if expected else "unknown",
+            str(accepted).lower(), "none" if accepted else reason,
         )
         LOG.info(
             "COMMODITY_M5_SELECTION | symbol=%s | provider=ig_persistent | "
