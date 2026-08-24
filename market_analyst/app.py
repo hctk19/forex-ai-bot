@@ -1830,6 +1830,12 @@ def _log_market_data_summary(
 
 def _data_unavailable_cause(exc: Exception) -> str:
     message = str(exc).lower()
+    if "commodity_twelvedata_disabled" in message:
+        if "insufficient_completed_candles" in message:
+            return "INSUFFICIENT_VALID_HISTORY"
+        if "candle_age_limit_exceeded" in message or "expected_completed_candle_missing" in message:
+            return "FRESHNESS_ISSUE"
+        return "IG_YFINANCE_UNAVAILABLE"
     # In a multi-provider failure the terminal Yahoo fallback is more useful
     # than the earlier IG circuit reason. Preserve its precise failure class.
     if "yfinance=" in message or "yf_data_unavailable" in message:

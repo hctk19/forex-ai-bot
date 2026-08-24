@@ -83,6 +83,15 @@ class HybridMarketDataProvider:
         self.twelve_data = twelve_data or TwelveDataV2Provider(cache_path=(root / "twelvedata_cache.sqlite3") if root else None)
         self.yfinance = yfinance or YFinanceProvider(cache_path=(root / "yfinance_cache.sqlite3") if root else None)
         self.ig = ig or IGMarketDataProvider(cache_path=(root / "ig_market_data.sqlite3") if root else None)
+        configured_commodity_td = os.getenv("COMMODITY_TWELVEDATA_ENABLED")
+        # Production defaults to the durable IG/Yahoo path.  Lightweight
+        # injected adapters retain the legacy route unless the flag is set so
+        # existing integrations can opt in/out explicitly during migration.
+        self.commodity_twelvedata_enabled = (
+            _environment_flag(configured_commodity_td)
+            if configured_commodity_td is not None
+            else not isinstance(self.twelve_data, TwelveDataV2Provider)
+        )
         self._routes: dict[str, object] = {}
         self._started = False
         self._route_logs: set[str] = set()
@@ -145,7 +154,7 @@ class HybridMarketDataProvider:
                     fallback_reason = "IG_RATE_LIMITED"
                 except IGUnavailable as exc:
                     fallback_reason = _ig_failure_reason(exc)
-        if symbol in TWELVEDATA_ASSETS:
+        if symbol in TWELVEDATA_ASSETS and self.commodity_twelvedata_enabled:
             return self._select_route(
                 symbol, self.twelve_data, fallback_reason or "TWELVEDATA_CATALOGUE_ROUTE",
                 fallback_reason=fallback_reason,
@@ -232,7 +241,11 @@ class HybridMarketDataProvider:
     def _commodity_completed_candles(self, symbol, timeframe, limit, **kwargs):
         """Fetch one complete commodity series without ever splicing sources."""
         target = self._commodity_bootstrap_target(limit)
-        td_reason = "TWELVEDATA_NOT_CATALOGUED"
+        td_reason = (
+            "TWELVEDATA_NOT_CATALOGUED"
+            if self.commodity_twelvedata_enabled
+            else "COMMODITY_TWELVEDATA_DISABLED"
+        )
 
         # Retain compatibility with the pre-existing lightweight Mock-based
         # route tests.  Runtime always supplies TwelveDataV2Provider, so real
@@ -255,7 +268,10 @@ class HybridMarketDataProvider:
         # it first on a later scan/restart avoids spending a second HTTP budget.
         td_candidate = None
         td_candidate_meta = None
-        persisted = self._persistent_twelvedata(symbol, timeframe, target, **kwargs)
+        persisted = (
+            self._persistent_twelvedata(symbol, timeframe, target, **kwargs)
+            if self.commodity_twelvedata_enabled else None
+        )
         if persisted is not None and timeframe != Timeframe.M5:
             return self._accept_commodity_series(
                 symbol, timeframe, limit, persisted, self.twelve_data, kwargs,
@@ -266,7 +282,11 @@ class HybridMarketDataProvider:
             td_candidate = tuple(persisted)
             td_candidate_meta = (0, len(persisted), 0, "PERSISTED_TWELVEDATA")
 
-        if symbol in TWELVEDATA_ASSETS and td_candidate is None:
+        if (
+            self.commodity_twelvedata_enabled
+            and symbol in TWELVEDATA_ASSETS
+            and td_candidate is None
+        ):
             provider_symbol = self._twelvedata_symbol(symbol)
             if (
                 hasattr(self.twelve_data, "plan_restriction_active")
@@ -411,7 +431,10 @@ class HybridMarketDataProvider:
 
         try:
             self._log_commodity_selection(symbol, timeframe, "yfinance", ig_reason)
-            if td_reason != "TWELVEDATA_NOT_CATALOGUED":
+            if (
+                self.commodity_twelvedata_enabled
+                and td_reason != "TWELVEDATA_NOT_CATALOGUED"
+            ):
                 self._log_fallback(symbol, self.yfinance, td_reason, source_provider=self.twelve_data)
             self._ig_historical_fallbacks["yfinance"] += 1
             candles = tuple(self.yfinance.get_completed_candles(symbol, timeframe, limit, **kwargs))
@@ -667,6 +690,11 @@ class HybridMarketDataProvider:
         )
         if expected_gap > allowed_seconds:
             return False, "EXPECTED_COMPLETED_CANDLE_MISSING", expected
+        # Session-aware expected timestamps already skip weekends/closures.
+        # When the expected completed bar is present, wall-clock age must not
+        # reject Friday D1 data merely because the market reopened on Sunday.
+        if expected is not None and latest >= expected:
+            return True, "EXPECTED_COMPLETED_CANDLE_PRESENT", expected
         if candle_age > allowed_seconds:
             return False, "CANDLE_AGE_LIMIT_EXCEEDED", expected
         if baseline.data_fresh:
@@ -1028,6 +1056,7 @@ class HybridMarketDataProvider:
             effective = self.effective_provider_name(snapshot.symbol)
             if effective == "yfinance":
                 quality = self.yfinance.execution_quality(snapshot, **kwargs)
+                quality = self._normalize_commodity_execution_quality(snapshot, quality)
                 self._record_reference(snapshot.symbol, quality)
                 return quality
             kwargs["provider_symbol"] = self._twelvedata_symbol(snapshot.symbol)
@@ -1037,6 +1066,7 @@ class HybridMarketDataProvider:
                 effective = self.effective_provider_name(snapshot.symbol)
                 if effective and not effective.startswith("mixed:") and effective != "ig":
                     quality = replace(quality, provider=effective)
+            quality = self._normalize_commodity_execution_quality(snapshot, quality)
             self._record_reference(snapshot.symbol, quality)
             return quality
         except MarketDataUnavailable as exc:
@@ -1051,11 +1081,85 @@ class HybridMarketDataProvider:
                     if fallback is self.twelve_data:
                         fallback_kwargs["provider_symbol"] = self._twelvedata_symbol(snapshot.symbol)
                     quality = fallback.execution_quality(snapshot, **fallback_kwargs)
+                    quality = self._normalize_commodity_execution_quality(snapshot, quality)
                     self._record_reference(snapshot.symbol, quality)
                     return quality
                 except MarketDataUnavailable:
                     continue
             raise
+
+    def _normalize_commodity_execution_quality(self, snapshot, quality):
+        """Align broker quote units with the selected analytical candle family.
+
+        Some IG commodity markets publish integer quote units (for example
+        NATGAS 2774) while Yahoo/IG analytical candles use decimal units
+        (2.774).  Only exact power-of-ten conversions close to the latest
+        completed M5/M15/H1 candle are authorized.  Ambiguous mismatches drop
+        the live reference and let the analyst use its completed candle.
+        """
+        if snapshot.symbol not in IG_COMMODITY_ASSETS:
+            return quality
+        reference = getattr(quality, "reference_price", None)
+        if reference is None:
+            return quality
+        reference_timeframe = next(
+            (
+                timeframe for timeframe in
+                (Timeframe.M5, Timeframe.M15, Timeframe.H1)
+                if timeframe in snapshot.series
+            ),
+            None,
+        )
+        if reference_timeframe is None:
+            return quality
+        candle_price = float(snapshot.get(reference_timeframe).latest.close)
+        if candle_price <= 0:
+            return quality
+        ratio = float(reference) / candle_price
+        if 0.5 <= ratio <= 2.0:
+            return quality
+
+        scale, relative_error = min(
+            (
+                (candidate, abs(float(reference) * candidate - candle_price) / candle_price)
+                for candidate in (0.001, 0.01, 0.1, 10.0, 100.0, 1000.0)
+            ),
+            key=lambda item: item[1],
+        )
+        notes = list(getattr(quality, "notes", ()) or ())
+        if relative_error <= 0.05:
+            notes.append(
+                "Canlı emtia fiyatı, tamamlanmış mum fiyat ailesine göre ölçeklendirildi."
+            )
+            LOG.warning(
+                "COMMODITY_REFERENCE_SCALE_NORMALIZED | symbol=%s | raw=%s | "
+                "candle_reference=%s | scale=%s | normalized=%s",
+                snapshot.symbol, reference, candle_price, scale,
+                float(reference) * scale,
+            )
+            source = getattr(quality, "reference_price_source", None)
+            return replace(
+                quality,
+                notes=tuple(notes),
+                reference_price=float(reference) * scale,
+                reference_price_source=(
+                    f"{source} (ölçek normalize edildi)" if source
+                    else "Emtia referans fiyatı (ölçek normalize edildi)"
+                ),
+                bid=(quality.bid * scale if quality.bid is not None else None),
+                ask=(quality.ask * scale if quality.ask is not None else None),
+                spread=(quality.spread * scale if quality.spread is not None else None),
+            )
+
+        # No close power-of-ten match means there is not enough evidence to
+        # rewrite a broker quote. Preserve the provider result unchanged;
+        # only deterministic unit conversions are allowed above.
+        LOG.warning(
+            "COMMODITY_REFERENCE_SCALE_UNCHANGED | symbol=%s | raw=%s | "
+            "candle_reference=%s | ratio=%s | reason=NO_DETERMINISTIC_SCALE",
+            snapshot.symbol, reference, candle_price, ratio,
+        )
+        return quality
 
     def record_analyzer_rows(self, symbol: str, count: int) -> None:
         provider = self.provider_for(symbol)
@@ -1128,7 +1232,11 @@ class HybridMarketDataProvider:
         # Commodity historical refresh uses the same TD-first order as the
         # bootstrap path.  This does not affect execution/reference routing.
         candidates = []
-        if symbol in IG_COMMODITY_ASSETS and symbol in TWELVEDATA_ASSETS:
+        if (
+            self.commodity_twelvedata_enabled
+            and symbol in IG_COMMODITY_ASSETS
+            and symbol in TWELVEDATA_ASSETS
+        ):
             candidates.append(self.twelve_data)
         if primary not in candidates:
             candidates.append(primary)
@@ -1388,7 +1496,7 @@ class HybridMarketDataProvider:
 
     def _fallbacks(self, symbol: str):
         fallbacks = []
-        if symbol in TWELVEDATA_ASSETS:
+        if symbol in TWELVEDATA_ASSETS and self.commodity_twelvedata_enabled:
             fallbacks.append((self.twelve_data, self._twelvedata_symbol(symbol)))
         if symbol in YFINANCE_COMMODITY_PROXIES:
             fallbacks.append((self.yfinance, symbol))
@@ -1504,3 +1612,7 @@ def _safe_provider_reason(value: object) -> str:
 
 def _is_twelvedata_plan_restriction(exc: Exception) -> bool:
     return "TWELVEDATA_PLAN_RESTRICTION" in str(exc).upper()
+
+
+def _environment_flag(value: str) -> bool:
+    return value.strip().casefold() in {"1", "true", "yes", "on"}
