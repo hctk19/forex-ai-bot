@@ -33,10 +33,9 @@ def _latest(timeframe: Timeframe) -> datetime:
         week = (now - timedelta(days=now.weekday())).replace(hour=0, minute=0)
         return week - timedelta(days=7)
     if timeframe == Timeframe.DAILY:
-        value = now.replace(hour=0, minute=0) - timedelta(days=1)
-        while value.weekday() >= 5:
-            value -= timedelta(days=1)
-        return value
+        # Synthetic fixtures model a completed series, not an exchange
+        # calendar. Keep them fresh regardless of the wall-clock weekday.
+        return now.replace(hour=0, minute=0) - timedelta(days=1)
     return datetime.fromtimestamp(
         (int(now.timestamp()) // seconds) * seconds - seconds, UTC,
     )

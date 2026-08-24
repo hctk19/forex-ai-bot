@@ -39,10 +39,9 @@ def _latest_completed(timeframe: Timeframe, *, lag: int = 0) -> datetime:
         current = (now - timedelta(days=now.weekday())).replace(hour=0, minute=0)
         return current - timedelta(seconds=seconds * (1 + lag))
     if timeframe == Timeframe.DAILY:
-        value = now.replace(hour=0, minute=0) - timedelta(days=1 + lag)
-        while value.weekday() >= 5:
-            value -= timedelta(days=1)
-        return value
+        # Synthetic fixtures model completed bars; they are intentionally
+        # independent of the weekday on which pytest happens to run.
+        return now.replace(hour=0, minute=0) - timedelta(days=1 + lag)
     boundary = (int(now.timestamp()) // seconds) * seconds
     return datetime.fromtimestamp(boundary - seconds * (1 + lag), UTC)
 
