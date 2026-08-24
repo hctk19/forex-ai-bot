@@ -30,6 +30,7 @@ class FullUniverseColdStartTests(unittest.TestCase):
     def test_real_48_asset_cold_start_and_second_scan_cache_reuse(self):
         with TemporaryDirectory() as directory, patch.dict("os.environ", {
             "V2_STATE_DIR": directory, "TWELVEDATA_REQUEST_DELAY_SEC": "0",
+            "COMMODITY_TWELVEDATA_ENABLED": "true",
             "OPENAI_API_KEY": "", "V2_TELEGRAM_ENABLED": "false",
         }):
             twelve = TwelveDataV2Provider("mock", cache_path=Path(directory) / "td.db")
@@ -65,6 +66,7 @@ class TwentyFourHourProductionCacheSimulationTests(unittest.TestCase):
         with TemporaryDirectory() as directory, patch.dict("os.environ", {
             "V2_STATE_DIR": directory, "TWELVEDATA_REQUEST_DELAY_SEC": "0",
             "TWELVEDATA_DAILY_LIMIT": "800", "TWELVEDATA_DAILY_BUDGET": "650",
+            "COMMODITY_TWELVEDATA_ENABLED": "true",
             "TWELVEDATA_QUOTE_CACHE_SEC": "3600",
         }), patch("market_analyst.market_data.datetime", MutableDateTime):
             TwelveDataV2Provider.reset_global_state_for_tests()

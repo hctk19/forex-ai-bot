@@ -40,6 +40,7 @@ IG_ENV = {
 def test_twelvedata_plan_restriction_is_symbol_wide_persistent_and_falls_back(caplog):
     with TemporaryDirectory() as directory, patch.dict("os.environ", {
         "TWELVEDATA_REQUEST_DELAY_SEC": "0", "TWELVEDATA_MAX_RETRIES": "0",
+        "COMMODITY_TWELVEDATA_ENABLED": "true",
     }), caplog.at_level(logging.INFO):
         path = Path(directory) / "td.db"
         twelve = TwelveDataV2Provider("key", cache_path=path)
