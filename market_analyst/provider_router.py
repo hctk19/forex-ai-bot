@@ -54,6 +54,7 @@ TWELVEDATA_SYMBOLS = {
 TWELVEDATA_ASSETS = frozenset(TWELVEDATA_INSTRUMENTS)
 IG_COMMODITY_ASSETS = frozenset(YFINANCE_COMMODITY_PROXIES)
 COMMODITY_STATUS_ORDER = ("XAU/USD", "XAG/USD", "WTI", "BRENT", "NATGAS")
+WEEK_OPEN_H4_COMMODITIES = frozenset(COMMODITY_STATUS_ORDER)
 COMMODITY_TIMEFRAMES = (
     Timeframe.WEEKLY, Timeframe.DAILY, Timeframe.H4,
     Timeframe.H1, Timeframe.M15, Timeframe.M5,
@@ -95,6 +96,7 @@ class HybridMarketDataProvider:
         self._twelvedata_persistent: dict[tuple[str, Timeframe], tuple] = {}
         self._commodity_tf: dict[tuple[str, Timeframe], dict[str, object]] = {}
         self._commodity_reference: dict[str, dict[str, object]] = {}
+        self._week_open_audit_logs: set[tuple[object, ...]] = set()
 
     def begin_scan(self, scan_id: object) -> None:
         """Start a scan-scoped immutable commodity snapshot/cache."""
@@ -102,6 +104,7 @@ class HybridMarketDataProvider:
         self._scan_candles = {}
         self._commodity_tf = {}
         self._commodity_reference = {}
+        self._week_open_audit_logs = set()
 
     @staticmethod
     def is_commodity_symbol(symbol: str) -> bool:
@@ -250,15 +253,20 @@ class HybridMarketDataProvider:
 
         # A persisted TwelveData series is still a TwelveData series.  Reading
         # it first on a later scan/restart avoids spending a second HTTP budget.
+        td_candidate = None
+        td_candidate_meta = None
         persisted = self._persistent_twelvedata(symbol, timeframe, target, **kwargs)
-        if persisted is not None:
+        if persisted is not None and timeframe != Timeframe.M5:
             return self._accept_commodity_series(
                 symbol, timeframe, limit, persisted, self.twelve_data, kwargs,
                 requested_points=0, received_points=len(persisted), persisted=0,
                 provider_reason="PERSISTED_TWELVEDATA",
             )
+        if persisted is not None:
+            td_candidate = tuple(persisted)
+            td_candidate_meta = (0, len(persisted), 0, "PERSISTED_TWELVEDATA")
 
-        if symbol in TWELVEDATA_ASSETS:
+        if symbol in TWELVEDATA_ASSETS and td_candidate is None:
             provider_symbol = self._twelvedata_symbol(symbol)
             if (
                 hasattr(self.twelve_data, "plan_restriction_active")
@@ -275,17 +283,31 @@ class HybridMarketDataProvider:
                         symbol, timeframe, candles, target, **kwargs,
                     )
                     if accepted:
-                        return self._accept_commodity_series(
-                            symbol, timeframe, limit, candles, self.twelve_data, kwargs,
-                            requested_points=target, received_points=len(candles),
-                            persisted=self._persist_twelvedata(symbol, timeframe, candles),
-                            provider_reason="TWELVEDATA_FRESH",
+                        persisted_count = self._persist_twelvedata(
+                            symbol, timeframe, candles,
                         )
-                    td_reason = validation_reason
-                    self._log_commodity_bootstrap(
-                        symbol, timeframe, "twelvedata", target, len(candles), 0, 0,
-                        "REJECTED", validation_reason,
-                    )
+                        if timeframe == Timeframe.M5:
+                            td_candidate = tuple(candles)
+                            td_candidate_meta = (
+                                target, len(candles), persisted_count,
+                                "TWELVEDATA_FRESH",
+                            )
+                        else:
+                            return self._accept_commodity_series(
+                                symbol, timeframe, limit, candles,
+                                self.twelve_data, kwargs,
+                                requested_points=target,
+                                received_points=len(candles),
+                                persisted=persisted_count,
+                                provider_reason="TWELVEDATA_FRESH",
+                            )
+                    if not accepted:
+                        td_reason = validation_reason
+                        self._log_commodity_bootstrap(
+                            symbol, timeframe, "twelvedata", target,
+                            len(candles), 0, 0, "REJECTED",
+                            validation_reason,
+                        )
                 except (MarketDataUnavailable, TypeError) as exc:
                     td_reason = (
                         "TWELVEDATA_PLAN_RESTRICTION"
@@ -307,11 +329,44 @@ class HybridMarketDataProvider:
             persisted_ig, ig_reason = self._persistent_ig_m5(
                 symbol, target, **kwargs,
             )
-            if persisted_ig is not None:
+            selected_m5 = None
+            selected_provider = None
+            selected_meta = None
+            if td_candidate is not None and persisted_ig is not None:
+                if persisted_ig[-1].timestamp > td_candidate[-1].timestamp:
+                    selected_m5 = persisted_ig
+                    selected_provider = self.ig
+                    selected_meta = (0, len(persisted_ig), 0, "PERSISTED_IG_M5")
+                else:
+                    selected_m5 = td_candidate
+                    selected_provider = self.twelve_data
+                    selected_meta = td_candidate_meta
+            elif persisted_ig is not None:
+                selected_m5 = persisted_ig
+                selected_provider = self.ig
+                selected_meta = (0, len(persisted_ig), 0, "PERSISTED_IG_M5")
+            elif td_candidate is not None:
+                selected_m5 = td_candidate
+                selected_provider = self.twelve_data
+                selected_meta = td_candidate_meta
+            if selected_m5 is not None:
+                LOG.info(
+                    "COMMODITY_M5_FRESHEST_SELECTION | symbol=%s | "
+                    "twelvedata_latest=%s | ig_latest=%s | selected_provider=%s | "
+                    "reason=NEWEST_VALID_COMPLETED_SERIES",
+                    symbol,
+                    _candle_timestamp_text(td_candidate[-1])
+                    if td_candidate is not None else "unavailable",
+                    _candle_timestamp_text(persisted_ig[-1])
+                    if persisted_ig is not None else "unavailable",
+                    self._provider_label(selected_provider),
+                )
+                requested, received, persisted_count, provider_reason = selected_meta
                 return self._accept_commodity_series(
-                    symbol, timeframe, limit, persisted_ig, self.ig, kwargs,
-                    requested_points=0, received_points=len(persisted_ig), persisted=0,
-                    provider_reason="PERSISTED_IG_M5",
+                    symbol, timeframe, limit, selected_m5, selected_provider,
+                    kwargs, requested_points=requested,
+                    received_points=received, persisted=persisted_count,
+                    provider_reason=provider_reason,
                 )
             # Lightweight injected adapters used by integrations before the
             # persistent store interface gained alias parameters retain their
@@ -551,9 +606,8 @@ class HybridMarketDataProvider:
         )
         return usable, reason
 
-    @staticmethod
     def _commodity_freshness(
-        symbol, timeframe, latest, freshness_limit, now, *, evaluator=None,
+        self, symbol, timeframe, latest, freshness_limit, now, *, evaluator=None,
     ):
         """One completion/freshness truth for selected commodity candles.
 
@@ -593,6 +647,13 @@ class HybridMarketDataProvider:
         if market_open is False:
             return True, "MARKET_CLOSED_LAST_COMPLETED_VALID", expected
 
+        if timeframe == Timeframe.H4:
+            grace_active, grace_reason = self._week_open_h4_grace(
+                symbol, latest, now,
+            )
+            if grace_active:
+                return True, "WEEK_OPEN_H4_GRACE", expected
+
         configured = (
             max(0, int(freshness_limit))
             if freshness_limit is not None else int(duration.total_seconds())
@@ -611,6 +672,117 @@ class HybridMarketDataProvider:
         if baseline.data_fresh:
             return True, baseline.reason, expected
         return True, "FRESH_WITHIN_PROVIDER_TOLERANCE", expected
+
+    def _week_open_h4_grace(
+        self, symbol: str, latest_h4: datetime, now: datetime,
+    ) -> tuple[bool, str]:
+        """Authorize only the pre-close H4 while the new weekly session warms."""
+        if symbol not in WEEK_OPEN_H4_COMMODITIES:
+            return False, "NOT_COMMODITY_WEEK_OPEN_SCOPE"
+        now = now.astimezone(UTC)
+        latest_h4 = latest_h4.astimezone(UTC)
+        days_since_sunday = (now.weekday() + 1) % 7
+        sunday = now.date() - timedelta(days=days_since_sunday)
+        reopen_hour = max(0, min(23, int(os.getenv(
+            "COMMODITY_WEEK_REOPEN_UTC_HOUR", "22",
+        ))))
+        reopen = datetime.combine(
+            sunday, datetime.min.time(), tzinfo=UTC,
+        ) + timedelta(hours=reopen_hour)
+        h4_seconds = YFinanceProvider.SECONDS[Timeframe.H4]
+        reopen_epoch = int(reopen.timestamp())
+        first_full_h4_open = datetime.fromtimestamp(
+            ((reopen_epoch + h4_seconds - 1) // h4_seconds) * h4_seconds,
+            UTC,
+        )
+        first_full_h4_close = first_full_h4_open + timedelta(seconds=h4_seconds)
+        publication_buffer_seconds = max(0, int(os.getenv(
+            "COMMODITY_WEEK_OPEN_H4_PUBLICATION_BUFFER_SEC", "1800",
+        )))
+        maximum_seconds = max(1, int(os.getenv(
+            "COMMODITY_WEEK_OPEN_H4_GRACE_MAX_SEC", "23400",
+        )))
+        safety_deadline = min(
+            reopen + timedelta(seconds=maximum_seconds),
+            first_full_h4_close + timedelta(seconds=publication_buffer_seconds),
+        )
+        within_window = reopen <= now <= safety_deadline
+        h1 = self._scan_series(symbol, Timeframe.H1)
+        m5 = self._scan_series(symbol, Timeframe.M5)
+        # Telemetry counts only candles in the first complete UTC-aligned H4
+        # bucket.  The partial 20:00-00:00 bucket after a 22:00 reopen cannot
+        # prove that the 00:00-04:00 H4 candle has completed.
+        completed_h1 = tuple(
+            candle for candle in h1
+            if candle.timestamp.astimezone(UTC) >= first_full_h4_open
+            and candle.timestamp.astimezone(UTC) < first_full_h4_close
+            and candle.timestamp.astimezone(UTC) + timedelta(hours=1) <= now
+        )
+        h1_fresh = self._week_open_evidence_fresh(
+            symbol, h1, Timeframe.H1, reopen, now,
+        )
+        m5_fresh = self._week_open_evidence_fresh(
+            symbol, m5, Timeframe.M5, reopen, now,
+        )
+        if latest_h4 >= first_full_h4_open:
+            active, reason = False, "POST_OPEN_H4_AVAILABLE"
+        elif latest_h4 >= reopen:
+            active, reason = False, "PARTIAL_REOPEN_H4_NOT_CANONICAL"
+        elif not within_window:
+            active, reason = False, "OUTSIDE_WEEK_OPEN_WINDOW"
+        elif latest_h4 < reopen - timedelta(hours=72):
+            active, reason = False, "PRE_CLOSE_H4_TOO_OLD"
+        elif not h1_fresh or not m5_fresh:
+            active, reason = False, "M5_H1_REOPEN_EVIDENCE_NOT_FRESH"
+        else:
+            active, reason = True, "WEEK_OPEN_H4_GRACE"
+        audit_key = (
+            symbol, reopen, first_full_h4_open, safety_deadline, latest_h4,
+            len(completed_h1), active, reason,
+        )
+        if audit_key not in self._week_open_audit_logs:
+            self._week_open_audit_logs.add(audit_key)
+            LOG.info(
+                "WEEK_OPEN_H4_AUDIT | symbol=%s | market_reopen=%s | now_utc=%s | "
+                "first_full_h4_open=%s | first_full_h4_close=%s | "
+                "safety_deadline=%s | latest_accepted_h4=%s | "
+                "completed_post_open_h1=%s | grace_active=%s | reason=%s",
+                symbol, reopen.isoformat(), now.isoformat(),
+                first_full_h4_open.isoformat(), first_full_h4_close.isoformat(),
+                safety_deadline.isoformat(), latest_h4.isoformat(), len(completed_h1),
+                str(active).lower(), reason,
+            )
+        return active, reason
+
+    def _scan_series(
+        self, symbol: str, timeframe: Timeframe,
+    ) -> tuple:
+        candidates = [
+            (limit, tuple(candles))
+            for (candidate, candidate_tf, limit), candles
+            in self._scan_candles.items()
+            if candidate == symbol and candidate_tf == timeframe
+        ]
+        if not candidates:
+            return ()
+        return max(candidates, key=lambda item: item[0])[1]
+
+    def _week_open_evidence_fresh(
+        self, symbol: str, candles, timeframe: Timeframe,
+        reopen: datetime, now: datetime,
+    ) -> bool:
+        if not candles:
+            return False
+        record = self._commodity_tf.get((symbol, timeframe), {})
+        if int(record.get("rows", 0)) < int(record.get("limit", 1)):
+            return False
+        latest = candles[-1].timestamp.astimezone(UTC)
+        duration = timedelta(seconds=YFinanceProvider.SECONDS[timeframe])
+        return (
+            latest >= reopen
+            and latest + duration <= now
+            and now - (latest + duration) <= duration * 2
+        )
 
     def _accept_commodity_series(
         self, symbol, timeframe, limit, candles, provider, kwargs, *,
@@ -706,6 +878,15 @@ class HybridMarketDataProvider:
             "freshness_limit_seconds": kwargs.get("minimum_refresh_seconds"),
             "reason": "OK" if candles else "NO_COMPLETED_CANDLES",
         }
+        if timeframe == Timeframe.H4 and candles:
+            grace_active, _ = self._week_open_h4_grace(
+                symbol, candles[-1].timestamp,
+                _market_data.datetime.now(UTC),
+            )
+            if grace_active:
+                self._commodity_tf[(symbol, timeframe)]["reason"] = (
+                    "WEEK_OPEN_H4_GRACE"
+                )
 
     def _record_unavailable(self, symbol, timeframe, limit, reason, kwargs) -> None:
         if symbol in IG_COMMODITY_ASSETS:
@@ -1289,6 +1470,12 @@ def _ig_failure_reason(exc: Exception) -> str:
     if "MARKET_NOT_FOUND" in detail:
         return "IG_MARKET_NOT_FOUND"
     return "IG_DATA_UNAVAILABLE"
+
+
+def _candle_timestamp_text(candle: object) -> str:
+    """Format diagnostics without breaking legacy injected route adapters."""
+    timestamp = getattr(candle, "timestamp", None)
+    return timestamp.isoformat() if hasattr(timestamp, "isoformat") else str(timestamp or "unknown")
 
 
 def _coerce_timeframe(value: Timeframe | str) -> Timeframe:

@@ -506,9 +506,10 @@ class IGMarketDataProvider:
                 self._open_historical_circuit()
             self._log_price_error(symbol, market, timeframe, resolution, exc)
             raise
-        candles = _parse_prices(payload.get("prices", ()), seconds, datetime.now(UTC))
-        candles = tuple(candles[-limit:])
-        if not candles:
+        delta = tuple(_parse_prices(
+            payload.get("prices", ()), seconds, datetime.now(UTC),
+        )[-limit:])
+        if not delta:
             exc = IGUnavailable(
                 f"IG_HISTORICAL_UNAVAILABLE | symbol={symbol} | timeframe={timeframe.value}",
                 category="IG_HISTORICAL_UNAVAILABLE", http_status=200,
@@ -516,16 +517,26 @@ class IGMarketDataProvider:
             )
             self._log_price_error(symbol, market, timeframe, resolution, exc)
             raise exc
-        self._write_candles(symbol, timeframe, limit, candles, minimum_refresh_seconds)
-        self.candle_store.upsert(symbol, timeframe, candles, source="IG_REST")
+        self.candle_store.upsert(symbol, timeframe, delta, source="IG_REST")
+        # A freshness/gap request is intentionally small.  It is only a delta,
+        # never the completed-series response.  Re-read the coherent canonical
+        # family after upsert so the router receives the full requested depth.
+        candles = self.candle_store.completed_candles(
+            symbol, timeframe, limit, sources=IG_CANONICAL_SOURCES,
+        )
+        if not candles:
+            candles = delta[-limit:]
+        self._write_candles(
+            symbol, timeframe, limit, candles, minimum_refresh_seconds,
+        )
         self._recover_historical_circuit()
         LOG.info(
             "IG_CANDLES | symbol=%s | timeframe=%s | epic=%s | rows=%s | "
-            "latest_timestamp=%s | status=SUCCESS",
+            "latest_timestamp=%s | delta_rows=%s | status=SUCCESS",
             symbol, timeframe.value, market.ig_epic, len(candles),
-            candles[-1].timestamp.isoformat(),
+            candles[-1].timestamp.isoformat(), len(delta),
         )
-        return candles
+        return tuple(candles[-limit:])
 
     def _maintain_sparse_close(
         self, symbol: str, timeframe: Timeframe, limit: int,
