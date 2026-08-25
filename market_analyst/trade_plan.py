@@ -129,6 +129,7 @@ def build_trade_plan(
     first_price, first_zone = candidates[selected_index]
     first_rr = abs(first_price - reference_price) / stop_distance
     bypass_note = None
+    bypassed_candidates: Sequence[tuple[float, PriceZone]] = ()
     if first_rr < minimum_rr:
         bypass_index = _isolated_m5_bypass_index(
             candidates=candidates,
@@ -143,18 +144,29 @@ def build_trade_plan(
             selected_index = bypass_index
             selected_price, selected_zone = candidates[selected_index]
             selected_rr = abs(selected_price - reference_price) / stop_distance
+            bypassed_candidates = candidates[:selected_index]
+            bypassed_sources = ", ".join(
+                _zone_source(zone) for _, zone in bypassed_candidates
+            )
             bypass_note = (
-                "İzole ve zayıf M5 mikro-bölgesi, yalnızca güçlü trend/teyit "
-                f"yetkisiyle aşıldı: {_zone_source(first_zone)}; "
+                "Zayıf M5 mikro-bölgesi/kümesi, yalnızca güçlü trend/teyit "
+                f"yetkisiyle aşıldı: {bypassed_sources}; "
                 f"doğrulanan ilk üst-zaman hedefi: {_zone_source(selected_zone)}."
             )
             LOG.info(
                 "TARGET_MICRO_ZONE_BYPASS | symbol=%s | direction=%s | "
-                "bypassed_timeframe=%s | bypassed_label=%s | bypassed_rr=%s | "
+                "bypassed_count=%s | bypassed_timeframes=%s | "
+                "bypassed_labels=%s | bypassed_rr_values=%s | "
                 "selected_timeframe=%s | selected_label=%s | selected_rr=%s | "
                 "minimum_rr=%s | result=PASS",
-                audit_symbol, direction.value, first_zone.timeframe.value,
-                first_zone.label, first_rr, selected_zone.timeframe.value,
+                audit_symbol, direction.value, len(bypassed_candidates),
+                ",".join(zone.timeframe.value for _, zone in bypassed_candidates),
+                ",".join(zone.label for _, zone in bypassed_candidates),
+                ",".join(
+                    str(abs(price - reference_price) / stop_distance)
+                    for price, _ in bypassed_candidates
+                ),
+                selected_zone.timeframe.value,
                 selected_zone.label, selected_rr, minimum_rr,
             )
             first_price, first_zone, first_rr = (
@@ -164,7 +176,7 @@ def build_trade_plan(
     _log_target_candidates(
         audit_symbol, direction, reference_price, setup_atr, stop_distance,
         target_zones, candidates, selected_candidate=candidates[selected_index],
-        bypassed_candidate=candidates[0] if selected_index else None,
+        bypassed_candidates=bypassed_candidates,
     )
     if first_rr < minimum_rr:
         _log_target_summary(
@@ -274,18 +286,21 @@ def _isolated_m5_bypass_index(
     all_zones: Sequence[PriceZone], reference_price: float, setup_atr: float,
     stop_distance: float, minimum_rr: float, enabled: bool,
 ) -> int | None:
-    """Authorize one weak M5 micro barrier; never skip real HTF structure.
+    """Authorize one weak M5 barrier or one compact two-zone M5 cluster.
 
     The caller decides whether trend/confirmation evidence is strong enough.
-    This function then applies the structural half of the contract: only the
-    nearest, isolated M5 zone may be ignored and the *immediately following*
-    M15-or-higher target must already satisfy the unchanged configured RR.
+    This function applies the structural half of the contract.  It never skips
+    more than two M5 zones, never skips M15-or-higher structure, and requires
+    the immediately following HTF target to satisfy the unchanged configured
+    RR before any bypass is authorized.
     """
 
-    if not enabled or len(candidates) < 2 or not _positive(stop_distance):
+    if (
+        not enabled or len(candidates) < 2 or not _positive(stop_distance)
+        or not _positive(setup_atr)
+    ):
         return None
     first_price, first_zone = candidates[0]
-    next_price, next_zone = candidates[1]
     if first_zone.timeframe != Timeframe.M5:
         return None
     maximum_strength = max(
@@ -298,7 +313,35 @@ def _isolated_m5_bypass_index(
     )
     if abs(first_price - reference_price) / setup_atr > maximum_distance_atr:
         return None
+
+    bypass_count = 1
+    if candidates[1][1].timeframe == Timeframe.M5:
+        bypass_count = 2
+        second_price, second_zone = candidates[1]
+        if second_zone.strength > maximum_strength:
+            return None
+        cluster_maximum_distance_atr = max(
+            0.0,
+            float(os.getenv(
+                "TARGET_M5_BYPASS_CLUSTER_MAX_DISTANCE_ATR", "0.35",
+            )),
+        )
+        if (
+            abs(second_price - reference_price) / setup_atr
+            > cluster_maximum_distance_atr
+        ):
+            return None
+
+    if len(candidates) <= bypass_count:
+        return None
+    next_price, next_zone = candidates[bypass_count]
     if next_zone.timeframe == Timeframe.M5:
+        # A third M5 barrier is real congestion, not a micro cluster.
+        return None
+    if next_zone.timeframe not in {
+        Timeframe.M15, Timeframe.H1, Timeframe.H4,
+        Timeframe.DAILY, Timeframe.WEEKLY,
+    }:
         return None
     next_rr = abs(next_price - reference_price) / stop_distance
     if next_rr < minimum_rr:
@@ -306,12 +349,18 @@ def _isolated_m5_bypass_index(
     confluence_distance = setup_atr * max(
         0.0, float(os.getenv("TARGET_M5_BYPASS_CONFLUENCE_ATR", "0.10")),
     )
+    bypassed_zones = tuple(zone for _, zone in candidates[:bypass_count])
     for zone in all_zones:
-        if zone is first_zone or zone.kind != first_zone.kind:
+        if any(zone is bypassed for bypassed in bypassed_zones):
             continue
-        if _zone_gap(first_zone, zone) <= confluence_distance:
+        if zone.kind != first_zone.kind:
+            continue
+        if any(
+            _zone_gap(bypassed, zone) <= confluence_distance
+            for bypassed in bypassed_zones
+        ):
             return None
-    return 1
+    return bypass_count
 
 
 def _zone_gap(left: PriceZone, right: PriceZone) -> float:
@@ -362,7 +411,7 @@ def _log_target_selection(
 
 def _log_target_candidates(
     symbol, direction, reference_price, setup_atr, stop_distance, raw_zones,
-    candidates, *, selected_candidate=None, bypassed_candidate=None,
+    candidates, *, selected_candidate=None, bypassed_candidates=(),
 ) -> None:
     raw = _raw_target_candidates(direction, reference_price, raw_zones)
     for rank, (price, zone) in enumerate(raw, 1):
@@ -375,14 +424,16 @@ def _log_target_candidates(
             and selected_candidate[1] is zone and selected_candidate[0] == price
         )
         bypassed = bool(
-            bypassed_candidate is not None
-            and bypassed_candidate[1] is zone and bypassed_candidate[0] == price
+            any(
+                candidate_zone is zone and candidate_price == price
+                for candidate_price, candidate_zone in bypassed_candidates
+            )
         )
         valid_price = _positive(price)
         deduplicated = bool(valid_price and not present)
         reason = (
             "SELECTED_VALIDATED_TARGET" if selected
-            else "BYPASSED_ISOLATED_M5_MICRO_ZONE" if bypassed
+            else "BYPASSED_M5_MICRO_ZONE_OR_CLUSTER" if bypassed
             else "ELIGIBLE_NOT_SELECTED" if present
             else "DEDUPLICATED_OVERLAP" if deduplicated
             else "INELIGIBLE_NON_POSITIVE_PRICE"

@@ -224,6 +224,13 @@ def decide(
         gate_audit["volatility"] = "BLOCK"
         return finish(_no_trade(symbol, created_at, breakdown, regime, negative, "Volatilite kontrolü olası bir veri veya rollover anomalisi tespit etti.", profile))
     gate_audit["volatility"] = "PASS"
+    if execution.market_open is False:
+        decision_diagnostics["execution_tier"] = "EXECUTION_BLOCK"
+        gate_audit["execution"] = "BLOCK"
+        return finish(_no_trade(
+            symbol, created_at, breakdown, regime, negative,
+            "Piyasa kapalı; yeni işlem adayı oluşturulmadı.", profile,
+        ))
     if execution.spread_state == SpreadState.UNACCEPTABLE or not execution.data_is_fresh or execution.score < 35:
         decision_diagnostics["execution_tier"] = "EXECUTION_BLOCK"
         gate_audit["execution"] = "BLOCK"

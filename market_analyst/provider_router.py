@@ -532,7 +532,10 @@ class HybridMarketDataProvider:
         except (AttributeError, TypeError):
             return 0
 
-    def _persistent_ig_m5(self, symbol: str, target: int, **kwargs):
+    def _persistent_ig_m5(
+        self, symbol: str, target: int, *, minimum_required: int | None = None,
+        **kwargs,
+    ):
         store = getattr(self.ig, "candle_store", None)
         now = _market_data.datetime.now(UTC)
         expected = _expected_latest_completed_candle(symbol, Timeframe.M5, now)
@@ -594,11 +597,12 @@ class HybridMarketDataProvider:
             if getattr(candle, "timestamp", now).astimezone(UTC) + timedelta(minutes=5) <= now
         )
         candles = valid[-target:]
+        required = target if minimum_required is None else max(1, minimum_required)
         if rows_found == 0:
             accepted, reason = False, "NO_ROWS_FOUND"
         else:
             accepted, reason = self._valid_commodity_history(
-                symbol, Timeframe.M5, candles, target, **kwargs,
+                symbol, Timeframe.M5, candles, required, **kwargs,
             )
         latest = (
             candles[-1].timestamp.isoformat()
@@ -618,13 +622,18 @@ class HybridMarketDataProvider:
         return (candles, reason) if accepted else (None, reason)
 
     def _persistent_ig_m15(self, symbol: str, limit: int, **kwargs):
-        source_limit = limit * 3 + 3
+        # Request a calendar-deeper window than the theoretical 3:1 minimum.
+        # Commodity sessions contain maintenance/weekend gaps, so 783 recent
+        # M5 rows do not necessarily produce 260 exact completed M15 buckets.
+        minimum_source_rows = limit * 3 + 3
+        source_limit = limit * 4 + 12
         source_kwargs = dict(kwargs)
         source_kwargs["minimum_refresh_seconds"] = min(
             600, max(300, int(kwargs.get("minimum_refresh_seconds") or 600)),
         )
         source, source_reason = self._persistent_ig_m5(
-            symbol, source_limit, **source_kwargs,
+            symbol, source_limit, minimum_required=minimum_source_rows,
+            **source_kwargs,
         )
         if source is None:
             reason = f"PERSISTED_IG_M5_UNAVAILABLE:{source_reason}"
