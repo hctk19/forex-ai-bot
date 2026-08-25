@@ -257,6 +257,19 @@ def test_volatility_block_does_not_count_execution_as_passed():
     _assert_monotonic_pipeline_audit(audit)
 
 
+def test_explicitly_closed_market_is_blocked_before_trade_plan():
+    inputs = _aligned_decision_inputs()
+    inputs["execution"] = ExecutionQuality(
+        90, True, True, provider="ig_stream", market_open=False,
+    )
+    with patch("market_analyst.decision.build_trade_plan") as planner:
+        result = decide(**inputs)
+    assert result.decision == Decision.NO_TRADE
+    assert "Piyasa kapalı" in result.invalidation_conditions[0]
+    assert _audit(result)["execution"] == "BLOCK"
+    planner.assert_not_called()
+
+
 def test_quality_block_has_passed_every_prior_real_funnel_gate():
     idea, validation = _plan(
         "GBP/AUD", reference=1.9150, stop_distance=.0010,

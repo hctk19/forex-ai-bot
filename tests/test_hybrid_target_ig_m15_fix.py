@@ -64,7 +64,60 @@ def test_isolated_weak_m5_barrier_can_use_immediate_validated_htf_target():
     assert allowed is not None and validation.is_valid
     assert allowed.targets[0] == pytest.approx(102.50)
     assert validation.tp_rr_values[0] >= 1.5
-    assert any("İzole ve zayıf M5" in note for note in validation.notes)
+    assert any("Zayıf M5 mikro-bölgesi" in note for note in validation.notes)
+
+
+def test_compact_two_zone_m5_cluster_can_use_immediate_validated_htf_target():
+    idea, validation = build_trade_plan(
+        direction=TrendDirection.BULLISH,
+        reference_price=100.0,
+        reference_price_source="M5 kapanmış mum",
+        entry_zones=(
+            _zone("M15 destek", 98.80, 99.30, Timeframe.M15, "support", 80),
+        ),
+        target_zones=(
+            _zone("M5 mikro direnç 1", 100.05, 100.10, Timeframe.M5, "resistance", 60),
+            _zone("M5 mikro direnç 2", 100.25, 100.30, Timeframe.M5, "resistance", 65),
+            _zone("M15 ana direnç", 102.50, 102.80, Timeframe.M15, "resistance", 80),
+        ),
+        setup_atr=1.0,
+        minimum_rr=1.5,
+        allow_isolated_m5_bypass=True,
+    )
+    assert idea is not None and validation.is_valid
+    assert idea.targets[0] == pytest.approx(102.50)
+    assert validation.tp_rr_values[0] >= 1.5
+    assert any("M5 mikro direnç 1" in note for note in validation.notes)
+    assert any("M5 mikro direnç 2" in note for note in validation.notes)
+
+
+@pytest.mark.parametrize(
+    "extra_zone",
+    [
+        _zone("M5 üçüncü direnç", 100.38, 100.43, Timeframe.M5, "resistance", 55),
+        _zone("H1 eşlik eden direnç", 100.28, 100.34, Timeframe.H1, "resistance", 80),
+    ],
+)
+def test_micro_cluster_never_skips_third_m5_or_htf_confluence(extra_zone):
+    idea, validation = build_trade_plan(
+        direction=TrendDirection.BULLISH,
+        reference_price=100.0,
+        reference_price_source="M5 kapanmış mum",
+        entry_zones=(
+            _zone("M15 destek", 98.80, 99.30, Timeframe.M15, "support", 80),
+        ),
+        target_zones=(
+            _zone("M5 mikro direnç 1", 100.05, 100.10, Timeframe.M5, "resistance", 60),
+            _zone("M5 mikro direnç 2", 100.25, 100.30, Timeframe.M5, "resistance", 65),
+            extra_zone,
+            _zone("M15 ana direnç", 102.50, 102.80, Timeframe.M15, "resistance", 80),
+        ),
+        setup_atr=1.0,
+        minimum_rr=1.5,
+        allow_isolated_m5_bypass=True,
+    )
+    assert idea is None
+    assert validation.problems == (LOW_RR_REASON,)
 
 
 @pytest.mark.parametrize(
@@ -265,3 +318,38 @@ def test_gapped_persisted_ig_m5_cannot_be_promoted_to_m15(monkeypatch):
     assert len(candles) == 260
     assert status["provider"] == "yfinance"
     assert any(call[1] == Timeframe.M15 for call in yahoo.calls)
+
+
+def test_deeper_ig_m5_window_survives_many_partial_session_buckets(monkeypatch):
+    monkeypatch.setenv("COMMODITY_TWELVEDATA_ENABLED", "false")
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.delenv("IG_API_KEY", raising=False)
+    monkeypatch.delenv("IG_IDENTIFIER", raising=False)
+    monkeypatch.delenv("IG_PASSWORD", raising=False)
+    directory = TemporaryDirectory()
+    try:
+        ig = IGMarketDataProvider(cache_path=Path(directory.name) / "ig.db")
+        values = list(_completed_candles(Timeframe.M5, 1100))
+        # Remove one M5 bar from 30 different M15 buckets.  The old 783-row
+        # query produced fewer than 260 exact buckets; the deeper query does.
+        del values[-360::12]
+        ig.candle_store.upsert(
+            "XAU/USD", Timeframe.M5, values, source="IG_STREAM",
+        )
+        yahoo = _YahooHistory()
+        router = HybridMarketDataProvider(_UnavailableTD(), yahoo, ig)
+        router.begin_scan("ig-m15-deeper-repair")
+        candles = router.get_completed_candles(
+            "XAU/USD", Timeframe.M15, 260,
+            minimum_refresh_seconds=900,
+        )
+        status = next(
+            item for item in router.commodity_data_status()
+            if item["symbol"] == "XAU/USD"
+        )["timeframes"][Timeframe.M15]
+    finally:
+        directory.cleanup()
+    assert len(candles) == 260
+    assert status["provider"] == "ig"
+    assert status["resampled"] is True
+    assert not any(call[1] == Timeframe.M15 for call in yahoo.calls)
