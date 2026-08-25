@@ -1,0 +1,299 @@
+"""Deterministic final safety checks for actionable manual-trade plans.
+
+The checks in this module do not create a direction or move a level.  They can
+only keep an already valid plan actionable or downgrade it to ``SETUP_WATCH``.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from enum import Enum
+from math import isfinite
+import os
+from typing import Mapping, Sequence
+
+from .assets import AssetClass, get_asset_profile
+from .decision import ExecutionQuality
+from .models import Decision, MarketAnalysis, MarketRegime
+
+
+@dataclass(frozen=True)
+class SignalSafetyAssessment:
+    passed: bool
+    blockers: Sequence[str]
+    warnings: Sequence[str]
+    metrics: Mapping[str, object]
+
+    @property
+    def primary_code(self) -> str:
+        return str(self.blockers[0]).split(":", 1)[0] if self.blockers else "PASS"
+
+
+@dataclass(frozen=True)
+class LiveExecutionAssessment:
+    passed: bool
+    blockers: Sequence[str]
+    fill_price: float | None
+    actual_rr: float | None
+    quote_age_seconds: float | None
+    spread_to_stop: float | None
+    details: Mapping[str, object]
+
+    @property
+    def primary_code(self) -> str:
+        return str(self.blockers[0]).split(":", 1)[0] if self.blockers else "PASS"
+
+
+def assess_signal_safety(analysis: MarketAnalysis) -> SignalSafetyAssessment:
+    """Apply fail-closed quality rules to an existing A/A+ BUY/SELL plan."""
+    if analysis.decision not in {Decision.BUY, Decision.SELL} or analysis.trade_idea is None:
+        return SignalSafetyAssessment(True, (), (), {"applicable": False})
+
+    context = dict(analysis.review_context) if isinstance(analysis.review_context, Mapping) else {}
+    technical = context.get("technical_evidence")
+    technical = technical if isinstance(technical, Mapping) else {}
+    indicators = technical.get("indicators")
+    indicators = indicators if isinstance(indicators, Sequence) and not isinstance(indicators, (str, bytes)) else ()
+    direction = analysis.decision.value
+    profile = get_asset_profile(analysis.asset)
+    blockers: list[str] = []
+    warnings: list[str] = []
+
+    minimum_confidence = _env_float("STRICT_MIN_CONFIDENCE", 64.0)
+    if analysis.confidence < minimum_confidence:
+        blockers.append(
+            f"LOW_CONFIDENCE: güven %{analysis.confidence}; sıkı mod minimumu %{minimum_confidence:.0f}."
+        )
+
+    dominant = _number(context.get("trend_dominant_weight"))
+    opposing = _number(context.get("trend_opposing_weight"))
+    alignment = _number(context.get("trend_alignment_score"))
+    margin = dominant - opposing if dominant is not None and opposing is not None else None
+    minimum_margin = _env_float("STRICT_MIN_TREND_WEIGHT_MARGIN", 20.0)
+    maximum_opposing = _env_float("STRICT_MAX_OPPOSING_TREND_WEIGHT", 20.0)
+    if margin is None:
+        blockers.append("TREND_EVIDENCE_UNAVAILABLE: yön ağırlıkları son kontrolde mevcut değil.")
+    elif margin < minimum_margin or opposing > maximum_opposing:
+        blockers.append(
+            f"MTF_CONFLICT: baskın/karşıt ağırlık {dominant:.0f}/{opposing:.0f}; "
+            f"minimum fark {minimum_margin:.0f}, maksimum karşıt {maximum_opposing:.0f}."
+        )
+
+    if analysis.regime in {
+        MarketRegime.WEAK_TREND, MarketRegime.RANGE, MarketRegime.MEAN_REVERSION,
+        MarketRegime.COMPRESSION, MarketRegime.ACCUMULATION, MarketRegime.DISTRIBUTION,
+    }:
+        blockers.append(f"REGIME_NOT_STRICT: {analysis.regime.value} rejimi yeni giriş için sıkı moda uygun değil.")
+
+    bollinger = _indicator(indicators, "Bollinger20x2")
+    rsi = _indicator(indicators, "RSI14")
+    bb_position = _number(bollinger.get("value")) if bollinger else None
+    rsi_value = _number(rsi.get("value")) if rsi else None
+    bb_limit = _env_float("STRICT_BOLLINGER_CHASE_LIMIT", 0.95)
+    if direction == "BUY" and bb_position is not None and bb_position >= bb_limit:
+        blockers.append(f"CHASE_BOLLINGER: alış fiyatı Bollinger aralığının %{bb_position * 100:.0f} seviyesinde.")
+    if direction == "SELL" and bb_position is not None and bb_position <= 1.0 - bb_limit:
+        blockers.append(f"CHASE_BOLLINGER: satış fiyatı Bollinger aralığının %{bb_position * 100:.0f} seviyesinde.")
+    if direction == "BUY" and rsi_value is not None and rsi_value >= _env_float("STRICT_RSI_HIGH", 70.0):
+        blockers.append(f"CHASE_RSI: alış momentumu RSI {rsi_value:.1f} ile aşırı uzamış.")
+    if direction == "SELL" and rsi_value is not None and rsi_value <= _env_float("STRICT_RSI_LOW", 30.0):
+        blockers.append(f"CHASE_RSI: satış momentumu RSI {rsi_value:.1f} ile aşırı uzamış.")
+
+    validation = analysis.trade_plan_validation
+    stop_atr = _number(getattr(validation, "stop_atr_multiple", None))
+    minimum_stop_atr = _minimum_stop_atr(profile.asset_class)
+    if stop_atr is None:
+        blockers.append("STOP_EVIDENCE_UNAVAILABLE: stop/ATR oranı mevcut değil.")
+    elif stop_atr < minimum_stop_atr:
+        blockers.append(
+            f"STOP_TOO_TIGHT: stop {stop_atr:.2f} ATR; {profile.asset_class.value} sıkı mod minimumu {minimum_stop_atr:.2f} ATR."
+        )
+
+    opposing_zone = _opposing_zone(analysis)
+    if opposing_zone is not None:
+        blockers.append(
+            f"OPPOSING_ZONE_ENTRY: giriş {opposing_zone} bölgesinin içinde; kırılım teyidi olmadan işlem açılamaz."
+        )
+
+    macd = _indicator(indicators, "MACD")
+    macd_direction = _enum_value(macd.get("direction")) if macd else ""
+    expected_macd = "bullish" if direction == "BUY" else "bearish"
+    if macd_direction and macd_direction not in {expected_macd, "neutral"}:
+        if analysis.regime in {MarketRegime.BREAKOUT, MarketRegime.WEAK_TREND} or (margin is not None and margin < 45):
+            blockers.append(f"MOMENTUM_CONFLICT: MACD yönü {macd_direction}, plan yönü {direction}.")
+        else:
+            warnings.append(f"MOMENTUM_WARNING: MACD yönü {macd_direction}, plan yönü {direction}.")
+
+    adx_slope = _number(technical.get("adx_slope"))
+    if analysis.regime == MarketRegime.BREAKOUT and adx_slope is not None and adx_slope < -0.5:
+        blockers.append(f"BREAKOUT_FADING: kırılım rejiminde ADX eğimi {adx_slope:+.2f}/mum.")
+
+    metrics = {
+        "applicable": True,
+        "direction": direction,
+        "confidence": analysis.confidence,
+        "dominant_weight": dominant,
+        "opposing_weight": opposing,
+        "trend_margin": margin,
+        "alignment_score": alignment,
+        "bollinger_position": bb_position,
+        "rsi": rsi_value,
+        "stop_atr": stop_atr,
+        "minimum_stop_atr": minimum_stop_atr,
+        "regime": analysis.regime.value,
+    }
+    return SignalSafetyAssessment(not blockers, tuple(blockers), tuple(warnings), metrics)
+
+
+def assess_live_execution(
+    analysis: MarketAnalysis,
+    execution: ExecutionQuality,
+    *,
+    now: datetime | None = None,
+) -> LiveExecutionAssessment:
+    """Validate an IG bid/ask quote against the unchanged plan immediately before alerting."""
+    now = (now or datetime.now(UTC)).astimezone(UTC)
+    idea = analysis.trade_idea
+    if analysis.decision not in {Decision.BUY, Decision.SELL} or idea is None:
+        return LiveExecutionAssessment(False, ("NOT_ACTIONABLE: işlem planı mevcut değil.",), None, None, None, None, {})
+
+    blockers: list[str] = []
+    provider = str(execution.provider or "")
+    source = str(execution.reference_price_source or "")
+    if "ig" not in provider.casefold() and "ig" not in source.casefold():
+        blockers.append("IG_QUOTE_REQUIRED: son fiyat IG kaynağından gelmedi.")
+    if execution.delayed_price is None:
+        blockers.append("IG_DELAY_STATUS_UNKNOWN: IG fiyatının gecikmesiz olduğu doğrulanamadı.")
+    elif execution.delayed_price is True:
+        blockers.append("IG_DELAYED_PRICE: IG fiyatı gecikmeli olarak işaretlenmiş.")
+    if execution.market_open is not True:
+        blockers.append("IG_MARKET_NOT_EXECUTABLE: IG yeni giriş durumunu açık olarak doğrulamadı.")
+    if not execution.data_is_fresh:
+        blockers.append("IG_QUOTE_STALE: IG yürütme verisi güncel değil.")
+    if execution.spread_is_acceptable is not True:
+        blockers.append("IG_SPREAD_UNACCEPTABLE: güncel IG spreadi sınırı geçiyor veya doğrulanamadı.")
+
+    bid = _number(execution.bid)
+    ask = _number(execution.ask)
+    if bid is None or ask is None or bid <= 0 or ask < bid:
+        blockers.append("IG_BID_ASK_UNAVAILABLE: geçerli bid/ask çifti yok.")
+    fill = ask if analysis.decision == Decision.BUY else bid
+
+    quote_age = None
+    if execution.quote_timestamp is None:
+        blockers.append("IG_QUOTE_TIME_UNAVAILABLE: IG fiyat zamanı doğrulanamadı.")
+    else:
+        quote_time = execution.quote_timestamp.astimezone(UTC)
+        quote_age = max(0.0, (now - quote_time).total_seconds())
+        maximum_age = _env_float(
+            "IG_LIVE_STREAM_MAX_AGE_SEC" if provider.casefold() == "ig_stream" else "IG_LIVE_REST_MAX_AGE_SEC",
+            15.0 if provider.casefold() == "ig_stream" else 90.0,
+        )
+        if quote_age > maximum_age:
+            blockers.append(f"IG_QUOTE_STALE: fiyat yaşı {quote_age:.1f} sn; sınır {maximum_age:.1f} sn.")
+
+    actual_rr = None
+    spread_to_stop = None
+    stop_distance = None
+    if fill is not None:
+        if not idea.entry_low <= fill <= idea.entry_high:
+            blockers.append(
+                f"ENTRY_ZONE_MISSED: IG işlem fiyatı {fill:g}, giriş bandı {idea.entry_low:g}–{idea.entry_high:g} dışında."
+            )
+        stop_distance = abs(fill - idea.invalidation)
+        reward = (
+            float(idea.targets[0]) - fill
+            if analysis.decision == Decision.BUY else fill - float(idea.targets[0])
+        )
+        stop_is_valid = (
+            idea.invalidation < fill
+            if analysis.decision == Decision.BUY else idea.invalidation > fill
+        )
+        if not stop_is_valid or stop_distance <= 0 or reward <= 0:
+            blockers.append("LIVE_LEVELS_INVALID: IG fiyatına göre SL/TP yönü geçersiz.")
+        else:
+            actual_rr = reward / stop_distance
+            minimum_rr = _number(getattr(analysis.trade_plan_validation, "minimum_rr", None)) or 1.5
+            if actual_rr < minimum_rr:
+                blockers.append(f"LIVE_RR_TOO_LOW: IG fiyatıyla RR {actual_rr:.2f}; minimum {minimum_rr:.2f}.")
+            spread = _number(execution.spread)
+            if spread is not None and stop_distance > 0:
+                spread_to_stop = spread / stop_distance
+                maximum_ratio = _env_float("IG_MAX_SPREAD_TO_STOP_RATIO", 0.12)
+                if spread_to_stop > maximum_ratio:
+                    blockers.append(
+                        f"IG_SPREAD_RISK: spread stop mesafesinin %{spread_to_stop * 100:.1f}'i; sınır %{maximum_ratio * 100:.1f}."
+                    )
+
+    details = {
+        "provider": provider or "unknown",
+        "source": source or "unknown",
+        "bid": bid,
+        "ask": ask,
+        "fill_price": fill,
+        "spread": execution.spread,
+        "spread_bps": execution.spread_bps,
+        "quote_timestamp": execution.quote_timestamp.isoformat() if execution.quote_timestamp else None,
+        "quote_age_seconds": round(quote_age, 3) if quote_age is not None else None,
+        "actual_rr": round(actual_rr, 4) if actual_rr is not None else None,
+        "spread_to_stop": round(spread_to_stop, 4) if spread_to_stop is not None else None,
+        "dealing_flag": execution.dealing_flag,
+        "delayed_price": execution.delayed_price,
+    }
+    return LiveExecutionAssessment(
+        not blockers, tuple(blockers), fill, actual_rr, quote_age, spread_to_stop, details,
+    )
+
+
+def _minimum_stop_atr(asset_class: AssetClass) -> float:
+    defaults = {
+        AssetClass.FOREX: 1.00,
+        AssetClass.INDEX: 1.00,
+        AssetClass.METAL: 1.10,
+        AssetClass.ENERGY: 1.10,
+        AssetClass.CRYPTO: 1.20,
+    }
+    name = f"STRICT_MIN_STOP_ATR_{asset_class.value.upper()}"
+    return _env_float(name, defaults[asset_class])
+
+
+def _opposing_zone(analysis: MarketAnalysis) -> str | None:
+    idea = analysis.trade_idea
+    if idea is None:
+        return None
+    price = idea.reference_price if idea.reference_price is not None else (idea.entry_low + idea.entry_high) / 2.0
+    opposing = {"resistance", "supply"} if analysis.decision == Decision.BUY else {"support", "demand"}
+    for zone in analysis.zones:
+        kind = str(getattr(zone, "kind", "")).casefold()
+        if kind in opposing and float(zone.lower) <= price <= float(zone.upper):
+            return f"{getattr(zone, 'timeframe', 'HTF')} {kind}"
+    return None
+
+
+def _indicator(indicators: Sequence[object], name: str) -> Mapping[str, object]:
+    for item in indicators:
+        if isinstance(item, Mapping) and str(item.get("name")) == name:
+            return item
+    return {}
+
+
+def _enum_value(value: object) -> str:
+    if isinstance(value, Enum):
+        return str(value.value).casefold()
+    return str(value or "").casefold()
+
+
+def _number(value: object) -> float | None:
+    try:
+        result = float(value)
+    except (TypeError, ValueError):
+        return None
+    return result if isfinite(result) else None
+
+
+def _env_float(name: str, default: float) -> float:
+    try:
+        return float(os.getenv(name, str(default)))
+    except ValueError:
+        return default

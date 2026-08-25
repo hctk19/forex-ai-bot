@@ -36,12 +36,39 @@ IG_BASE_URLS: Mapping[str, str] = {
     "LIVE": "https://api.ig.com/gateway/deal",
 }
 
+_IG_FOREX_SYMBOLS = (
+    "EUR/USD", "GBP/USD", "USD/JPY", "USD/CHF", "USD/CAD", "AUD/USD", "NZD/USD",
+    "EUR/JPY", "GBP/JPY", "AUD/JPY", "NZD/JPY", "CAD/JPY", "CHF/JPY",
+    "EUR/GBP", "EUR/AUD", "EUR/CAD", "EUR/CHF", "EUR/NZD",
+    "GBP/AUD", "GBP/CAD", "GBP/CHF", "GBP/NZD", "AUD/CAD", "AUD/CHF",
+    "AUD/NZD", "NZD/CAD", "NZD/CHF", "CAD/CHF", "USD/NOK", "USD/SEK", "EUR/SEK",
+)
+
+_IG_STREAM_SYMBOLS = ("XAU/USD", "XAG/USD", "WTI", "BRENT", "NATGAS")
+
 IG_MT5_SYMBOLS: Mapping[str, str] = {
+    **{symbol: symbol.replace("/", "") for symbol in _IG_FOREX_SYMBOLS},
+    "GER40": "GER40", "US30": "US30", "NAS100": "NAS100", "SPX500": "SPX500",
+    "UK100": "UK100", "JPN225": "JPN225", "FRA40": "FRA40", "EU50": "EU50",
+    "AUS200": "AUS200", "HK50": "HK50", "BTC/USD": "BTCUSD", "ETH/USD": "ETHUSD",
     "XAU/USD": "XAUUSD", "XAG/USD": "XAGUSD", "WTI": "USOIL",
     "BRENT": "UKOIL", "NATGAS": "NATGAS",
 }
 
 IG_SEARCH_ALIASES: Mapping[str, tuple[str, ...]] = {
+    **{symbol: (symbol, symbol.replace("/", "")) for symbol in _IG_FOREX_SYMBOLS},
+    "GER40": ("Germany 40", "DAX"),
+    "US30": ("Wall Street", "US 30"),
+    "NAS100": ("US Tech 100", "Nasdaq 100"),
+    "SPX500": ("US 500", "S&P 500"),
+    "UK100": ("FTSE 100", "UK 100"),
+    "JPN225": ("Japan 225", "Nikkei 225"),
+    "FRA40": ("France 40", "CAC 40"),
+    "EU50": ("EU Stocks 50", "Euro Stoxx 50"),
+    "AUS200": ("Australia 200", "ASX 200"),
+    "HK50": ("Hong Kong HS50", "Hong Kong 50"),
+    "BTC/USD": ("Bitcoin", "BTC/USD"),
+    "ETH/USD": ("Ether", "Ethereum", "ETH/USD"),
     "XAU/USD": ("Spot Gold", "Gold"),
     "XAG/USD": ("Spot Silver", "Silver"),
     "WTI": ("US Oil", "Oil - US Crude", "US Crude"),
@@ -248,7 +275,10 @@ class IGMarketDataProvider:
                 self._auth_failure_reason or "AUTHENTICATION_FAILED", suffix,
             )
         if authenticated:
-            for symbol in IG_SEARCH_ALIASES:
+            # Only the five configured commodity streams are pre-discovered.
+            # Every other instrument is discovered lazily if and only if it
+            # survives the deterministic gates and needs a final IG quote.
+            for symbol in _IG_STREAM_SYMBOLS:
                 try:
                     self.discover_market(symbol)
                 except IGRateLimited:
@@ -738,6 +768,8 @@ class IGMarketDataProvider:
                 "IG streaming canlı bid/ask orta fiyatı", bid, ask, spread_bps,
                 "ig_stream", spread, stream_quote["timestamp"], None,
                 bool(stream_quote.get("new_entry_allowed")),
+                bool(stream_quote.get("delayed_price")),
+                str(stream_quote.get("dealing_flag") or "UNKNOWN"),
             )
         if not allow_http:
             return self._canonical_m5_execution(snapshot.symbol, now=now) or _candle_execution(
@@ -759,7 +791,10 @@ class IGMarketDataProvider:
                 category=category, error_code=failure,
             )
         try:
-            payload = self._request("GET", f"/markets/{quote(market.ig_epic, safe='')}", version="3")
+            # Version 4 exposes delayTime and an unambiguous UTC epoch in the
+            # market snapshot.  Those fields are mandatory for the final
+            # fail-closed execution gate.
+            payload = self._request("GET", f"/markets/{quote(market.ig_epic, safe='')}", version="4")
         except IGUnavailable as exc:
             if exc.category == "IG_MARKET_CLOSED":
                 return _market_closed_execution(snapshot, fresh, "IG")
@@ -790,14 +825,27 @@ class IGMarketDataProvider:
         if not spread_ok:
             notes.append(f"Güncel spread {spread_bps:.2f} bps ve {maximum:.2f} bps sınırını aşıyor.")
         quote_timestamp = _quote_timestamp(snap)
+        instrument = payload.get("instrument") if isinstance(payload.get("instrument"), Mapping) else {}
+        delay_time = _number(snap.get("delayTime"))
+        if delay_time is None:
+            # Compatibility with a small number of older/mock adapters; the
+            # official v4 field is snapshot.delayTime.
+            delay_time = _number(instrument.get("delayTime"))
+        delayed_price = None if delay_time is None else delay_time > 0
         score = min(100, round(60 + (20 if fresh else 0) + (20 if spread_ok else 0)))
         LOG.info(
             "IG_QUOTE | symbol=%s | bid=%s | ask=%s | midpoint=%s | status=SUCCESS",
             snapshot.symbol, bid, ask, midpoint,
         )
+        market_open = market_status in {"TRADEABLE", "DEAL_NO_EDIT"}
+        if not market_open:
+            notes.append(
+                f"IG piyasa durumu {market_status or 'UNKNOWN'}; yeni giriş doğrulanamadı."
+            )
         return ExecutionQuality(
             score, spread_ok, fresh, tuple(notes), midpoint, "IG canlı bid/ask orta fiyatı",
-            bid, ask, spread_bps, "IG", spread, quote_timestamp, None, True,
+            bid, ask, spread_bps, "IG", spread, quote_timestamp, None, market_open,
+            delayed_price, market_status or "UNKNOWN",
         )
 
     def _canonical_m5_execution(
@@ -865,7 +913,7 @@ class IGMarketDataProvider:
 
     def canonical_warmup_status(self):
         target = _env_int("IG_COMMODITY_BOOTSTRAP_POINTS_PER_TF", 260)
-        symbols = tuple(IG_SEARCH_ALIASES)
+        symbols = _IG_STREAM_SYMBOLS
         timeframes = tuple(self._SOURCE)
         all_coverage = self.candle_store.coverage(
             symbols, timeframes, sources=IG_CANONICAL_SOURCES,
@@ -1094,9 +1142,15 @@ def _select_market(symbol: str, alias: str, markets: object) -> Mapping[str, obj
             continue
         name = str(item["instrumentName"]).casefold()
         instrument_type = str(item.get("instrumentType", "")).upper()
-        if instrument_type and "COMMOD" not in instrument_type:
+        if not _instrument_type_matches(symbol, instrument_type):
             continue
+        expiry = str(item.get("expiry") or "").upper()
         score = sum(word in name for word in alias_words) * 10
+        score += 20 if expiry in {"", "-", "DFB"} else 0
+        score -= 50 if any(
+            marker in instrument_type
+            for marker in ("OPT_", "BINARY", "SPRINT", "BUNGEE", "KNOCKOUT")
+        ) else 0
         if symbol == "WTI" and not any(word in name for word in ("oil", "crude", "wti")):
             continue
         if symbol == "BRENT" and "brent" not in name and "uk oil" not in name:
@@ -1106,6 +1160,24 @@ def _select_market(symbol: str, alias: str, markets: object) -> Mapping[str, obj
         if best is None or score > best[0]:
             best = (score, item)
     return best[1] if best else None
+
+
+def _instrument_type_matches(symbol: str, instrument_type: str) -> bool:
+    """Reject similarly named options/shares before caching an IG EPIC."""
+    if any(
+        marker in instrument_type
+        for marker in ("OPT_", "BINARY", "SPRINT", "BUNGEE", "KNOCKOUT")
+    ):
+        return False
+    if symbol in {"XAU/USD", "XAG/USD", "WTI", "BRENT", "NATGAS"}:
+        return not instrument_type or "COMMOD" in instrument_type
+    if symbol in _IG_FOREX_SYMBOLS:
+        return not instrument_type or any(marker in instrument_type for marker in ("CURRENC", "FX"))
+    if symbol in {"BTC/USD", "ETH/USD"}:
+        # IG's official instrument enum categorizes spot crypto under the
+        # currencies family on accounts where a CRYPTO label is not exposed.
+        return not instrument_type or any(marker in instrument_type for marker in ("CRYPTO", "CURRENC"))
+    return not instrument_type or "INDIC" in instrument_type
 
 
 def _source_limit(timeframe: Timeframe, limit: int) -> int:
@@ -1204,6 +1276,8 @@ def _parse_timestamp(value: object) -> datetime | None:
 def _quote_timestamp(snapshot: Mapping[str, object]) -> datetime | None:
     epoch = _number(snapshot.get("updateTimestampUTC"))
     if epoch is not None:
+        if epoch > 10_000_000_000:
+            epoch /= 1000.0
         return datetime.fromtimestamp(epoch, tz=UTC)
     return _parse_timestamp(snapshot.get("updateTimeUTC"))
 

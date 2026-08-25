@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from dataclasses import asdict
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from contextlib import closing
 from uuid import uuid4
@@ -209,9 +209,13 @@ class AnalysisMemory:
             if not connection.execute("SELECT 1 FROM analyses WHERE id=?", (analysis_id,)).fetchone():
                 raise ValueError(f"Unknown analysis id: {analysis_id}")
             connection.execute(
-                """INSERT INTO signal_snapshots(analysis_id,horizon,price,max_favorable_excursion,max_adverse_excursion,tp1_hit,tp2_hit,sl_hit,outcome)
-                VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(analysis_id,horizon) DO UPDATE SET price=excluded.price,max_favorable_excursion=excluded.max_favorable_excursion,max_adverse_excursion=excluded.max_adverse_excursion,tp1_hit=excluded.tp1_hit,tp2_hit=excluded.tp2_hit,sl_hit=excluded.sl_hit,outcome=excluded.outcome""",
-                (analysis_id, horizon, price, max_favorable_excursion, max_adverse_excursion, int(tp1_hit), int(tp2_hit), int(sl_hit), outcome),
+                """INSERT INTO signal_snapshots(analysis_id,horizon,price,max_favorable_excursion,max_adverse_excursion,tp1_hit,tp2_hit,sl_hit,outcome,evaluated_at)
+                VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(analysis_id,horizon) DO UPDATE SET price=excluded.price,max_favorable_excursion=excluded.max_favorable_excursion,max_adverse_excursion=excluded.max_adverse_excursion,tp1_hit=excluded.tp1_hit,tp2_hit=excluded.tp2_hit,sl_hit=excluded.sl_hit,outcome=excluded.outcome,evaluated_at=excluded.evaluated_at""",
+                (
+                    analysis_id, horizon, price, max_favorable_excursion,
+                    max_adverse_excursion, int(tp1_hit), int(tp2_hit),
+                    int(sl_hit), outcome, datetime.now(UTC).isoformat(),
+                ),
             )
 
     def register_pending_signal(self, analysis_id: str, analysis: MarketAnalysis) -> None:
@@ -219,14 +223,22 @@ class AnalysisMemory:
         if analysis.decision.value not in {"BUY", "SELL"} or idea is None:
             raise ValueError("Only actionable analyses can be registered as pending signals.")
         targets = tuple(idea.targets)
+        live = analysis.review_context.get("live_execution", {}) if isinstance(analysis.review_context, dict) else {}
+        live = live if isinstance(live, dict) else {}
+        live_fill = _finite_number(live.get("fill_price"))
+        entry = live_fill if live_fill is not None else (idea.entry_low + idea.entry_high) / 2
+        activated_at = analysis.created_at.isoformat() if live_fill is not None else None
         with closing(sqlite3.connect(self.database_path)) as connection, connection:
             connection.execute(
                 """INSERT OR IGNORE INTO pending_signals
-                (analysis_id,symbol,decision,created_at,entry,invalidation,tp1,tp2)
-                VALUES(?,?,?,?,?,?,?,?)""",
+                (analysis_id,symbol,decision,created_at,entry,entry_low,entry_high,
+                activated_at,entry_source,invalidation,tp1,tp2)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     analysis_id, analysis.asset, analysis.decision.value, analysis.created_at.isoformat(),
-                    (idea.entry_low + idea.entry_high) / 2, idea.invalidation,
+                    entry, idea.entry_low, idea.entry_high, activated_at,
+                    "IG_LIVE_FILL" if live_fill is not None else "ENTRY_ZONE",
+                    idea.invalidation,
                     targets[0], targets[1] if len(targets) > 1 else None,
                 ),
             )
@@ -235,18 +247,23 @@ class AnalysisMemory:
         horizons = (("15m", timedelta(minutes=15)), ("1h", timedelta(hours=1)), ("4h", timedelta(hours=4)))
         with closing(sqlite3.connect(self.database_path)) as connection:
             rows = connection.execute(
-                """SELECT p.analysis_id,p.decision,p.created_at,p.entry,p.invalidation,p.tp1,p.tp2,s.horizon
+                """SELECT p.analysis_id,p.decision,p.created_at,p.entry,p.invalidation,p.tp1,p.tp2,
+                s.horizon,COALESCE(p.entry_low,p.entry),COALESCE(p.entry_high,p.entry),
+                p.activated_at,p.entry_source
                 FROM pending_signals p LEFT JOIN signal_snapshots s ON s.analysis_id=p.analysis_id
                 WHERE p.symbol=?""",
                 (symbol,),
             ).fetchall()
         grouped: dict[str, dict[str, object]] = {}
         completed: dict[str, set[str]] = {}
-        for analysis_id, decision, created_at, entry, invalidation, tp1, tp2, completed_horizon in rows:
+        for analysis_id, decision, created_at, entry, invalidation, tp1, tp2, completed_horizon, entry_low, entry_high, activated_at, entry_source in rows:
             grouped[analysis_id] = {
                 "analysis_id": analysis_id, "decision": decision,
                 "created_at": datetime.fromisoformat(created_at), "entry": entry,
                 "invalidation": invalidation, "tp1": tp1, "tp2": tp2,
+                "entry_low": entry_low, "entry_high": entry_high,
+                "activated_at": datetime.fromisoformat(activated_at) if activated_at else None,
+                "entry_source": entry_source or "ENTRY_ZONE",
             }
             if completed_horizon:
                 completed.setdefault(analysis_id, set()).add(completed_horizon)
@@ -258,6 +275,54 @@ class AnalysisMemory:
                 if horizon not in completed.get(analysis_id, set()) and now >= due_at:
                     due.append({**signal, "horizon": horizon, "due_at": due_at})
         return tuple(due)
+
+    def mark_pending_activated(
+        self, analysis_id: str, activated_at: datetime, *, entry: float | None = None,
+    ) -> None:
+        with closing(sqlite3.connect(self.database_path)) as connection, connection:
+            if entry is None:
+                connection.execute(
+                    "UPDATE pending_signals SET activated_at=? WHERE analysis_id=?",
+                    (activated_at.isoformat(), analysis_id),
+                )
+            else:
+                connection.execute(
+                    "UPDATE pending_signals SET activated_at=?,entry=? WHERE analysis_id=?",
+                    (activated_at.isoformat(), float(entry), analysis_id),
+                )
+
+    def consecutive_realized_losses(
+        self, *, limit: int = 20, now: datetime | None = None,
+        pause_hours: float | None = None,
+    ) -> int:
+        """Return the active 4h loss streak with an automatic recovery pause."""
+        now = (now or datetime.now(UTC)).astimezone(UTC)
+        if pause_hours is None:
+            try:
+                import os
+                pause_hours = float(os.getenv("LOSS_STREAK_PAUSE_HOURS", "12"))
+            except ValueError:
+                pause_hours = 12.0
+        with closing(sqlite3.connect(self.database_path)) as connection:
+            rows = connection.execute(
+                """SELECT s.outcome,COALESCE(s.evaluated_at,a.created_at)
+                FROM signal_snapshots s
+                JOIN analyses a ON a.id=s.analysis_id
+                WHERE s.horizon='4h' AND s.outcome IN ('WIN','LOSS','BREAKEVEN')
+                ORDER BY a.created_at DESC,s.rowid DESC LIMIT ?""",
+                (max(1, int(limit)),),
+            ).fetchall()
+        if rows:
+            latest = datetime.fromisoformat(rows[0][1])
+            latest = latest.replace(tzinfo=UTC) if latest.tzinfo is None else latest.astimezone(UTC)
+            if now - latest >= timedelta(hours=max(0.0, float(pause_hours))):
+                return 0
+        streak = 0
+        for outcome, _evaluated_at in rows:
+            if outcome != "LOSS":
+                break
+            streak += 1
+        return streak
 
     def confluence_statistics(self, symbol: str, regime: str) -> dict[str, float | int]:
         with closing(sqlite3.connect(self.database_path)) as connection:
@@ -374,14 +439,30 @@ class AnalysisMemory:
                     connection.execute(f"ALTER TABLE analyses ADD COLUMN {name} {column_type}")
             connection.execute(
                 """CREATE TABLE IF NOT EXISTS signal_snapshots (
-                analysis_id TEXT NOT NULL,horizon TEXT NOT NULL,price REAL NOT NULL,max_favorable_excursion REAL NOT NULL,max_adverse_excursion REAL NOT NULL,tp1_hit INTEGER NOT NULL,tp2_hit INTEGER NOT NULL,sl_hit INTEGER NOT NULL,outcome TEXT NOT NULL,PRIMARY KEY(analysis_id,horizon),FOREIGN KEY(analysis_id) REFERENCES analyses(id))"""
+                analysis_id TEXT NOT NULL,horizon TEXT NOT NULL,price REAL NOT NULL,max_favorable_excursion REAL NOT NULL,max_adverse_excursion REAL NOT NULL,tp1_hit INTEGER NOT NULL,tp2_hit INTEGER NOT NULL,sl_hit INTEGER NOT NULL,outcome TEXT NOT NULL,evaluated_at TEXT,PRIMARY KEY(analysis_id,horizon),FOREIGN KEY(analysis_id) REFERENCES analyses(id))"""
             )
+            snapshot_columns = {
+                row[1] for row in connection.execute("PRAGMA table_info(signal_snapshots)")
+            }
+            if "evaluated_at" not in snapshot_columns:
+                connection.execute("ALTER TABLE signal_snapshots ADD COLUMN evaluated_at TEXT")
             connection.execute(
                 """CREATE TABLE IF NOT EXISTS pending_signals (
                 analysis_id TEXT PRIMARY KEY,symbol TEXT NOT NULL,decision TEXT NOT NULL,
                 created_at TEXT NOT NULL,entry REAL NOT NULL,invalidation REAL NOT NULL,
-                tp1 REAL NOT NULL,tp2 REAL,FOREIGN KEY(analysis_id) REFERENCES analyses(id))"""
+                tp1 REAL NOT NULL,tp2 REAL,entry_low REAL,entry_high REAL,
+                activated_at TEXT,entry_source TEXT,
+                FOREIGN KEY(analysis_id) REFERENCES analyses(id))"""
             )
+            pending_columns = {
+                row[1] for row in connection.execute("PRAGMA table_info(pending_signals)")
+            }
+            for name, column_type in {
+                "entry_low": "REAL", "entry_high": "REAL",
+                "activated_at": "TEXT", "entry_source": "TEXT",
+            }.items():
+                if name not in pending_columns:
+                    connection.execute(f"ALTER TABLE pending_signals ADD COLUMN {name} {column_type}")
             connection.execute(
                 """CREATE TABLE IF NOT EXISTS trade_ai_reviews (
                 id TEXT PRIMARY KEY,analysis_id TEXT,created_at TEXT NOT NULL,
@@ -443,6 +524,14 @@ def _realized_segment(rows) -> dict[str, float | int | None]:
         "wins": wins,
         "win_rate": round(wins / count * 100, 2) if count else None,
     }
+
+
+def _finite_number(value) -> float | None:
+    try:
+        result = float(value)
+    except (TypeError, ValueError):
+        return None
+    return result if result == result and abs(result) != float("inf") else None
 
 
 def _web_columns(research) -> tuple[object, ...]:

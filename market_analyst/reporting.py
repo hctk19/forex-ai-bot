@@ -88,39 +88,57 @@ def _render_actionable_analysis(
     idea = analysis.trade_idea
     validation = analysis.trade_plan_validation
     review = analysis.ai_review
+    context = dict(analysis.review_context) if isinstance(analysis.review_context, dict) else {}
+    live = context.get("live_execution")
+    live = live if isinstance(live, dict) else {}
     profile = get_asset_profile(analysis.asset)
     unit_size, unit = instrument_distance_unit(analysis.asset, profile)
-    reference = idea.reference_price if idea.reference_price is not None else (
+    reference = live.get("fill_price") if live.get("fill_price") is not None else idea.reference_price if idea.reference_price is not None else (
         idea.entry_low + idea.entry_high
     ) / 2
-    stop_distance = (
-        validation.stop_distance if validation is not None
-        else abs(reference - idea.invalidation)
-    )
-    stop_atr = validation.stop_atr_multiple if validation is not None else (
+    stop_distance = abs(float(reference) - idea.invalidation)
+    stop_atr = (
         stop_distance / idea.setup_atr if idea.setup_atr else 0.0
     )
     ai_verdict = review.verdict.value if review is not None else "KULLANILAMADI"
     ai_confidence = review.confidence if review is not None else 0
     ai_icon = "✅" if review and review.verdict == TradeAIVerdict.APPROVE else "⚪"
+    ai_line = (
+        f"AI: {ai_icon} {ai_verdict} | %{ai_confidence}"
+        if review is not None else "AI: KAPALI | Deterministik sıkı mod"
+    )
     lines = [
         headline,
         f"Güven: %{analysis.confidence} | Kalite: {analysis.setup_quality.value} | "
         f"Rejim: {_regime_label(analysis.regime.value)}",
-        f"AI: {ai_icon} {ai_verdict} | %{ai_confidence}",
+        ai_line,
         "",
         f"Giriş: {_price(idea.entry_low, precision)} – {_price(idea.entry_high, precision)}",
-        f"Referans: {_price(reference, precision)} | {idea.reference_price_source}",
+        f"Referans: {_price(float(reference), precision)} | "
+        f"{'IG canlı işlem fiyatı' if live else idea.reference_price_source}",
         f"SL: {_price(idea.invalidation, precision)} | "
         f"{stop_distance / unit_size:.1f} {unit} | {stop_atr:.2f} ATR",
         "",
     ]
+    if live:
+        quote_age = live.get("quote_age_seconds")
+        lines.extend([
+            f"IG anlık: Bid {_price(float(live['bid']), precision)} | "
+            f"Ask {_price(float(live['ask']), precision)}",
+            f"İşlem fiyatı: {_price(float(reference), precision)} | "
+            f"{analysis.decision.value}={'Ask' if analysis.decision == Decision.BUY else 'Bid'} | "
+            f"fiyat yaşı {float(quote_age):.1f} sn",
+            f"IG spread: {float(live.get('spread') or 0) / unit_size:.1f} {unit}",
+            "",
+        ])
     if idea.target_details:
         targets = idea.target_details[:3]
         for index, target in enumerate(targets, 1):
+            distance = abs(target.target_price - float(reference))
+            rr = distance / stop_distance if stop_distance else 0.0
             lines.append(
                 f"TP{index}: {_price(target.target_price, precision)} | "
-                f"{target.distance / unit_size:.1f} {unit} | RR {target.rr:.2f}"
+                f"{distance / unit_size:.1f} {unit} | RR {rr:.2f}"
             )
     else:
         risk = stop_distance
@@ -137,10 +155,16 @@ def _render_actionable_analysis(
             "", f"NEDEN {_decision_label(analysis.decision)}?",
             *(f"• {item}" for item in reasons),
         ])
-    lines.extend([
-        "", "🤖 AI KISA YORUM",
-        _short_ai_comment(review),
-    ])
+    if review is not None:
+        lines.extend([
+            "", "🤖 AI KISA YORUM",
+            _short_ai_comment(review),
+        ])
+    else:
+        lines.extend([
+            "", "🛡️ SON GÜVENLİK KONTROLÜ",
+            "OpenAI çağrısı yapılmadı. Sinyal; sıkı trend/uzama/stop kontrolleri ve son IG bid/ask yürütme kapısından geçti.",
+        ])
     return "\n".join(lines)
 
 

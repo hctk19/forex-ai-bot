@@ -45,6 +45,7 @@ from .contextual_evidence import assess_session
 from .trade_ai import OpenAITradeReviewer
 from .web_research import OpenAITradeWebResearcher
 from .execution_distance import EXECUTION_DISTANCE_CODE, instrument_distance_unit
+from .signal_safety import assess_live_execution, assess_signal_safety
 
 LOG = logging.getLogger("market_analyst")
 _DEFAULT_INTERPRETER = object()
@@ -57,7 +58,7 @@ _CANDIDATE_BLOCKERS = (
     "EXECUTION_GATE", "PRICE_ACTION_CONTRADICTION",
     "CORRELATION_CONTRADICTION", "MANIPULATION_REGIME",
     "CONFIRMATION_MISSING", "CONFIRMATION_DATA_UNAVAILABLE", "REGIME_GATE",
-    "MACRO_NEWS_CONFLICT", "EXECUTION_DISTANCE", "OTHER",
+    "MACRO_NEWS_CONFLICT", "EXECUTION_DISTANCE", "SAFETY_GUARD", "OTHER",
 )
 _FUNNEL_GATE_FIELDS = (
     "volatility", "execution", "trend", "structure", "price_action",
@@ -136,6 +137,8 @@ def _empty_scan_counts() -> dict[str, int]:
         "DATA_UNAVAILABLE": 0, "COLD": 0, "COOLDOWN": 0, "ERROR": 0,
         "AI_REJECTED": 0, "AI_NO_OPINION": 0, "AI_REVIEW_UNAVAILABLE": 0,
         "WEB_RESEARCH_UNAVAILABLE": 0, "AI_REVIEW_BUDGET_NOT_SELECTED": 0,
+        "SETUP_WATCH": 0, "LIVE_EXECUTION_BLOCKED": 0,
+        "LOSS_STREAK_BLOCKED": 0,
     }
 
 
@@ -233,15 +236,42 @@ def _scan_once_impl(
     quality_counts = {"A+": 0, "A": 0, "B": 0}
     candidate_blockers = {name: 0 for name in _CANDIDATE_BLOCKERS}
     unavailable_causes: dict[str, str] = {}
-    interpreter = OpenAISemanticInterpreter(gateway=openai_gateway) if semantic_interpreter is _DEFAULT_INTERPRETER else semantic_interpreter
-    reviewer = OpenAITradeReviewer(database_path, gateway=openai_gateway) if trade_reviewer is _DEFAULT_TRADE_REVIEWER else trade_reviewer
+    explicit_ai_component = any(item is not marker for item, marker in (
+        (semantic_interpreter, _DEFAULT_INTERPRETER),
+        (trade_reviewer, _DEFAULT_TRADE_REVIEWER),
+        (web_researcher, _DEFAULT_WEB_RESEARCHER),
+    ))
+    openai_enabled = (
+        os.getenv("OPENAI_FEATURES_ENABLED", "false").strip().lower() == "true"
+        or explicit_ai_component
+    )
+    interpreter = (
+        OpenAISemanticInterpreter(gateway=openai_gateway)
+        if semantic_interpreter is _DEFAULT_INTERPRETER and openai_enabled
+        else None if semantic_interpreter is _DEFAULT_INTERPRETER else semantic_interpreter
+    )
+    reviewer = (
+        OpenAITradeReviewer(database_path, gateway=openai_gateway)
+        if trade_reviewer is _DEFAULT_TRADE_REVIEWER and openai_enabled
+        else None if trade_reviewer is _DEFAULT_TRADE_REVIEWER else trade_reviewer
+    )
     researcher = (
         OpenAITradeWebResearcher(database_path, gateway=openai_gateway)
-        if web_researcher is _DEFAULT_WEB_RESEARCHER and trade_reviewer is _DEFAULT_TRADE_REVIEWER
+        if openai_enabled and web_researcher is _DEFAULT_WEB_RESEARCHER and trade_reviewer is _DEFAULT_TRADE_REVIEWER
         else None if web_researcher is _DEFAULT_WEB_RESEARCHER else web_researcher
     )
-    ai_required = os.getenv("AI_TRADE_REVIEW_REQUIRED", "true").lower() == "true"
-    web_required = os.getenv("AI_WEB_RESEARCH_REQUIRED", "true").lower() == "true"
+    ai_required = openai_enabled and os.getenv("AI_TRADE_REVIEW_REQUIRED", "true").lower() == "true"
+    web_required = openai_enabled and os.getenv("AI_WEB_RESEARCH_REQUIRED", "true").lower() == "true"
+    LOG.info(
+        "OPENAI_RUNTIME_MODE | enabled=%s | mode=%s | default_components=%s",
+        str(openai_enabled).lower(),
+        "OPENAI_REVIEW" if openai_enabled else "DETERMINISTIC_STRICT",
+        str(not explicit_ai_component).lower(),
+    )
+    strict_safety_required = (
+        isinstance(provider, HybridMarketDataProvider)
+        or os.getenv("STRICT_SIGNAL_SAFETY_REQUIRED", "false").lower() == "true"
+    )
     global_assets = tuple(profile.symbol for profile in profiles) + ("DXY", "US10Y", "VIX")
     semantic_batch = PersistentSemanticNewsCache(
         semantic_cache_path or database_path, interpreter, global_assets,
@@ -306,6 +336,27 @@ def _scan_once_impl(
                 analysis = _apply_data_freshness_gate(
                     analysis, profile, provider, snapshot, now, freshness,
                 )
+            safety = assess_signal_safety(analysis) if strict_safety_required else None
+            if analysis.decision in {Decision.BUY, Decision.SELL} and safety is not None:
+                safety_context = dict(analysis.review_context)
+                safety_context["signal_safety"] = {
+                    "passed": safety.passed,
+                    "blockers": tuple(safety.blockers),
+                    "warnings": tuple(safety.warnings),
+                    "metrics": dict(safety.metrics),
+                }
+                analysis = replace(analysis, review_context=safety_context)
+                LOG.info(
+                    "SIGNAL_SAFETY_GATE | symbol=%s | direction=%s | result=%s | "
+                    "blockers=%s | warnings=%s",
+                    profile.symbol, analysis.decision.value,
+                    "PASS" if safety.passed else "SETUP_WATCH",
+                    ",".join(item.split(":", 1)[0] for item in safety.blockers) or "none",
+                    ",".join(item.split(":", 1)[0] for item in safety.warnings) or "none",
+                )
+                if not safety.passed:
+                    counts["SETUP_WATCH"] += 1
+                    analysis = _safety_watch(analysis, safety.blockers)
             trend_path = _trend_path_diagnostic(analysis, raw_direction)
             if trend_path is not None:
                 LOG.info(
@@ -411,6 +462,7 @@ def _scan_once_impl(
                     analysis,
                     diagnostic["blocked_at"] if diagnostic is not None else None,
                 ),
+                "snapshot": snapshot,
             })
         except MarketDataUnavailable as exc:
             counts["DATA_UNAVAILABLE"] += 1
@@ -433,7 +485,12 @@ def _scan_once_impl(
         pending_analyses, reviewer=reviewer, researcher=researcher,
         ai_required=ai_required, web_required=web_required,
         memory=memory, cooldown=cooldown, counts=counts,
-        quality_counts=quality_counts,
+        quality_counts=quality_counts, provider=provider,
+        ai_enabled=openai_enabled,
+        live_execution_required=(
+            isinstance(provider, HybridMarketDataProvider)
+            and os.getenv("IG_LIVE_EXECUTION_REQUIRED", "true").lower() == "true"
+        ),
     )
     _log_signal_funnel(pending_analyses, candidate_blockers, quality_counts)
     _log_signal_starvation_audit(pending_analyses, candidate_blockers)
@@ -521,14 +578,30 @@ def _scan_once_impl(
 
 def _finalize_pending_analyses(
     pending, *, reviewer, researcher, ai_required: bool, web_required: bool,
-    memory, cooldown, counts, quality_counts,
+    memory, cooldown, counts, quality_counts, provider=None,
+    ai_enabled: bool = True, live_execution_required: bool = False,
 ) -> dict[str, int]:
-    """Select at most one deterministic A/A+ candidate for costly AI stages."""
+    """Finalize strict candidates; OpenAI is optional, IG execution is not."""
     candidates = [
         item for item in pending
         if item["analysis"].decision in {Decision.BUY, Decision.SELL}
         and item["analysis"].setup_quality in {SetupQuality.A, SetupQuality.A_PLUS}
     ]
+    max_losses = max(1, int(os.getenv("MAX_CONSECUTIVE_LOSSES", "3")))
+    loss_streak = (
+        int(memory.consecutive_realized_losses())
+        if hasattr(memory, "consecutive_realized_losses") else 0
+    )
+    streak_blocked = (
+        os.getenv("LOSS_STREAK_PROTECTION_ENABLED", "true").lower() == "true"
+        and loss_streak >= max_losses
+    )
+    if streak_blocked:
+        LOG.warning(
+            "LOSS_STREAK_GUARD | consecutive_losses=%s | limit=%s | "
+            "action=SETUP_WATCH_ONLY",
+            loss_streak, max_losses,
+        )
     cooldown_blocked: dict[int, object] = {}
     eligible_candidates = []
     for item in candidates:
@@ -543,13 +616,15 @@ def _finalize_pending_analyses(
             item["profile"].symbol, item["analysis"].decision.value,
             getattr(status, "remaining_seconds", 0),
         )
-    selected = _select_ai_review_candidate(eligible_candidates)
+    selected = _select_ai_review_candidate(eligible_candidates) if ai_enabled and not streak_blocked else None
     pipeline = {
         "deterministic_actionable": len(candidates), "ai_selected": int(selected is not None),
+        "deterministic_strict": 0,
         "web_passed": 0, "trade_ai_approved": 0,
         "telegram_attempted": 0, "telegram_sent": 0, "telegram_failed": 0,
         "cooldown_pre_ai_skips": len(cooldown_blocked),
         "web_budget_blocks": 0, "trade_ai_budget_blocks": 0,
+        "live_execution_blocks": 0, "loss_streak_blocks": 0,
     }
     for item in pending:
         profile = item["profile"]
@@ -560,10 +635,15 @@ def _finalize_pending_analyses(
         review = None
         review_persisted = False
         try:
-            if id(item) in cooldown_blocked:
+            if item in candidates and streak_blocked:
+                counts["LOSS_STREAK_BLOCKED"] += 1
+                counts["SETUP_WATCH"] += 1
+                pipeline["loss_streak_blocks"] += 1
+                analysis = _loss_streak_watch(analysis, loss_streak, max_losses)
+            elif id(item) in cooldown_blocked:
                 counts["COOLDOWN"] += 1
                 analysis = _cooldown_wait(analysis)
-            elif item in candidates and item is not selected:
+            elif ai_enabled and item in candidates and item is not selected:
                 counts["AI_REVIEW_BUDGET_NOT_SELECTED"] += 1
                 analysis = _ai_review_wait(analysis, "AI_REVIEW_BUDGET_NOT_SELECTED")
             elif item is selected:
@@ -619,6 +699,52 @@ def _finalize_pending_analyses(
                         )
                         review_persisted = True
                         analysis = _ai_review_wait(analysis, block_code)
+            elif not ai_enabled and item in candidates:
+                pipeline["deterministic_strict"] += 1
+                context = dict(analysis.review_context)
+                context["ai_mode"] = "DETERMINISTIC_STRICT"
+                analysis = replace(analysis, review_context=context)
+
+            if analysis.decision in {Decision.BUY, Decision.SELL}:
+                context = dict(analysis.review_context)
+                context.setdefault("ai_mode", "OPENAI_REVIEW" if ai_enabled else "DETERMINISTIC_STRICT")
+                analysis = replace(analysis, review_context=context)
+                if live_execution_required:
+                    try:
+                        live_quality = provider.final_execution_quality(item["snapshot"])
+                        live = assess_live_execution(analysis, live_quality, now=datetime.now(UTC))
+                    except Exception as exc:
+                        live = None
+                        live_error = f"IG_LIVE_QUOTE_ERROR: {type(exc).__name__}"
+                        LOG.warning(
+                            "IG_LIVE_EXECUTION_GATE | symbol=%s | result=SETUP_WATCH | reason=%s",
+                            profile.symbol, live_error,
+                        )
+                        counts["LIVE_EXECUTION_BLOCKED"] += 1
+                        counts["SETUP_WATCH"] += 1
+                        pipeline["live_execution_blocks"] += 1
+                        analysis = _live_execution_watch(analysis, (live_error,))
+                    if live is not None:
+                        LOG.info(
+                            "IG_LIVE_EXECUTION_GATE | symbol=%s | direction=%s | result=%s | "
+                            "fill=%s | rr=%s | quote_age_seconds=%s | spread_to_stop=%s | blockers=%s",
+                            profile.symbol, analysis.decision.value,
+                            "PASS" if live.passed else "SETUP_WATCH",
+                            live.fill_price if live.fill_price is not None else "unknown",
+                            f"{live.actual_rr:.2f}" if live.actual_rr is not None else "unknown",
+                            f"{live.quote_age_seconds:.2f}" if live.quote_age_seconds is not None else "unknown",
+                            f"{live.spread_to_stop:.4f}" if live.spread_to_stop is not None else "unknown",
+                            ",".join(item.split(":", 1)[0] for item in live.blockers) or "none",
+                        )
+                        if not live.passed:
+                            counts["LIVE_EXECUTION_BLOCKED"] += 1
+                            counts["SETUP_WATCH"] += 1
+                            pipeline["live_execution_blocks"] += 1
+                            analysis = _live_execution_watch(analysis, live.blockers)
+                        else:
+                            context = dict(analysis.review_context)
+                            context["live_execution"] = dict(live.details)
+                            analysis = replace(analysis, review_context=context)
             quality_counts[analysis.setup_quality.value] += 1
             counts[analysis.decision.value] += 1
             LOG.info(json.dumps({
@@ -627,6 +753,10 @@ def _finalize_pending_analyses(
                 "news_macro": news_macro.narrative,
             }))
             if analysis.decision.value not in {"BUY", "SELL"}:
+                if reviewed_candidate is not None and review is not None and not review_persisted:
+                    memory.record_ai_review(
+                        reviewed_candidate, review, final_decision="WAIT",
+                    )
                 continue
             pipeline["trade_ai_approved"] += 1
             cooldown_status = cooldown.status(profile.symbol, now=now)
@@ -695,15 +825,20 @@ def _finalize_pending_analyses(
             counts["ERROR"] += 1
             LOG.exception("scan_finalize_error symbol=%s error=%s", profile.symbol, exc)
     LOG.info(
-        "SIGNAL_PIPELINE | deterministic_actionable=%s | ai_selected=%s | "
+        "SIGNAL_PIPELINE | mode=%s | deterministic_actionable=%s | "
+        "deterministic_strict=%s | ai_selected=%s | "
         "web_passed=%s | trade_ai_approved=%s | telegram_attempted=%s | "
         "telegram_sent=%s | telegram_failed=%s | cooldown_pre_ai_skips=%s | "
-        "web_budget_blocks=%s | trade_ai_budget_blocks=%s",
-        pipeline["deterministic_actionable"], pipeline["ai_selected"],
+        "web_budget_blocks=%s | trade_ai_budget_blocks=%s | "
+        "live_execution_blocks=%s | loss_streak_blocks=%s",
+        "OPENAI_REVIEW" if ai_enabled else "DETERMINISTIC_STRICT",
+        pipeline["deterministic_actionable"], pipeline["deterministic_strict"],
+        pipeline["ai_selected"],
         pipeline["web_passed"], pipeline["trade_ai_approved"],
         pipeline["telegram_attempted"], pipeline["telegram_sent"],
         pipeline["telegram_failed"], pipeline["cooldown_pre_ai_skips"],
         pipeline["web_budget_blocks"], pipeline["trade_ai_budget_blocks"],
+        pipeline["live_execution_blocks"], pipeline["loss_streak_blocks"],
     )
     return pipeline
 
@@ -1486,6 +1621,11 @@ def _candidate_blocker(analysis) -> str:
     validation = analysis.trade_plan_validation
     problems = " ".join(validation.problems).casefold() if validation else ""
     plan_reason = problems or reason
+    if any(
+        getattr(item, "category", "") == "signal_safety"
+        for item in analysis.reasons_against
+    ):
+        return "SAFETY_GUARD"
     if any(token in reason for token in ("yeterince güncel değil", "cache yaşı", "verisi mevcut değil")):
         return "FRESHNESS_GATE"
     if EXECUTION_DISTANCE_CODE.casefold() in problems:
@@ -1571,6 +1711,47 @@ def _ai_review_wait(analysis, code: str):
         "AI_REVIEW_BUDGET_NOT_SELECTED": "AI_REVIEW_BUDGET_NOT_SELECTED: Bu scan için daha güçlü A/A+ adayı seçildi; zorunlu AI kontrolü yapılmadan sinyal gönderilmedi.",
     }[code]
     evidence = AnalysisReason("ai_trade_review", reason, -100, "OpenAITradeReviewer")
+    return replace(
+        analysis, decision=Decision.WAIT, trade_idea=None,
+        summary=f"WAIT: {reason}",
+        reasons_against=tuple(analysis.reasons_against) + (evidence,),
+        waiting_conditions=tuple(analysis.waiting_conditions) + (reason,),
+        wait_severity=WaitSeverity.HARD_BLOCK,
+    )
+
+
+def _safety_watch(analysis, blockers):
+    reasons = tuple(str(item) for item in blockers)
+    reason = "SETUP_WATCH: " + " ".join(reasons)
+    evidence = AnalysisReason("signal_safety", reason, -100, "DeterministicSignalSafety")
+    return replace(
+        analysis, decision=Decision.WAIT, trade_idea=None,
+        summary=f"WAIT: {reason}",
+        reasons_against=tuple(analysis.reasons_against) + (evidence,),
+        waiting_conditions=tuple(analysis.waiting_conditions) + (reason,),
+        wait_severity=WaitSeverity.HARD_BLOCK,
+    )
+
+
+def _live_execution_watch(analysis, blockers):
+    reasons = tuple(str(item) for item in blockers)
+    reason = "SETUP_WATCH: IG son fiyat yürütme kontrolü geçilmedi. " + " ".join(reasons)
+    evidence = AnalysisReason("live_execution", reason, -100, "IGFinalExecutionGate")
+    return replace(
+        analysis, decision=Decision.WAIT, trade_idea=None,
+        summary=f"WAIT: {reason}",
+        reasons_against=tuple(analysis.reasons_against) + (evidence,),
+        waiting_conditions=tuple(analysis.waiting_conditions) + (reason,),
+        wait_severity=WaitSeverity.HARD_BLOCK,
+    )
+
+
+def _loss_streak_watch(analysis, streak: int, limit: int):
+    reason = (
+        f"SETUP_WATCH: Sonuç takibinde art arda {streak} kayıp görüldü; "
+        f"{limit} kayıp güvenlik sınırı nedeniyle yeni sinyal gönderimi durduruldu."
+    )
+    evidence = AnalysisReason("loss_streak", reason, -100, "AnalysisMemory")
     return replace(
         analysis, decision=Decision.WAIT, trade_idea=None,
         summary=f"WAIT: {reason}",
@@ -1968,36 +2149,72 @@ def _update_pending_signals(memory: AnalysisMemory, symbol: str, snapshot, now: 
         if not eligible:
             continue
         entry = float(pending["entry"])
+        entry_low = float(pending.get("entry_low", entry))
+        entry_high = float(pending.get("entry_high", entry))
         stop = float(pending["invalidation"])
         tp1 = float(pending["tp1"])
         tp2 = float(pending["tp2"]) if pending["tp2"] is not None else None
         is_buy = pending["decision"] == "BUY"
-        highest = max(candle.high for candle in eligible)
-        lowest = min(candle.low for candle in eligible)
-        if is_buy:
-            favorable = max(0.0, highest - entry)
-            adverse = max(0.0, entry - lowest)
-            tp1_hit = highest >= tp1
-            tp2_hit = tp2 is not None and highest >= tp2
-            sl_hit = lowest <= stop
-            profitable = eligible[-1].close > entry
-        else:
-            favorable = max(0.0, entry - lowest)
-            adverse = max(0.0, highest - entry)
-            tp1_hit = lowest <= tp1
-            tp2_hit = tp2 is not None and lowest <= tp2
-            sl_hit = highest >= stop
-            profitable = eligible[-1].close < entry
-        outcome = "LOSS" if sl_hit else "WIN" if tp1_hit or profitable else "BREAKEVEN" if eligible[-1].close == entry else "LOSS"
+        activated = pending.get("activated_at") is not None
+        active_candles = []
+        activation_time = pending.get("activated_at")
+        for candle in eligible:
+            # A later horizon re-reads candles from the signal creation time.
+            # Do not let price action that occurred before the real entry
+            # activation contaminate MFE/MAE or create a false TP/SL hit.
+            if activated and activation_time is not None and candle.timestamp < activation_time:
+                continue
+            if not activated and candle.high >= entry_low and candle.low <= entry_high:
+                activated = True
+                activation_time = candle.timestamp
+                if hasattr(memory, "mark_pending_activated"):
+                    memory.mark_pending_activated(
+                        str(pending["analysis_id"]), candle.timestamp, entry=entry,
+                    )
+            if activated:
+                active_candles.append(candle)
+
+        highest = max((candle.high for candle in active_candles), default=entry)
+        lowest = min((candle.low for candle in active_candles), default=entry)
+        favorable = max(0.0, highest - entry) if is_buy else max(0.0, entry - lowest)
+        adverse = max(0.0, entry - lowest) if is_buy else max(0.0, highest - entry)
+        tp1_hit = False
+        tp2_hit = False
+        sl_hit = False
+        outcome = "NOT_TRIGGERED" if not activated else "UNRESOLVED"
+        for candle in active_candles:
+            candle_tp1 = candle.high >= tp1 if is_buy else candle.low <= tp1
+            candle_tp2 = bool(tp2 is not None and (candle.high >= tp2 if is_buy else candle.low <= tp2))
+            candle_sl = candle.low <= stop if is_buy else candle.high >= stop
+            tp1_hit = tp1_hit or candle_tp1
+            tp2_hit = tp2_hit or candle_tp2
+            sl_hit = sl_hit or candle_sl
+            if candle_tp1 and candle_sl:
+                outcome = "AMBIGUOUS"
+                break
+            if candle_sl:
+                outcome = "LOSS"
+                break
+            if candle_tp1:
+                outcome = "WIN"
+                break
         memory.record_signal_snapshot(
             str(pending["analysis_id"]), str(pending["horizon"]), price=eligible[-1].close,
             max_favorable_excursion=favorable, max_adverse_excursion=adverse,
             tp1_hit=tp1_hit, tp2_hit=tp2_hit, sl_hit=sl_hit, outcome=outcome,
         )
         LOG.info(
-            "SIGNAL_SNAPSHOT | symbol=%s | horizon=%s | outcome=%s",
-            symbol, pending["horizon"], outcome,
+            "SIGNAL_SNAPSHOT | symbol=%s | horizon=%s | triggered=%s | "
+            "activation_time=%s | outcome=%s",
+            symbol, pending["horizon"], str(activated).lower(),
+            activation_time.isoformat() if activation_time is not None else "none",
+            outcome,
         )
+        if pending["horizon"] == "4h" and outcome in {"WIN", "LOSS"}:
+            risk = abs(entry - stop)
+            reward = abs(tp1 - entry)
+            r_multiple = reward / risk if outcome == "WIN" and risk > 0 else -1.0
+            memory.record_outcome(str(pending["analysis_id"]), outcome, r_multiple)
 
 
 def _decision_context(context: NewsMacroContext):
@@ -2059,19 +2276,22 @@ def _log_ai_status() -> None:
     )
     trade_model = os.getenv("OPENAI_TRADE_REVIEW_MODEL", "gpt-5")
     web_model = os.getenv("OPENAI_WEB_RESEARCH_MODEL", "gpt-5-mini")
+    features_enabled = os.getenv("OPENAI_FEATURES_ENABLED", "false").lower() == "true"
     LOG.info("NEWS_SOURCE_STATUS | configured_feeds=%s | defaults_active=%s", len(feeds), str(bool(feeds)).lower())
     LOG.info(
-        "OPENAI_STATUS | key_present=%s | news_model=%s | trade_review_enabled=%s | "
+        "OPENAI_STATUS | features_enabled=%s | mode=%s | key_present=%s | news_model=%s | trade_review_enabled=%s | "
         "trade_review_required=%s | trade_review_model=%s",
+        str(features_enabled).lower(),
+        "OPENAI_REVIEW" if features_enabled else "DETERMINISTIC_STRICT",
         str(bool(os.getenv("OPENAI_API_KEY", "").strip())).lower(), news_model,
-        str(os.getenv("AI_TRADE_REVIEW_ENABLED", "true").lower() == "true").lower(),
-        str(os.getenv("AI_TRADE_REVIEW_REQUIRED", "true").lower() == "true").lower(),
+        str(features_enabled and os.getenv("AI_TRADE_REVIEW_ENABLED", "true").lower() == "true").lower(),
+        str(features_enabled and os.getenv("AI_TRADE_REVIEW_REQUIRED", "true").lower() == "true").lower(),
         trade_model,
     )
     LOG.info(
         "WEB_RESEARCH_STATUS | enabled=%s | required=%s | for_a=%s | for_a_plus=%s | cache_seconds=%s",
-        os.getenv("AI_WEB_RESEARCH_ENABLED", "true").lower(),
-        os.getenv("AI_WEB_RESEARCH_REQUIRED", "true").lower(),
+        str(features_enabled and os.getenv("AI_WEB_RESEARCH_ENABLED", "true").lower() == "true").lower(),
+        str(features_enabled and os.getenv("AI_WEB_RESEARCH_REQUIRED", "true").lower() == "true").lower(),
         os.getenv("AI_WEB_RESEARCH_FOR_A", "true").lower(),
         os.getenv("AI_WEB_RESEARCH_FOR_A_PLUS", "true").lower(),
         os.getenv("AI_WEB_RESEARCH_CACHE_SEC", "600"),

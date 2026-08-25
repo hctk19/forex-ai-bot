@@ -102,6 +102,7 @@ class HybridMarketDataProvider:
         self._ig_historical_fallbacks = {"twelvedata": 0, "yfinance": 0}
         self._scan_id: object | None = None
         self._scan_candles: dict[tuple[str, Timeframe, int], tuple] = {}
+        self._derived_series: dict[tuple[str, Timeframe], tuple] = {}
         self._twelvedata_persistent: dict[tuple[str, Timeframe], tuple] = {}
         self._commodity_tf: dict[tuple[str, Timeframe], dict[str, object]] = {}
         self._commodity_reference: dict[str, dict[str, object]] = {}
@@ -111,6 +112,7 @@ class HybridMarketDataProvider:
         """Start a scan-scoped immutable commodity snapshot/cache."""
         self._scan_id = scan_id
         self._scan_candles = {}
+        self._derived_series = {}
         self._commodity_tf = {}
         self._commodity_reference = {}
         self._week_open_audit_logs = set()
@@ -203,7 +205,14 @@ class HybridMarketDataProvider:
         provider_symbol = self._twelvedata_symbol(symbol) if provider is self.twelve_data else symbol
         try:
             candles = tuple(provider.get_completed_candles(provider_symbol, timeframe, limit, **kwargs))
-            self._effective_sources[(symbol, timeframe)] = self._provider_label(provider)
+            effective_label = self._provider_label(provider)
+            if provider is self.yfinance and timeframe == Timeframe.M15:
+                candles, repaired = self._repair_stale_yfinance_m15(
+                    symbol, candles, limit, **kwargs,
+                )
+                if repaired:
+                    effective_label = "yfinance_m5_resampled"
+            self._effective_sources[(symbol, timeframe)] = effective_label
             self._store_scan_candles(symbol, timeframe, limit, candles, provider, kwargs)
             return candles
         except MarketDataUnavailable as exc:
@@ -948,6 +957,55 @@ class HybridMarketDataProvider:
             )
         return tuple(candles), source_timeframe
 
+    def _repair_stale_yfinance_m15(self, symbol, native, limit, **kwargs):
+        """Prefer exact M5->M15 buckets only when Yahoo's native M15 is stale."""
+        native = tuple(native)
+        now = _market_data.datetime.now(UTC)
+        expected = _expected_latest_completed_candle(symbol, Timeframe.M15, now)
+        if expected is None or native and native[-1].timestamp >= expected:
+            return native, False
+        source_limit = limit * 3 + 3
+        try:
+            source = tuple(self.yfinance.get_completed_candles(
+                symbol, Timeframe.M5, source_limit,
+                # Never reuse the much longer native-M15 cache lifetime for
+                # the repair source.  A repair is useful only when the M5
+                # family itself has been refreshed within one M5 interval.
+                minimum_refresh_seconds=min(
+                    300, max(1, int(kwargs.get("minimum_refresh_seconds") or 300)),
+                ),
+            ))
+        except MarketDataUnavailable as exc:
+            LOG.info(
+                "YF_M15_REPAIR | symbol=%s | native_latest=%s | expected=%s | "
+                "result=FAILED | reason=%s",
+                symbol, _candle_timestamp_text(native[-1]) if native else "unknown",
+                expected.isoformat(), _safe_provider_reason(exc),
+            )
+            return native, False
+        repaired = tuple(
+            resample_completed_candles(source, Timeframe.M5, Timeframe.M15)[-limit:]
+        )
+        minimum_valid = min(limit, 260) if limit >= 200 else max(1, min(limit, 2))
+        if len(repaired) < minimum_valid or repaired[-1].timestamp < expected:
+            LOG.info(
+                "YF_M15_REPAIR | symbol=%s | native_latest=%s | source_m5_latest=%s | "
+                "expected=%s | result=FAILED | reason=FRESH_CONTIGUOUS_BUCKET_UNAVAILABLE",
+                symbol, _candle_timestamp_text(native[-1]) if native else "unknown",
+                _candle_timestamp_text(source[-1]) if source else "unknown",
+                expected.isoformat(),
+            )
+            return native, False
+        self._derived_series[(symbol, Timeframe.M15)] = repaired
+        LOG.info(
+            "YF_M15_REPAIR | symbol=%s | native_latest=%s | source_m5_latest=%s | "
+            "repaired_latest=%s | expected=%s | rows=%s | result=SUCCESS",
+            symbol, _candle_timestamp_text(native[-1]) if native else "unknown",
+            _candle_timestamp_text(source[-1]), _candle_timestamp_text(repaired[-1]),
+            expected.isoformat(), len(repaired),
+        )
+        return repaired, True
+
     def _provider_resamples(self, provider, symbol, timeframe) -> bool:
         if timeframe == Timeframe.H4 and provider in {self.yfinance, self.ig}:
             return True
@@ -1012,6 +1070,24 @@ class HybridMarketDataProvider:
             metadata = {}
         metadata["primary_provider"] = self.provider_name(symbol)
         metadata["effective_provider"] = effective
+        derived = self._derived_series.get((symbol, timeframe))
+        if derived:
+            now = _market_data.datetime.now(UTC)
+            latest = derived[-1].timestamp
+            expected = _expected_latest_completed_candle(symbol, timeframe, now)
+            evaluation = evaluate_freshness(
+                latest, expected, freshness_limit_seconds,
+                _yahoo_market_is_open(symbol, now), "M5_RESAMPLE_SUCCESS", False,
+                now=now,
+            )
+            metadata.update({
+                **evaluation.metadata(),
+                "latest_candle_timestamp": latest,
+                "authoritative_data_fresh": evaluation.data_fresh,
+                "source_timeframe": Timeframe.M5,
+                "resampled": True,
+                "refresh_result": "M5_RESAMPLE_SUCCESS",
+            })
         record = self._commodity_tf.get((symbol, timeframe), {})
         persisted_ig_m5 = (
             symbol in IG_COMMODITY_ASSETS
@@ -1087,6 +1163,13 @@ class HybridMarketDataProvider:
                 except MarketDataUnavailable:
                     continue
             raise
+
+    def final_execution_quality(self, snapshot):
+        """Fetch one IG-only bid/ask snapshot for the final candidate."""
+        quality = self.ig.execution_quality(snapshot, allow_http=True)
+        quality = self._normalize_commodity_execution_quality(snapshot, quality)
+        self._record_reference(snapshot.symbol, quality)
+        return quality
 
     def _normalize_commodity_execution_quality(self, snapshot, quality):
         """Align broker quote units with the selected analytical candle family.
