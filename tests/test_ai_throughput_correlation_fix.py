@@ -262,10 +262,10 @@ def test_delivery_telemetry_normal_for_no_candidates_or_clean_success(tmp_path):
     assert memory.signal_delivery_status(now)["status"] == "NORMAL"
 
 
-def test_1200_randomized_trade_plan_outputs_match_unchanged_baseline():
+def test_1200_randomized_default_trade_plan_outputs_match_unchanged_baseline():
     source = Path(__file__).parents[1] / "market_analyst" / "trade_plan.py"
     assert hashlib.sha256(source.read_bytes()).hexdigest() == (
-        "102b4cfb715e6131491ebd692524cffe0d4d33b4d2b1e8d852fb6dbb1910b8ba"
+        "8c05daba6b1d72e6d4511fe8ba944d87ebefa6805643fa9d193418493009bc04"
     )
     rng = random.Random(20260821)
     digest = hashlib.sha256()

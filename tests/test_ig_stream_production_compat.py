@@ -339,14 +339,15 @@ def test_near_miss_reports_known_first_failed_gate_count(caplog):
 
 def test_strategy_files_match_authorized_signal_starvation_baseline():
     expected = {
-        # The authorized correlation patch changes only candidate-relative
-        # correlation calibration/audit in decision.py. Dedicated regressions
-        # prove stop/target/RR and all other hard safety behavior is unchanged.
-        "decision.py": "b819b02f11bc5a5e611e7fd6a9ddfb6401e2e066fd15af9b1f65d17d743ba6be",
+        # The authorized hybrid-target patch changes only the explicit M5
+        # bypass eligibility, one-barrier structural selection, and confirmed
+        # breakout/retest role reversal. Dedicated regressions prove RR stays
+        # unchanged and M15/H1/H4 or clustered barriers remain hard blocks.
+        "decision.py": "f1f16b0792fbccb6ed3dcaf94025fa3ecfb398e7277e56116a4cbbf3a65c1382",
         "multi_timeframe.py": "3513eebbb8d32e56f2eb79fc8af414a14a514fd6d6698437dafd7ede4888bbad",
-        "trade_plan.py": "102b4cfb715e6131491ebd692524cffe0d4d33b4d2b1e8d852fb6dbb1910b8ba",
+        "trade_plan.py": "8c05daba6b1d72e6d4511fe8ba944d87ebefa6805643fa9d193418493009bc04",
         "price_action.py": "83deff8ae617df067921b1a2c220befcdd3b59557d9d407089dd36cc54825c3b",
-        "market_structure.py": "4285423af415cd77bc7eb61b14ea1b136f3be98fea1aac13df558d8c2f8549d8",
+        "market_structure.py": "f3c381f23410187bd226a4e839e140a26ca326ba5b3da3aad12c22df725bf95e",
         "technical_evidence.py": "15789382d765b130996cc79c755c63f9e6568cf756f70bf7ccbb391c38a68cce",
         "volatility.py": "608a4732d212bf13e68ed57fd3f862b07e7984b527999296ecff2996de83218c",
     }
