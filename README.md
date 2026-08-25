@@ -20,16 +20,24 @@ için persistent disk bağlayın, `V2_STATE_DIR` değerini diskin mutlak mount y
 disk olmadan Render'ın yerel dosya sistemi geçicidir; kod mevcut olmayan geçmiş
 kayıtları yeniden üretmez.
 
-## Piyasa verisi
+## Piyasa verisi ve son fiyat
 
-`XAU/USD`, `XAG/USD`, `WTI`, `BRENT` ve `NATGAS` için öncelikli kaynak, geçerli market discovery sonucu varsa IG REST API'dir. IG entegrasyonu yalnızca oturum, market arama, market snapshot ve tarihsel fiyat endpointlerini kullanır; emir/pozisyon/dealing endpointi içermez. IG kullanılamazsa mevcut TwelveData rotaları, ardından açıkça `proxy_type=futures` olarak işaretlenen Yahoo vadeli kontratları devreye girer.
+`XAU/USD`, `XAG/USD`, `WTI`, `BRENT` ve `NATGAS` tarihsel mumlarında IG kalıcı CHART/REST ailesi, ardından açıkça `proxy_type=futures` olarak işaretlenen Yahoo kontratları kullanılır. TwelveData emtia rotası varsayılan olarak kapalıdır. Yahoo'nun native M15 serisi güncel değilse yalnız tam ve bitişik üç M5 mumundan güvenli M15 üretilir; M5 de güncel değilse sistem toleransı genişletmez ve sinyali engeller.
+
+Actionable bir aday Telegram'a gönderilmeden hemen önce bütün 48 enstrüman için IG'den tek bir güncel market snapshot'ı alınır. BUY işlem fiyatı ask, SELL işlem fiyatı bid kabul edilir; spread, fiyat yaşı, giriş bandı ve bu gerçek fiyatla yeniden hesaplanan RR geçmezse aday `SETUP_WATCH` olur. Emtialarda kullanılabilir Lightstreamer fiyatı varsa REST yerine o kullanılır. Gecikmeli (`DELAY`) fiyat yeni giriş için kullanılamaz. Entegrasyon emir/pozisyon/dealing endpointi içermez.
 
 IG ayarları yalnızca ortam değişkenlerinden okunur: `IG_API_KEY`, `IG_IDENTIFIER`, `IG_PASSWORD`, `IG_ENVIRONMENT=DEMO|LIVE`. MT5 sembolü ile IG REST EPIC aynı kabul edilmez; EPIC authenticated market search ile bulunur ve kalıcı cache'e yazılır.
 
-## Haber ve son kontrol
+## Sıkı deterministik mod ve isteğe bağlı AI
 
 Dokuz doğrulanmış resmî RSS/Atom kaynağı varsayılan olarak etkindir. `NEWS_RSS_URLS` bunları genişletebilir; `NEWS_RSS_MODE=override` ile tamamen değiştirebilir. 24 saatten eski içerikler varsayılan olarak güncel kanıt sayılmaz.
 
-OpenAI web araştırması yalnızca tüm deterministik kapıları geçmiş A/A+ BUY/SELL adaylarında çalışır. Responses API'nin yerleşik `web_search` aracı kullanılır; sonuç ve gerçek kaynaklar kalıcı cache/memory içinde tutulur. Varsayılan olarak web araştırması ve nihai AI incelemesi zorunludur. Actionable Telegram sinyali için AI kararı `APPROVE`, `levels_plausible=true` ve `risk_acceptable=true` olmalıdır.
+`OPENAI_FEATURES_ENABLED=false` varsayılandır; haber AI, web araştırması ve nihai AI incelemesi hiç çağrılmaz. Bu mod AI'sız gevşek fallback değildir: yalnız sıkı trend farkı, rejim, güven, Bollinger/RSI uzaması, momentum, karşıt bölge ve varlık sınıfına göre minimum stop/ATR kurallarını geçen adaylar IG son fiyat kapısına ulaşır. Geçemeyen adaylar sinyal değildir ve `SETUP_WATCH` olarak loglanır.
+
+OpenAI yeniden istenirse `OPENAI_FEATURES_ENABLED=true`, ilgili `AI_*_ENABLED=true` ve gerekli bütçe değişkenleri açıkça ayarlanmalıdır. Bu durumda web araştırması ve nihai inceleme yine yalnız deterministik kapıları geçmiş adaylarda çalışır.
+
+## Sonuç takibi
+
+Üretilen BUY/SELL planları SQLite içinde giriş bandı, gerçek IG işlem fiyatı, SL ve TP seviyeleriyle tutulur. İşlem giriş bandına değmeden sonuçlandırılmaz; girişten sonra TP1/SL sırası kapanmış mumlarla değerlendirilir. Aynı mum içinde hem TP1 hem SL görülürse sıra bilinmediği için sonuç `AMBIGUOUS`, tetiklenmediyse `NOT_TRIGGERED`, dört saat içinde ikisi de olmadıysa `UNRESOLVED` kalır. Yalnız kesin WIN/LOSS sonuçları realized winrate ve art arda kayıp korumasına girer. Art arda üç gerçek 4h kayıpta yeni sinyaller varsayılan olarak 12 saat `SETUP_WATCH` durumuna alınır; süre dolunca koruma otomatik açılır.
 
 Telegram varsayılan olarak kapalıdır. Çıktıyı doğruladıktan sonra `V2_TELEGRAM_ENABLED=true` kullanın. Reddedilmiş adaylar actionable BUY/SELL olarak gönderilmez.
