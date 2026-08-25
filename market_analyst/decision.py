@@ -319,6 +319,18 @@ def decide(
         soft_penalties.append("CORRELATION_SOFT_CONFLICT")
     if _is_chase(direction, technical, price_action, structure.zones, price):
         return finish(_wait(symbol, created_at, breakdown, regime, positive, negative, "Kurulum yönsel olarak güçlü ancak karşıt bölge yakınında fazla uzamış; fiyat kovalanmamalı.", profile, WaitSeverity.HARD_BLOCK))
+    allow_m5_bypass, m5_bypass_reason = _m5_bypass_eligibility(
+        trend_path=trend_path, confirmation=confirmation, regime=regime,
+        technical=technical, price_action=price_action, direction=direction,
+        adx=adx,
+    )
+    decision_diagnostics["target_m5_bypass_eligible"] = allow_m5_bypass
+    decision_diagnostics["target_m5_bypass_reason"] = m5_bypass_reason
+    LOG.info(
+        "TARGET_M5_BYPASS_ELIGIBILITY | symbol=%s | direction=%s | "
+        "eligible=%s | reason=%s",
+        symbol, direction.value, str(allow_m5_bypass).lower(), m5_bypass_reason,
+    )
     idea, validation = build_trade_plan(
         direction=direction,
         reference_price=price,
@@ -328,6 +340,7 @@ def decide(
         setup_atr=setup_atr if setup_atr is not None else technical.atr if technical else 0,
         minimum_rr=profile.minimum_rr if profile else 1.5,
         audit_symbol=symbol,
+        allow_isolated_m5_bypass=allow_m5_bypass,
     )
     if idea is None:
         reason = validation.problems[0] if validation.problems else "Savunulabilir bir işlem planı bulunmuyor."
@@ -398,6 +411,40 @@ def decide(
         zones=tuple(structure.zones), trade_idea=idea, data_quality_notes=tuple(execution.notes),
         setup_quality=quality, trade_plan_validation=validation,
     ))
+
+
+def _m5_bypass_eligibility(
+    *, trend_path, confirmation, regime, technical, price_action, direction, adx,
+) -> tuple[bool, str]:
+    """Require independent momentum evidence before ignoring one M5 pivot."""
+
+    if trend_path.path != TrendPath.STRICT:
+        return False, "TREND_PATH_NOT_STRICT"
+    if trend_path.dominant_weight < 85 or trend_path.opposing_weight > 5:
+        return False, "INSUFFICIENT_MTF_DOMINANCE"
+    if confirmation.tier != ConfirmationTier.STRONG_CONFIRMATION:
+        return False, "STRONG_CONFIRMATION_REQUIRED"
+    if regime.regime not in {
+        MarketRegime.STRONG_TREND, MarketRegime.BREAKOUT, MarketRegime.EXPANSION,
+    }:
+        return False, "REGIME_NOT_MOMENTUM_COMPATIBLE"
+    if technical is None or technical.adx < 20 or adx.serious_contradiction:
+        return False, "ADX_CONFIRMATION_REQUIRED"
+    if technical.adx_state in {AdxState.STRONG_FALLING, AdxState.WEAK_FALLING}:
+        return False, "ADX_MOMENTUM_FADING"
+    if price_action is None:
+        return False, "PRICE_ACTION_REQUIRED"
+    supporting = (
+        price_action.bullish_score
+        if direction == TrendDirection.BULLISH else price_action.bearish_score
+    )
+    opposing = (
+        price_action.bearish_score
+        if direction == TrendDirection.BULLISH else price_action.bullish_score
+    )
+    if supporting < 25 or opposing > supporting:
+        return False, "PRICE_ACTION_SUPPORT_REQUIRED"
+    return True, "STRICT_MTF_STRONG_CONFIRMATION_AND_MOMENTUM"
 
 
 @dataclass(frozen=True)

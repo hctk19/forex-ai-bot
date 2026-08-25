@@ -7,7 +7,7 @@ import os
 from math import isfinite
 from typing import Sequence
 
-from .models import PriceZone, TradeIdea, TradePlanValidation, TradeTarget
+from .models import PriceZone, Timeframe, TradeIdea, TradePlanValidation, TradeTarget
 from .multi_timeframe import TrendDirection
 
 
@@ -37,6 +37,7 @@ def build_trade_plan(
     setup_atr: float,
     minimum_rr: float,
     audit_symbol: str = "unknown",
+    allow_isolated_m5_bypass: bool = False,
 ) -> tuple[TradeIdea | None, TradePlanValidation]:
     """Build levels from actual zones, then use ATR/RR only as validation."""
     if not _positive(reference_price) or not _positive(setup_atr):
@@ -112,10 +113,6 @@ def build_trade_plan(
         )
 
     candidates = _target_candidates(direction, reference_price, target_zones, setup_atr)
-    _log_target_candidates(
-        audit_symbol, direction, reference_price, setup_atr, stop_distance,
-        target_zones, candidates,
-    )
     if not candidates:
         _log_target_summary(
             audit_symbol, direction, reference_price, reference_price_source,
@@ -128,8 +125,47 @@ def build_trade_plan(
             stop_distance, stop_atr_multiple, stop_percent,
         )
 
-    first_price, first_zone = candidates[0]
+    selected_index = 0
+    first_price, first_zone = candidates[selected_index]
     first_rr = abs(first_price - reference_price) / stop_distance
+    bypass_note = None
+    if first_rr < minimum_rr:
+        bypass_index = _isolated_m5_bypass_index(
+            candidates=candidates,
+            all_zones=target_zones,
+            reference_price=reference_price,
+            setup_atr=setup_atr,
+            stop_distance=stop_distance,
+            minimum_rr=minimum_rr,
+            enabled=allow_isolated_m5_bypass,
+        )
+        if bypass_index is not None:
+            selected_index = bypass_index
+            selected_price, selected_zone = candidates[selected_index]
+            selected_rr = abs(selected_price - reference_price) / stop_distance
+            bypass_note = (
+                "İzole ve zayıf M5 mikro-bölgesi, yalnızca güçlü trend/teyit "
+                f"yetkisiyle aşıldı: {_zone_source(first_zone)}; "
+                f"doğrulanan ilk üst-zaman hedefi: {_zone_source(selected_zone)}."
+            )
+            LOG.info(
+                "TARGET_MICRO_ZONE_BYPASS | symbol=%s | direction=%s | "
+                "bypassed_timeframe=%s | bypassed_label=%s | bypassed_rr=%s | "
+                "selected_timeframe=%s | selected_label=%s | selected_rr=%s | "
+                "minimum_rr=%s | result=PASS",
+                audit_symbol, direction.value, first_zone.timeframe.value,
+                first_zone.label, first_rr, selected_zone.timeframe.value,
+                selected_zone.label, selected_rr, minimum_rr,
+            )
+            first_price, first_zone, first_rr = (
+                selected_price, selected_zone, selected_rr,
+            )
+
+    _log_target_candidates(
+        audit_symbol, direction, reference_price, setup_atr, stop_distance,
+        target_zones, candidates, selected_candidate=candidates[selected_index],
+        bypassed_candidate=candidates[0] if selected_index else None,
+    )
     if first_rr < minimum_rr:
         _log_target_summary(
             audit_symbol, direction, reference_price, reference_price_source,
@@ -144,6 +180,7 @@ def build_trade_plan(
             (f"En yakın karşıt bölge: {_zone_source(first_zone)}",),
         )
 
+    selected_candidates = candidates[selected_index:]
     target_details = tuple(
         TradeTarget(
             target_price=price,
@@ -153,7 +190,7 @@ def build_trade_plan(
             source_zone=_zone_source(zone),
             rationale=f"TP{index}: {_zone_source(zone)}",
         )
-        for index, (price, zone) in enumerate(candidates[:3], 1)
+        for index, (price, zone) in enumerate(selected_candidates[:3], 1)
     )
     targets = tuple(item.target_price for item in target_details)
     validation = TradePlanValidation(
@@ -162,6 +199,7 @@ def build_trade_plan(
         tuple(item.rr for item in target_details), (),
         (
             f"Stop kaynağı: {_zone_source(stop_zone)}",
+            *((bypass_note,) if bypass_note else ()),
             *(f"Hedef kaynağı: {item.source_zone}" for item in target_details),
         ),
     )
@@ -231,6 +269,59 @@ def _target_candidates(
     return result
 
 
+def _isolated_m5_bypass_index(
+    *, candidates: Sequence[tuple[float, PriceZone]],
+    all_zones: Sequence[PriceZone], reference_price: float, setup_atr: float,
+    stop_distance: float, minimum_rr: float, enabled: bool,
+) -> int | None:
+    """Authorize one weak M5 micro barrier; never skip real HTF structure.
+
+    The caller decides whether trend/confirmation evidence is strong enough.
+    This function then applies the structural half of the contract: only the
+    nearest, isolated M5 zone may be ignored and the *immediately following*
+    M15-or-higher target must already satisfy the unchanged configured RR.
+    """
+
+    if not enabled or len(candidates) < 2 or not _positive(stop_distance):
+        return None
+    first_price, first_zone = candidates[0]
+    next_price, next_zone = candidates[1]
+    if first_zone.timeframe != Timeframe.M5:
+        return None
+    maximum_strength = max(
+        0, min(100, int(os.getenv("TARGET_M5_BYPASS_MAX_STRENGTH", "65"))),
+    )
+    if first_zone.strength > maximum_strength:
+        return None
+    maximum_distance_atr = max(
+        0.0, float(os.getenv("TARGET_M5_BYPASS_MAX_DISTANCE_ATR", "0.65")),
+    )
+    if abs(first_price - reference_price) / setup_atr > maximum_distance_atr:
+        return None
+    if next_zone.timeframe == Timeframe.M5:
+        return None
+    next_rr = abs(next_price - reference_price) / stop_distance
+    if next_rr < minimum_rr:
+        return None
+    confluence_distance = setup_atr * max(
+        0.0, float(os.getenv("TARGET_M5_BYPASS_CONFLUENCE_ATR", "0.10")),
+    )
+    for zone in all_zones:
+        if zone is first_zone or zone.kind != first_zone.kind:
+            continue
+        if _zone_gap(first_zone, zone) <= confluence_distance:
+            return None
+    return 1
+
+
+def _zone_gap(left: PriceZone, right: PriceZone) -> float:
+    if left.upper < right.lower:
+        return right.lower - left.upper
+    if right.upper < left.lower:
+        return left.lower - right.upper
+    return 0.0
+
+
 def _raw_target_candidates(
     direction: TrendDirection, reference_price: float,
     zones: Sequence[PriceZone],
@@ -270,7 +361,8 @@ def _log_target_selection(
 
 
 def _log_target_candidates(
-    symbol, direction, reference_price, setup_atr, stop_distance, raw_zones, candidates,
+    symbol, direction, reference_price, setup_atr, stop_distance, raw_zones,
+    candidates, *, selected_candidate=None, bypassed_candidate=None,
 ) -> None:
     raw = _raw_target_candidates(direction, reference_price, raw_zones)
     for rank, (price, zone) in enumerate(raw, 1):
@@ -279,12 +371,18 @@ def _log_target_candidates(
             for candidate_price, candidate_zone in candidates
         )
         selected = bool(
-            candidates and candidates[0][1] is zone and candidates[0][0] == price
+            selected_candidate is not None
+            and selected_candidate[1] is zone and selected_candidate[0] == price
+        )
+        bypassed = bool(
+            bypassed_candidate is not None
+            and bypassed_candidate[1] is zone and bypassed_candidate[0] == price
         )
         valid_price = _positive(price)
         deduplicated = bool(valid_price and not present)
         reason = (
-            "SELECTED_NEAREST_OPPOSING_ZONE" if selected
+            "SELECTED_VALIDATED_TARGET" if selected
+            else "BYPASSED_ISOLATED_M5_MICRO_ZONE" if bypassed
             else "ELIGIBLE_NOT_SELECTED" if present
             else "DEDUPLICATED_OVERLAP" if deduplicated
             else "INELIGIBLE_NON_POSITIVE_PRICE"

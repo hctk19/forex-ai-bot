@@ -438,6 +438,25 @@ class HybridMarketDataProvider:
             except (MarketDataUnavailable, TypeError) as exc:
                 ig_reason = _ig_failure_reason(exc)
 
+            # IG can return an empty native M15 history while its completed
+            # CHART:M5 stream is healthy. Before changing price families to
+            # Yahoo, build exact contiguous M15 buckets from the durable IG M5
+            # series. This is a read-only local repair and never spends an IG
+            # historical REST allowance.
+            if timeframe == Timeframe.M15:
+                repaired, repair_reason = self._persistent_ig_m15(
+                    symbol, limit, **kwargs,
+                )
+                if repaired is not None:
+                    return self._accept_commodity_series(
+                        symbol, timeframe, limit, repaired, self.ig, kwargs,
+                        requested_points=0, received_points=len(repaired),
+                        persisted=0,
+                        provider_reason="PERSISTED_IG_M5_RESAMPLED_M15",
+                        source_timeframe=Timeframe.M5, resampled=True,
+                    )
+                ig_reason = f"{ig_reason}; {repair_reason}"
+
         try:
             self._log_commodity_selection(symbol, timeframe, "yfinance", ig_reason)
             if (
@@ -597,6 +616,48 @@ class HybridMarketDataProvider:
             str(accepted).lower(), reason,
         )
         return (candles, reason) if accepted else (None, reason)
+
+    def _persistent_ig_m15(self, symbol: str, limit: int, **kwargs):
+        source_limit = limit * 3 + 3
+        source_kwargs = dict(kwargs)
+        source_kwargs["minimum_refresh_seconds"] = min(
+            600, max(300, int(kwargs.get("minimum_refresh_seconds") or 600)),
+        )
+        source, source_reason = self._persistent_ig_m5(
+            symbol, source_limit, **source_kwargs,
+        )
+        if source is None:
+            reason = f"PERSISTED_IG_M5_UNAVAILABLE:{source_reason}"
+            self._log_persistent_ig_m15(symbol, 0, 0, reason)
+            return None, reason
+        repaired = tuple(
+            resample_completed_candles(
+                source, Timeframe.M5, Timeframe.M15,
+            )[-limit:]
+        )
+        accepted, validation_reason = self._valid_commodity_history(
+            symbol, Timeframe.M15, repaired, limit, **kwargs,
+        )
+        if not accepted:
+            reason = f"PERSISTED_IG_M15_REJECTED:{validation_reason}"
+            self._log_persistent_ig_m15(
+                symbol, len(source), len(repaired), reason,
+            )
+            return None, reason
+        self._derived_series[(symbol, Timeframe.M15)] = repaired
+        self._log_persistent_ig_m15(
+            symbol, len(source), len(repaired), "SUCCESS",
+        )
+        return repaired, "SUCCESS"
+
+    @staticmethod
+    def _log_persistent_ig_m15(symbol, source_rows, repaired_rows, reason):
+        LOG.info(
+            "COMMODITY_M15_REPAIR | symbol=%s | source=ig_persistent_m5 | "
+            "source_rows=%s | repaired_rows=%s | result=%s | reason=%s",
+            symbol, source_rows, repaired_rows,
+            "SUCCESS" if reason == "SUCCESS" else "FAILED", reason,
+        )
 
     @staticmethod
     def _log_persistent_m5_candidate(
@@ -824,10 +885,14 @@ class HybridMarketDataProvider:
     def _accept_commodity_series(
         self, symbol, timeframe, limit, candles, provider, kwargs, *,
         requested_points, received_points, persisted, provider_reason,
+        source_timeframe=None, resampled=False,
     ):
         selected = tuple(candles[-limit:])
         self._effective_sources[(symbol, timeframe)] = self._provider_label(provider)
-        self._store_scan_candles(symbol, timeframe, limit, selected, provider, kwargs)
+        self._store_scan_candles(
+            symbol, timeframe, limit, selected, provider, kwargs,
+            source_timeframe=source_timeframe, resampled=resampled,
+        )
         if symbol in IG_COMMODITY_ASSETS:
             self._commodity_tf[(symbol, timeframe)]["selection_reason"] = provider_reason
         self._log_commodity_selection(symbol, timeframe, self._provider_label(provider), provider_reason)

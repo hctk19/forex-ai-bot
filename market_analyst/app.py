@@ -588,10 +588,7 @@ def _finalize_pending_analyses(
         and item["analysis"].setup_quality in {SetupQuality.A, SetupQuality.A_PLUS}
     ]
     max_losses = max(1, int(os.getenv("MAX_CONSECUTIVE_LOSSES", "3")))
-    loss_streak = (
-        int(memory.consecutive_realized_losses())
-        if hasattr(memory, "consecutive_realized_losses") else 0
-    )
+    loss_streak = _safe_consecutive_realized_losses(memory)
     streak_blocked = (
         os.getenv("LOSS_STREAK_PROTECTION_ENABLED", "true").lower() == "true"
         and loss_streak >= max_losses
@@ -1759,6 +1756,20 @@ def _loss_streak_watch(analysis, streak: int, limit: int):
         waiting_conditions=tuple(analysis.waiting_conditions) + (reason,),
         wait_severity=WaitSeverity.HARD_BLOCK,
     )
+
+
+def _safe_consecutive_realized_losses(memory) -> int:
+    getter = getattr(memory, "consecutive_realized_losses", None)
+    if not callable(getter):
+        return 0
+    try:
+        return max(0, int(getter()))
+    except (TypeError, ValueError):
+        LOG.warning(
+            "LOSS_STREAK_GUARD | result=IGNORED | "
+            "reason=INVALID_CONSECUTIVE_LOSS_VALUE"
+        )
+        return 0
 
 
 def _cooldown_wait(analysis):

@@ -158,7 +158,95 @@ def _pivot_zones(
                 rationale="Teyitli swing dibi; olası destek/likidite bölgesi olarak değerlendirilir.",
             )
         )
+    zones.extend(_role_reversal_zones(
+        candles, timeframe, highs[-3:], lows[-3:], range_buffer,
+    ))
     return zones
+
+
+def _role_reversal_zones(
+    candles: Sequence[Candle], timeframe: Timeframe,
+    highs: Sequence[SwingPoint], lows: Sequence[SwingPoint],
+    range_buffer: float,
+) -> list[PriceZone]:
+    """Promote only confirmed breakout-and-retest pivots to entry structure.
+
+    A pivot does not change role merely because price wicked through it. Two
+    completed closes beyond the zone, followed by a separate completed retest
+    that holds on the breakout side, are required. The retest must also be
+    recent so an old broken level cannot become a stale intraday stop.
+    """
+
+    latest_close = candles[-1].close
+    result: list[PriceZone] = []
+    for point in highs:
+        lower, upper = point.price - range_buffer, point.price + range_buffer
+        if latest_close <= upper:
+            continue
+        retest = _confirmed_retest(
+            candles, point.index, lower, upper, breakout_side="above",
+        )
+        if retest:
+            result.append(PriceZone(
+                label="Kırılmış pivot retest desteği",
+                lower=lower,
+                upper=upper,
+                timeframe=timeframe,
+                kind="support",
+                strength=75,
+                rationale=(
+                    "İki kapanışla kırılan swing tepesi, ayrı ve yakın tarihli "
+                    "kapanmış mum retestinde destek olarak korundu."
+                ),
+            ))
+    for point in lows:
+        lower, upper = point.price - range_buffer, point.price + range_buffer
+        if latest_close >= lower:
+            continue
+        retest = _confirmed_retest(
+            candles, point.index, lower, upper, breakout_side="below",
+        )
+        if retest:
+            result.append(PriceZone(
+                label="Kırılmış pivot retest direnci",
+                lower=lower,
+                upper=upper,
+                timeframe=timeframe,
+                kind="resistance",
+                strength=75,
+                rationale=(
+                    "İki kapanışla kırılan swing dibi, ayrı ve yakın tarihli "
+                    "kapanmış mum retestinde direnç olarak korundu."
+                ),
+            ))
+    return result
+
+
+def _confirmed_retest(
+    candles: Sequence[Candle], pivot_index: int, lower: float, upper: float,
+    *, breakout_side: str, retest_lookback: int = 12,
+) -> bool:
+    closes = [candle.close for candle in candles]
+    breakout_end = None
+    for index in range(pivot_index + 2, len(candles)):
+        pair = closes[index - 1:index + 1]
+        beyond = (
+            all(close > upper for close in pair)
+            if breakout_side == "above"
+            else all(close < lower for close in pair)
+        )
+        if beyond:
+            breakout_end = index
+            break
+    if breakout_end is None or breakout_end >= len(candles) - 1:
+        return False
+    first_retest = max(breakout_end + 1, len(candles) - retest_lookback)
+    for candle in candles[first_retest:]:
+        overlaps = candle.low <= upper and candle.high >= lower
+        held = candle.close > upper if breakout_side == "above" else candle.close < lower
+        if overlaps and held:
+            return True
+    return False
 
 
 def _average_range(candles: Sequence[Candle]) -> float:
