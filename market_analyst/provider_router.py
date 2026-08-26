@@ -1242,11 +1242,88 @@ class HybridMarketDataProvider:
             raise
 
     def final_execution_quality(self, snapshot):
-        """Fetch one IG-only bid/ask snapshot for the final candidate."""
+        """Fetch the final IG execution reference for an actionable candidate.
+
+        A delayed PRICE/REST quote remains delayed and is never relabelled as
+        live.  For the five audited commodities only, a fresh completed IG M5
+        candle may instead provide a manual-verification reference.  The final
+        safety gate and Telegram renderer keep that mode visibly distinct from
+        an executable bid/ask quote.
+        """
         quality = self.ig.execution_quality(snapshot, allow_http=True)
         quality = self._normalize_commodity_execution_quality(snapshot, quality)
+        if quality.delayed_price is True:
+            closed_m5 = self._delayed_commodity_m5_execution(snapshot, quality)
+            if closed_m5 is not None:
+                quality = closed_m5
         self._record_reference(snapshot.symbol, quality)
         return quality
+
+    def _delayed_commodity_m5_execution(
+        self, snapshot, delayed_quality, *, now: datetime | None = None,
+    ):
+        """Build an honest closed-M5 reference when IG live quotes are delayed.
+
+        This is deliberately not a synthetic bid/ask and cannot verify spread.
+        It is suitable only for a manually executed Telegram signal whose user
+        checks the current IG ticket before entering.
+        """
+        enabled = _environment_flag(os.getenv(
+            "IG_DELAYED_COMMODITY_M5_FALLBACK_ENABLED", "true",
+        ))
+        if not enabled or snapshot.symbol not in IG_COMMODITY_ASSETS:
+            return None
+        if delayed_quality.delayed_price is not True or delayed_quality.market_open is not True:
+            return None
+        series = snapshot.series.get(Timeframe.M5)
+        if series is None or "ig" not in str(series.provider).casefold():
+            return None
+
+        now = (now or datetime.now(UTC)).astimezone(UTC)
+        candle = series.latest
+        candle_open = candle.timestamp.astimezone(UTC)
+        completed_at = candle_open + timedelta(minutes=5)
+        age_seconds = (now - completed_at).total_seconds()
+        try:
+            maximum_age = max(1.0, float(os.getenv(
+                "IG_DELAYED_COMMODITY_M5_MAX_AGE_SEC", "900",
+            )))
+        except ValueError:
+            maximum_age = 900.0
+        if age_seconds < 0 or age_seconds > maximum_age:
+            LOG.warning(
+                "IG_DELAYED_M5_FALLBACK_REJECTED | symbol=%s | reason=STALE_OR_FUTURE | "
+                "completed_at=%s | age_seconds=%.1f | maximum_age_seconds=%.1f",
+                snapshot.symbol, completed_at.isoformat(), age_seconds, maximum_age,
+            )
+            return None
+
+        notes = tuple((*tuple(delayed_quality.notes or ()),
+            "IG canlı fiyatı gecikmeli; referans tamamlanmış IG M5 kapanışıdır. "
+            "Girişten önce güncel fiyat ve spread manuel doğrulanmalıdır.",
+        ))
+        LOG.warning(
+            "IG_DELAYED_M5_FALLBACK | symbol=%s | completed_at=%s | "
+            "age_seconds=%.1f | reference=%s | manual_verification_required=true",
+            snapshot.symbol, completed_at.isoformat(), age_seconds, candle.close,
+        )
+        return replace(
+            delayed_quality,
+            score=min(int(delayed_quality.score), 70),
+            spread_is_acceptable=None,
+            data_is_fresh=True,
+            notes=notes,
+            reference_price=float(candle.close),
+            reference_price_source="IG tamamlanmış M5 kapanışı (manuel doğrulama gerekli)",
+            bid=None,
+            ask=None,
+            spread_bps=None,
+            provider="ig_closed_m5",
+            spread=None,
+            quote_timestamp=completed_at,
+            proxy_type="closed_m5_manual_verification",
+            delayed_price=True,
+        )
 
     def _normalize_commodity_execution_quality(self, snapshot, quality):
         """Align broker quote units with the selected analytical candle family.

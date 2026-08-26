@@ -18,6 +18,11 @@ from .decision import ExecutionQuality
 from .models import Decision, MarketAnalysis, MarketRegime
 
 
+_DELAYED_M5_FALLBACK_ASSETS = frozenset({
+    "XAU/USD", "XAG/USD", "WTI", "BRENT", "NATGAS",
+})
+
+
 @dataclass(frozen=True)
 class SignalSafetyAssessment:
     passed: bool
@@ -173,7 +178,12 @@ def assess_live_execution(
     *,
     now: datetime | None = None,
 ) -> LiveExecutionAssessment:
-    """Validate an IG bid/ask quote against the unchanged plan immediately before alerting."""
+    """Validate an IG reference against the unchanged plan before alerting.
+
+    Live bid/ask remains the primary path.  The only alternate path is the
+    explicitly tagged completed-M5 commodity reference, which is never treated
+    as a spread-verified or automatically executable quote.
+    """
     now = (now or datetime.now(UTC)).astimezone(UTC)
     idea = analysis.trade_idea
     if analysis.decision not in {Decision.BUY, Decision.SELL} or idea is None:
@@ -182,35 +192,55 @@ def assess_live_execution(
     blockers: list[str] = []
     provider = str(execution.provider or "")
     source = str(execution.reference_price_source or "")
+    manual_m5 = execution.proxy_type == "closed_m5_manual_verification"
     if "ig" not in provider.casefold() and "ig" not in source.casefold():
         blockers.append("IG_QUOTE_REQUIRED: son fiyat IG kaynağından gelmedi.")
-    if execution.delayed_price is None:
-        blockers.append("IG_DELAY_STATUS_UNKNOWN: IG fiyatının gecikmesiz olduğu doğrulanamadı.")
-    elif execution.delayed_price is True:
-        blockers.append("IG_DELAYED_PRICE: IG fiyatı gecikmeli olarak işaretlenmiş.")
+    if manual_m5:
+        if analysis.asset not in _DELAYED_M5_FALLBACK_ASSETS:
+            blockers.append("IG_M5_FALLBACK_SCOPE: M5 fallback yalnız denetlenmiş beş emtiada kullanılabilir.")
+        if execution.delayed_price is not True:
+            blockers.append("IG_M5_FALLBACK_INVALID: M5 fallback yalnız gecikmeli IG fiyatında kullanılabilir.")
+        if not _env_bool("IG_DELAYED_COMMODITY_M5_FALLBACK_ENABLED", True):
+            blockers.append("IG_M5_FALLBACK_DISABLED: gecikmeli fiyat için M5 fallback kapalı.")
+    else:
+        if execution.delayed_price is None:
+            blockers.append("IG_DELAY_STATUS_UNKNOWN: IG fiyatının gecikmesiz olduğu doğrulanamadı.")
+        elif execution.delayed_price is True:
+            blockers.append("IG_DELAYED_PRICE: IG fiyatı gecikmeli olarak işaretlenmiş.")
     if execution.market_open is not True:
         blockers.append("IG_MARKET_NOT_EXECUTABLE: IG yeni giriş durumunu açık olarak doğrulamadı.")
     if not execution.data_is_fresh:
         blockers.append("IG_QUOTE_STALE: IG yürütme verisi güncel değil.")
-    if execution.spread_is_acceptable is not True:
+    if not manual_m5 and execution.spread_is_acceptable is not True:
         blockers.append("IG_SPREAD_UNACCEPTABLE: güncel IG spreadi sınırı geçiyor veya doğrulanamadı.")
 
     bid = _number(execution.bid)
     ask = _number(execution.ask)
-    if bid is None or ask is None or bid <= 0 or ask < bid:
-        blockers.append("IG_BID_ASK_UNAVAILABLE: geçerli bid/ask çifti yok.")
-    fill = ask if analysis.decision == Decision.BUY else bid
+    if manual_m5:
+        fill = _number(execution.reference_price)
+        if fill is None or fill <= 0:
+            blockers.append("IG_M5_REFERENCE_UNAVAILABLE: geçerli tamamlanmış M5 kapanışı yok.")
+    else:
+        if bid is None or ask is None or bid <= 0 or ask < bid:
+            blockers.append("IG_BID_ASK_UNAVAILABLE: geçerli bid/ask çifti yok.")
+        fill = ask if analysis.decision == Decision.BUY else bid
 
     quote_age = None
     if execution.quote_timestamp is None:
         blockers.append("IG_QUOTE_TIME_UNAVAILABLE: IG fiyat zamanı doğrulanamadı.")
     else:
         quote_time = execution.quote_timestamp.astimezone(UTC)
-        quote_age = max(0.0, (now - quote_time).total_seconds())
-        maximum_age = _env_float(
-            "IG_LIVE_STREAM_MAX_AGE_SEC" if provider.casefold() == "ig_stream" else "IG_LIVE_REST_MAX_AGE_SEC",
-            15.0 if provider.casefold() == "ig_stream" else 90.0,
-        )
+        raw_quote_age = (now - quote_time).total_seconds()
+        quote_age = max(0.0, raw_quote_age)
+        if raw_quote_age < -5.0:
+            blockers.append("IG_QUOTE_TIME_INVALID: fiyat zamanı gelecekte görünüyor.")
+        if manual_m5:
+            maximum_age = _env_float("IG_DELAYED_COMMODITY_M5_MAX_AGE_SEC", 900.0)
+        else:
+            maximum_age = _env_float(
+                "IG_LIVE_STREAM_MAX_AGE_SEC" if provider.casefold() == "ig_stream" else "IG_LIVE_REST_MAX_AGE_SEC",
+                15.0 if provider.casefold() == "ig_stream" else 90.0,
+            )
         if quote_age > maximum_age:
             blockers.append(f"IG_QUOTE_STALE: fiyat yaşı {quote_age:.1f} sn; sınır {maximum_age:.1f} sn.")
 
@@ -239,7 +269,7 @@ def assess_live_execution(
             if actual_rr < minimum_rr:
                 blockers.append(f"LIVE_RR_TOO_LOW: IG fiyatıyla RR {actual_rr:.2f}; minimum {minimum_rr:.2f}.")
             spread = _number(execution.spread)
-            if spread is not None and stop_distance > 0:
+            if not manual_m5 and spread is not None and stop_distance > 0:
                 spread_to_stop = spread / stop_distance
                 maximum_ratio = _env_float("IG_MAX_SPREAD_TO_STOP_RATIO", 0.12)
                 if spread_to_stop > maximum_ratio:
@@ -261,6 +291,12 @@ def assess_live_execution(
         "spread_to_stop": round(spread_to_stop, 4) if spread_to_stop is not None else None,
         "dealing_flag": execution.dealing_flag,
         "delayed_price": execution.delayed_price,
+        "execution_mode": (
+            "IG_CLOSED_M5_MANUAL_VERIFY" if manual_m5 else "IG_LIVE_BID_ASK"
+        ),
+        "live_price_verified": not manual_m5,
+        "spread_verified": not manual_m5 and execution.spread_is_acceptable is True,
+        "manual_price_verification_required": manual_m5,
     }
     return LiveExecutionAssessment(
         not blockers, tuple(blockers), fill, actual_rr, quote_age, spread_to_stop, details,
@@ -318,3 +354,10 @@ def _env_float(name: str, default: float) -> float:
         return float(os.getenv(name, str(default)))
     except ValueError:
         return default
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    value = os.getenv(name)
+    if value is None:
+        return default
+    return value.strip().casefold() in {"1", "true", "yes", "on"}

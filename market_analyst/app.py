@@ -750,13 +750,16 @@ def _finalize_pending_analyses(
                     if live is not None:
                         LOG.info(
                             "IG_LIVE_EXECUTION_GATE | symbol=%s | direction=%s | result=%s | "
-                            "fill=%s | rr=%s | quote_age_seconds=%s | spread_to_stop=%s | blockers=%s",
+                            "mode=%s | fill=%s | rr=%s | quote_age_seconds=%s | "
+                            "spread_to_stop=%s | manual_verification_required=%s | blockers=%s",
                             profile.symbol, analysis.decision.value,
                             "PASS" if live.passed else "SETUP_WATCH",
+                            live.details.get("execution_mode", "unknown"),
                             live.fill_price if live.fill_price is not None else "unknown",
                             f"{live.actual_rr:.2f}" if live.actual_rr is not None else "unknown",
                             f"{live.quote_age_seconds:.2f}" if live.quote_age_seconds is not None else "unknown",
                             f"{live.spread_to_stop:.4f}" if live.spread_to_stop is not None else "unknown",
+                            str(bool(live.details.get("manual_price_verification_required"))).lower(),
                             ",".join(item.split(":", 1)[0] for item in live.blockers) or "none",
                         )
                         if not live.passed:

@@ -91,6 +91,7 @@ def _render_actionable_analysis(
     context = dict(analysis.review_context) if isinstance(analysis.review_context, dict) else {}
     live = context.get("live_execution")
     live = live if isinstance(live, dict) else {}
+    manual_m5 = live.get("execution_mode") == "IG_CLOSED_M5_MANUAL_VERIFY"
     profile = get_asset_profile(analysis.asset)
     unit_size, unit = instrument_distance_unit(analysis.asset, profile)
     reference = live.get("fill_price") if live.get("fill_price") is not None else idea.reference_price if idea.reference_price is not None else (
@@ -115,12 +116,21 @@ def _render_actionable_analysis(
         "",
         f"Giriş: {_price(idea.entry_low, precision)} – {_price(idea.entry_high, precision)}",
         f"Referans: {_price(float(reference), precision)} | "
-        f"{'IG canlı işlem fiyatı' if live else idea.reference_price_source}",
+        f"{'IG tamamlanmış M5 kapanışı' if manual_m5 else 'IG canlı işlem fiyatı' if live else idea.reference_price_source}",
         f"SL: {_price(idea.invalidation, precision)} | "
         f"{stop_distance / unit_size:.1f} {unit} | {stop_atr:.2f} ATR",
         "",
     ]
-    if live:
+    if manual_m5:
+        quote_age = live.get("quote_age_seconds")
+        lines.extend([
+            "⚠️ IG CANLI FİYATI GECİKMELİ",
+            "Bu referans yalnız tamamlanmış M5 kapanışıdır; canlı bid/ask veya spread teyidi değildir.",
+            "İşlem açmadan önce IG ekranında güncel fiyatın giriş bandında olduğunu ve spreadi mutlaka doğrula.",
+            f"M5 kapanış yaşı: {float(quote_age):.1f} sn",
+            "",
+        ])
+    elif live:
         quote_age = live.get("quote_age_seconds")
         lines.extend([
             f"IG anlık: Bid {_price(float(live['bid']), precision)} | "
