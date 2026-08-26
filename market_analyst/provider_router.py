@@ -1156,6 +1156,11 @@ class HybridMarketDataProvider:
                 latest, expected, freshness_limit_seconds,
                 _yahoo_market_is_open(symbol, now), "M5_RESAMPLE_SUCCESS", False,
                 now=now,
+                # Resampled candle timestamps are bucket-open timestamps. The
+                # usable age begins when the exact bucket closes, not when it
+                # opens; otherwise a still-tolerable M15 publication delay can
+                # incorrectly block execution.
+                candle_duration_seconds=YFinanceProvider.SECONDS[timeframe],
             )
             metadata.update({
                 **evaluation.metadata(),

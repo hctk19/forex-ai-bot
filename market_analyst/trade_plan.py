@@ -260,12 +260,20 @@ def _target_candidates(
 ) -> list[tuple[float, PriceZone]]:
     if direction == TrendDirection.BULLISH:
         raw = sorted(
-            ((zone.lower, zone) for zone in zones if zone.kind == "resistance" and zone.lower > reference_price),
+            (
+                (zone.lower, zone) for zone in zones
+                if zone.kind == "resistance" and zone.lower > reference_price
+                and not _confirmed_role_reversal_invalidates(zone, zones, direction)
+            ),
             key=lambda item: item[0],
         )
     else:
         raw = sorted(
-            ((zone.upper, zone) for zone in zones if zone.kind == "support" and zone.upper < reference_price),
+            (
+                (zone.upper, zone) for zone in zones
+                if zone.kind == "support" and zone.upper < reference_price
+                and not _confirmed_role_reversal_invalidates(zone, zones, direction)
+            ),
             key=lambda item: item[0], reverse=True,
         )
     result: list[tuple[float, PriceZone]] = []
@@ -279,6 +287,39 @@ def _target_candidates(
             continue
         result.append((price, zone))
     return result
+
+
+def _confirmed_role_reversal_invalidates(
+    zone: PriceZone, zones: Sequence[PriceZone], direction: TrendDirection,
+) -> bool:
+    """Drop only a pivot proven broken and retested on the setup side.
+
+    ``market_structure`` emits a role-reversal zone only after two completed
+    closes beyond the pivot and a separate recent retest that holds. Matching
+    that zone back to the original pivot lets target routing use the next real
+    barrier without pretending unbroken support/resistance does not exist.
+    """
+
+    if direction == TrendDirection.BULLISH:
+        if zone.kind != "resistance" or zone.label != "Pivot direnç":
+            return False
+        reversal_kind = "support"
+        reversal_label = "Kırılmış pivot retest desteği"
+    else:
+        if zone.kind != "support" or zone.label != "Pivot destek":
+            return False
+        reversal_kind = "resistance"
+        reversal_label = "Kırılmış pivot retest direnci"
+    tolerance = max(1e-12, abs(zone.upper - zone.lower) * 0.05)
+    return any(
+        candidate is not zone
+        and candidate.timeframe == zone.timeframe
+        and candidate.kind == reversal_kind
+        and candidate.label == reversal_label
+        and abs(candidate.lower - zone.lower) <= tolerance
+        and abs(candidate.upper - zone.upper) <= tolerance
+        for candidate in zones
+    )
 
 
 def _isolated_m5_bypass_index(
@@ -435,6 +476,8 @@ def _log_target_candidates(
             "SELECTED_VALIDATED_TARGET" if selected
             else "BYPASSED_M5_MICRO_ZONE_OR_CLUSTER" if bypassed
             else "ELIGIBLE_NOT_SELECTED" if present
+            else "CONFIRMED_BREAKOUT_RETEST_INVALIDATED"
+            if _confirmed_role_reversal_invalidates(zone, raw_zones, direction)
             else "DEDUPLICATED_OVERLAP" if deduplicated
             else "INELIGIBLE_NON_POSITIVE_PRICE"
         )

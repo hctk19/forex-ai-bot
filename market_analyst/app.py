@@ -891,8 +891,7 @@ def _select_ai_review_candidate(candidates):
             len(safety.get("soft_flags", ())) if isinstance(safety, dict) else 0
         )
         validation = analysis.trade_plan_validation
-        rr_values = tuple(validation.tp_rr_values) if validation is not None and validation.is_valid else ()
-        actual_rr = max(rr_values, default=0.0)
+        actual_rr = _primary_target_rr(validation, require_valid=True)
         return (-quality, soft_risk_count, -analysis.confidence, -actual_rr, analysis.asset)
 
     return sorted(candidates, key=selection_key)[0]
@@ -1026,7 +1025,7 @@ def _log_signal_gate_audit(analysis, direction, diagnostic, audit, execution) ->
     }
     context = analysis.review_context if isinstance(analysis.review_context, dict) else {}
     validation = analysis.trade_plan_validation
-    rr_values = tuple(validation.tp_rr_values) if validation is not None else ()
+    primary_rr = _primary_target_rr(validation)
     actuals = {
         "execution": (
             f"score={execution.score},fresh={str(execution.data_is_fresh).lower()},"
@@ -1048,7 +1047,9 @@ def _log_signal_gate_audit(analysis, direction, diagnostic, audit, execution) ->
             f"direction={context.get('correlation_direction', 'neutral')},"
             f"score={context.get('correlation_score', 0)}"
         ),
-        "min_rr": f"actual={max(rr_values, default=0):.2f}",
+        # The configured minimum applies to TP1. Using max(TP1..TP3) here
+        # overstated the real gate (for example 3.62 while TP1 was 1.56).
+        "min_rr": f"actual={primary_rr:.2f}",
         "quality": (
             f"tier={context.get('confirmation_tier', 'unknown')},"
             f"confirmations={context.get('confirmation_count', 'unknown')},"
@@ -1178,8 +1179,7 @@ def _log_near_misses(pending) -> None:
         if direction not in {"BUY", "SELL"} or diagnostic is None:
             continue
         validation = analysis.trade_plan_validation
-        rr_values = tuple(validation.tp_rr_values) if validation and validation.is_valid else ()
-        actual_rr = max(rr_values, default=0.0)
+        actual_rr = _primary_target_rr(validation, require_valid=True)
         candidates.append((
             -quality_rank.get(analysis.setup_quality, 0),
             -analysis.confidence, -actual_rr, analysis.asset, item,
@@ -1233,6 +1233,15 @@ def _trade_plan_distance_metrics(analysis) -> dict[str, object]:
         "minimum_rr": round(validation.minimum_rr, 2),
         "actual_rr": round(actual_rr, 2) if actual_rr is not None else "unknown",
     }
+
+
+def _primary_target_rr(validation, *, require_valid: bool = False) -> float:
+    """Return the RR of the published first target, never the farthest TP."""
+
+    if validation is None or require_valid and not validation.is_valid:
+        return 0.0
+    values = tuple(validation.tp_rr_values or ())
+    return float(values[0]) if values else 0.0
 
 
 def _near_miss_distance_values(analysis) -> tuple[object, ...]:
@@ -1500,7 +1509,13 @@ def _evaluate_snapshot_freshness(
                 require_expected_match=bool(metadata.get("require_expected_match", False)),
             )
         else:
-            age = None if latest is None else max(0.0, (now - latest).total_seconds())
+            authoritative_age = metadata.get("candle_age_seconds")
+            age = (
+                float(authoritative_age)
+                if isinstance(authoritative_age, (int, float))
+                else None if latest is None
+                else max(0.0, (now - latest).total_seconds())
+            )
             evaluation = FreshnessEvaluation(
                 bool(authoritative), latest,
                 metadata.get("expected_latest_completed_candle"), age,

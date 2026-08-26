@@ -87,8 +87,16 @@ def evaluate_freshness(
     *,
     now: datetime | None = None,
     require_expected_match: bool = False,
+    candle_duration_seconds: int | None = None,
 ) -> FreshnessEvaluation:
-    """Evaluate the exact candle data used by both execution and telemetry."""
+    """Evaluate the exact candle data used by both execution and telemetry.
+
+    Candle timestamps identify the candle *open*. Most native-provider paths
+    intentionally retain the historical open-age convention for compatibility.
+    Resampled series may opt into close-age accounting so a completed M15 bar
+    opened 33 minutes ago is not falsely treated as older than a 30-minute
+    freshness window when it actually closed only 18 minutes ago.
+    """
 
     now = (now or datetime.now(UTC)).astimezone(UTC)
     result = str(refresh_result or "NOT_NEEDED").upper()
@@ -103,7 +111,9 @@ def evaluate_freshness(
         expected_latest_completed_candle.astimezone(UTC)
         if expected_latest_completed_candle is not None else None
     )
-    age = max(0.0, (now - latest).total_seconds())
+    duration = max(0, int(candle_duration_seconds or 0))
+    completed_at = latest + timedelta(seconds=duration)
+    age = max(0.0, (now - completed_at).total_seconds())
 
     # A closed session does not create a newer expected candle. Its last valid
     # completed candle remains usable regardless of wall-clock weekend age.
