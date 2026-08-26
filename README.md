@@ -45,3 +45,19 @@ Aktif günlerde daha yüksek sinyal kapasitesi için Render'da `OPENAI_MAX_CALLS
 Üretilen BUY/SELL planları SQLite içinde giriş bandı, son yürütme referansı, SL ve TP seviyeleriyle tutulur. Normal modda bu referans gerçek IG bid/ask işlem fiyatıdır; açıkça uyarılan gecikmeli emtia modunda tamamlanmış IG M5 kapanışıdır. İşlem giriş bandına değmeden sonuçlandırılmaz; girişten sonra TP1/SL sırası kapanmış mumlarla değerlendirilir. Aynı mum içinde hem TP1 hem SL görülürse sıra bilinmediği için sonuç `AMBIGUOUS`, tetiklenmediyse `NOT_TRIGGERED`, dört saat içinde ikisi de olmadıysa `UNRESOLVED` kalır. Yalnız kesin WIN/LOSS sonuçları realized winrate ve art arda kayıp korumasına girer. Art arda üç gerçek 4h kayıpta yeni sinyaller varsayılan olarak 12 saat `SETUP_WATCH` durumuna alınır; süre dolunca koruma otomatik açılır.
 
 Telegram varsayılan olarak kapalıdır. Çıktıyı doğruladıktan sonra `V2_TELEGRAM_ENABLED=true` kullanın. Reddedilmiş adaylar actionable BUY/SELL olarak gönderilmez.
+
+## 26 Ağustos sinyal darboğazı düzeltmesi
+
+- M5'ten üretilmiş M15/H1 mumlarının tazelik yaşı mumun açılışından değil,
+  tamamlandığı andan hesaplanır. Böylece taze IG M5 ailesinden türetilen geçerli
+  bir M15 mumunun yalnız açık-zaman damgası nedeniyle `EXECUTION_GATE` tarafından
+  yanlış engellenmesi önlenir.
+- İki kapanışla kırıldığı ve ayrı retestte yeni rolünü koruduğu kanıtlanan eski
+  pivot, aynı seviye için artık karşıt hedef sayılmaz. Eşleşmeyen veya kırılımı
+  doğrulanmamış gerçek destek/dirençler atlanmaz.
+- Minimum RR denetimi ve yakın-aday sıralaması en uzaktaki TP'yi değil yayımlanan
+  TP1'i kullanır. `TARGET_SELECTION_SUMMARY`, `SIGNAL_GATE_AUDIT` ve yakın aday
+  metriği aynı RR gerçeğini gösterir.
+
+Bu değişiklikler günlük sinyal kotası zorlamaz; minimum RR, stop mesafesi,
+fiyat-hareketi çelişkisi ve nihai IG yürütme güvenliği değişmemiştir.
