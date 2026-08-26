@@ -7,15 +7,20 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from dataclasses import dataclass
+import logging
 from typing import Callable, Mapping, Sequence
 
 from .analyst import analyze_market
 from .context import CalendarEvent, NewsItem
+from .data_integrity import assess_price_family_coherence
 from .decision import ExecutionQuality
 from .market_data import CandleSeries, MarketDataUnavailable, MultiTimeframeData, normalize_candles
 from .models import MarketAnalysis, Timeframe
 from .reporting import render_telegram_analysis
 from .yfinance_provider import REQUIRED_HISTORY, YFinanceProvider
+
+
+LOG = logging.getLogger("market_analyst.runner")
 
 
 TIMEFRAME_INTERVALS: Mapping[Timeframe, str] = {
@@ -136,7 +141,25 @@ def build_provider_snapshot(
             f"{symbol} incomplete snapshot; missing {', '.join(missing)}"
             + (f" | detail={detail}" if detail else "")
         )
-    return MultiTimeframeData(symbol, series, fetched_at)
+    snapshot = MultiTimeframeData(symbol, series, fetched_at)
+    if is_commodity:
+        integrity = assess_price_family_coherence(snapshot)
+        if hasattr(provider, "record_price_family_integrity"):
+            provider.record_price_family_integrity(symbol, integrity)
+        LOG.info(
+            "PRICE_FAMILY_INTEGRITY | symbol=%s | result=%s | max_ratio=%s | "
+            "allowed_ratio=%.2f | providers=%s | blockers=%s",
+            symbol, "PASS" if integrity.passed else "BLOCK",
+            f"{integrity.max_ratio:.4f}" if integrity.max_ratio is not None else "unknown",
+            integrity.allowed_ratio,
+            ",".join(f"{key}:{value}" for key, value in integrity.providers.items()),
+            ",".join(item.split(":", 1)[0] for item in integrity.blockers) or "none",
+        )
+        if not integrity.passed:
+            raise MarketDataUnavailable(
+                f"{symbol} PRICE_FAMILY_INTEGRITY_BLOCK | " + " | ".join(integrity.blockers)
+            )
+    return snapshot
 
 
 def analysis_history_limit(provider, symbol: str, timeframe: Timeframe, default: int = 260) -> int:

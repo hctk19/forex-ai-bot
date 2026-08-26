@@ -24,10 +24,17 @@ class SignalSafetyAssessment:
     blockers: Sequence[str]
     warnings: Sequence[str]
     metrics: Mapping[str, object]
+    hard_blockers: Sequence[str] = ()
+    soft_flags: Sequence[str] = ()
 
     @property
     def primary_code(self) -> str:
-        return str(self.blockers[0]).split(":", 1)[0] if self.blockers else "PASS"
+        source = self.hard_blockers or self.blockers
+        return str(source[0]).split(":", 1)[0] if source else "PASS"
+
+    @property
+    def requires_ai_review(self) -> bool:
+        return self.passed and bool(self.soft_flags)
 
 
 @dataclass(frozen=True)
@@ -57,12 +64,19 @@ def assess_signal_safety(analysis: MarketAnalysis) -> SignalSafetyAssessment:
     indicators = indicators if isinstance(indicators, Sequence) and not isinstance(indicators, (str, bytes)) else ()
     direction = analysis.decision.value
     profile = get_asset_profile(analysis.asset)
-    blockers: list[str] = []
+    hard_blockers: list[str] = []
+    soft_flags: list[str] = []
     warnings: list[str] = []
 
     minimum_confidence = _env_float("STRICT_MIN_CONFIDENCE", 64.0)
-    if analysis.confidence < minimum_confidence:
-        blockers.append(
+    absolute_minimum_confidence = _env_float("STRICT_ABSOLUTE_MIN_CONFIDENCE", 55.0)
+    if analysis.confidence < absolute_minimum_confidence:
+        hard_blockers.append(
+            f"CONFIDENCE_HARD_FLOOR: güven %{analysis.confidence}; mutlak minimum "
+            f"%{absolute_minimum_confidence:.0f}."
+        )
+    elif analysis.confidence < minimum_confidence:
+        soft_flags.append(
             f"LOW_CONFIDENCE: güven %{analysis.confidence}; sıkı mod minimumu %{minimum_confidence:.0f}."
         )
 
@@ -73,9 +87,9 @@ def assess_signal_safety(analysis: MarketAnalysis) -> SignalSafetyAssessment:
     minimum_margin = _env_float("STRICT_MIN_TREND_WEIGHT_MARGIN", 20.0)
     maximum_opposing = _env_float("STRICT_MAX_OPPOSING_TREND_WEIGHT", 20.0)
     if margin is None:
-        blockers.append("TREND_EVIDENCE_UNAVAILABLE: yön ağırlıkları son kontrolde mevcut değil.")
+        hard_blockers.append("TREND_EVIDENCE_UNAVAILABLE: yön ağırlıkları son kontrolde mevcut değil.")
     elif margin < minimum_margin or opposing > maximum_opposing:
-        blockers.append(
+        soft_flags.append(
             f"MTF_CONFLICT: baskın/karşıt ağırlık {dominant:.0f}/{opposing:.0f}; "
             f"minimum fark {minimum_margin:.0f}, maksimum karşıt {maximum_opposing:.0f}."
         )
@@ -84,7 +98,7 @@ def assess_signal_safety(analysis: MarketAnalysis) -> SignalSafetyAssessment:
         MarketRegime.WEAK_TREND, MarketRegime.RANGE, MarketRegime.MEAN_REVERSION,
         MarketRegime.COMPRESSION, MarketRegime.ACCUMULATION, MarketRegime.DISTRIBUTION,
     }:
-        blockers.append(f"REGIME_NOT_STRICT: {analysis.regime.value} rejimi yeni giriş için sıkı moda uygun değil.")
+        soft_flags.append(f"REGIME_NOT_STRICT: {analysis.regime.value} rejimi yeni giriş için AI teyidi gerektiriyor.")
 
     bollinger = _indicator(indicators, "Bollinger20x2")
     rsi = _indicator(indicators, "RSI14")
@@ -92,27 +106,27 @@ def assess_signal_safety(analysis: MarketAnalysis) -> SignalSafetyAssessment:
     rsi_value = _number(rsi.get("value")) if rsi else None
     bb_limit = _env_float("STRICT_BOLLINGER_CHASE_LIMIT", 0.95)
     if direction == "BUY" and bb_position is not None and bb_position >= bb_limit:
-        blockers.append(f"CHASE_BOLLINGER: alış fiyatı Bollinger aralığının %{bb_position * 100:.0f} seviyesinde.")
+        soft_flags.append(f"CHASE_BOLLINGER: alış fiyatı Bollinger aralığının %{bb_position * 100:.0f} seviyesinde.")
     if direction == "SELL" and bb_position is not None and bb_position <= 1.0 - bb_limit:
-        blockers.append(f"CHASE_BOLLINGER: satış fiyatı Bollinger aralığının %{bb_position * 100:.0f} seviyesinde.")
+        soft_flags.append(f"CHASE_BOLLINGER: satış fiyatı Bollinger aralığının %{bb_position * 100:.0f} seviyesinde.")
     if direction == "BUY" and rsi_value is not None and rsi_value >= _env_float("STRICT_RSI_HIGH", 70.0):
-        blockers.append(f"CHASE_RSI: alış momentumu RSI {rsi_value:.1f} ile aşırı uzamış.")
+        soft_flags.append(f"CHASE_RSI: alış momentumu RSI {rsi_value:.1f} ile aşırı uzamış.")
     if direction == "SELL" and rsi_value is not None and rsi_value <= _env_float("STRICT_RSI_LOW", 30.0):
-        blockers.append(f"CHASE_RSI: satış momentumu RSI {rsi_value:.1f} ile aşırı uzamış.")
+        soft_flags.append(f"CHASE_RSI: satış momentumu RSI {rsi_value:.1f} ile aşırı uzamış.")
 
     validation = analysis.trade_plan_validation
     stop_atr = _number(getattr(validation, "stop_atr_multiple", None))
     minimum_stop_atr = _minimum_stop_atr(profile.asset_class)
     if stop_atr is None:
-        blockers.append("STOP_EVIDENCE_UNAVAILABLE: stop/ATR oranı mevcut değil.")
+        hard_blockers.append("STOP_EVIDENCE_UNAVAILABLE: stop/ATR oranı mevcut değil.")
     elif stop_atr < minimum_stop_atr:
-        blockers.append(
+        hard_blockers.append(
             f"STOP_TOO_TIGHT: stop {stop_atr:.2f} ATR; {profile.asset_class.value} sıkı mod minimumu {minimum_stop_atr:.2f} ATR."
         )
 
     opposing_zone = _opposing_zone(analysis)
     if opposing_zone is not None:
-        blockers.append(
+        hard_blockers.append(
             f"OPPOSING_ZONE_ENTRY: giriş {opposing_zone} bölgesinin içinde; kırılım teyidi olmadan işlem açılamaz."
         )
 
@@ -121,13 +135,13 @@ def assess_signal_safety(analysis: MarketAnalysis) -> SignalSafetyAssessment:
     expected_macd = "bullish" if direction == "BUY" else "bearish"
     if macd_direction and macd_direction not in {expected_macd, "neutral"}:
         if analysis.regime in {MarketRegime.BREAKOUT, MarketRegime.WEAK_TREND} or (margin is not None and margin < 45):
-            blockers.append(f"MOMENTUM_CONFLICT: MACD yönü {macd_direction}, plan yönü {direction}.")
+            soft_flags.append(f"MOMENTUM_CONFLICT: MACD yönü {macd_direction}, plan yönü {direction}.")
         else:
             warnings.append(f"MOMENTUM_WARNING: MACD yönü {macd_direction}, plan yönü {direction}.")
 
     adx_slope = _number(technical.get("adx_slope"))
     if analysis.regime == MarketRegime.BREAKOUT and adx_slope is not None and adx_slope < -0.5:
-        blockers.append(f"BREAKOUT_FADING: kırılım rejiminde ADX eğimi {adx_slope:+.2f}/mum.")
+        soft_flags.append(f"BREAKOUT_FADING: kırılım rejiminde ADX eğimi {adx_slope:+.2f}/mum.")
 
     metrics = {
         "applicable": True,
@@ -142,8 +156,15 @@ def assess_signal_safety(analysis: MarketAnalysis) -> SignalSafetyAssessment:
         "stop_atr": stop_atr,
         "minimum_stop_atr": minimum_stop_atr,
         "regime": analysis.regime.value,
+        "absolute_minimum_confidence": absolute_minimum_confidence,
+        "hard_blocker_codes": tuple(item.split(":", 1)[0] for item in hard_blockers),
+        "soft_flag_codes": tuple(item.split(":", 1)[0] for item in soft_flags),
     }
-    return SignalSafetyAssessment(not blockers, tuple(blockers), tuple(warnings), metrics)
+    all_issues = tuple((*hard_blockers, *soft_flags))
+    return SignalSafetyAssessment(
+        not hard_blockers, all_issues, tuple(warnings), metrics,
+        tuple(hard_blockers), tuple(soft_flags),
+    )
 
 
 def assess_live_execution(

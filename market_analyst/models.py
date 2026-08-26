@@ -279,6 +279,13 @@ class TradeAIReview:
     reviewed_at: datetime
     available: bool = True
     web_research: TradeWebResearch | None = None
+    timing: str = "ENTER_NOW"
+    evidence_balance: str = "SUPPORTS"
+    data_quality_acceptable: bool = True
+    event_risk_acceptable: bool = True
+    correlation_consistent: bool = True
+    session_execution_acceptable: bool = True
+    holistic_assessment: str = ""
 
     def __post_init__(self) -> None:
         if not 0 <= self.confidence <= 100:

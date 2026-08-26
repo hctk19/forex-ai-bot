@@ -223,6 +223,7 @@ def web_research_snapshot(analysis: MarketAnalysis) -> dict[str, object]:
         raise ValueError("Web research requires a validated deterministic trade plan.")
     return {
         "symbol": analysis.asset, "direction": analysis.decision.value,
+        "candidate_created_at": analysis.created_at.isoformat(),
         "quality": analysis.setup_quality.value, "regime": analysis.regime.value,
         "entry": [idea.entry_low, idea.entry_high], "sl": idea.invalidation,
         "targets": list(idea.targets), "reference_price": validation.reference_price,
@@ -234,6 +235,10 @@ def web_research_snapshot(analysis: MarketAnalysis) -> dict[str, object]:
             "for": [_compact_text(item.summary, 300) for item in analysis.reasons_for[:6]],
             "against": [_compact_text(item.summary, 300) for item in analysis.reasons_against[:6]],
         },
+        "signal_safety": analysis.review_context.get("signal_safety", {}),
+        "correlation": analysis.review_context.get("correlation_evidence", {}),
+        "session": analysis.review_context.get("session", {}),
+        "data_integrity": analysis.review_context.get("data_integrity", {}),
     }
 
 
@@ -242,25 +247,41 @@ def build_web_research_prompt(snapshot: Mapping[str, object]) -> str:
     return (
         "Use web search now. This is current-event validation for an already-created deterministic "
         "trade candidate; never create, reverse, or change the trade or its levels. Respond in Turkish "
-        "with concise professional trader language. Investigate only the last few hours, current trading "
-        "day, and upcoming high-impact events relevant to the trade horizon. Prefer official central "
+        "with concise professional trader language. Investigate the last few hours, current trading "
+        "day, already-priced market reaction and upcoming high-impact events relevant to the trade "
+        "horizon. Search both sides of the thesis instead of collecting only confirming headlines. "
+        "Prefer official central "
         "banks, government/statistical agencies, EIA, recognized newswires and reputable financial "
         "publications. Do not invent headlines, URLs, publication times, events or claims. Include a "
         "source only when web search actually returned it; published_at must be null unless the source "
         "provides it. Distinguish NO_RELEVANT_CURRENT_INFO from UNAVAILABLE. Assess source quality, "
-        "freshness, direct relevance and magnitude; one weak headline is not an automatic rejection.\n\n"
+        "freshness, direct relevance, market impact and magnitude; one weak headline is not an automatic "
+        "rejection. Explicitly distinguish a fresh catalyst from stale background information and state "
+        "whether the reported move may already be priced in. Evaluate central-bank/rate, yield, currency, "
+        "risk-sentiment, supply/demand, geopolitical and scheduled-event channels that actually apply.\n\n"
         f"Instrument-specific scope: {_instrument_scope(symbol)}\n\n"
-        "Deterministic candidate JSON:\n" + json.dumps(snapshot, ensure_ascii=False, sort_keys=True)
+        "Deterministic candidate JSON:\n"
+        + json.dumps(snapshot, default=_json_default, ensure_ascii=False, sort_keys=True)
     )
 
 
 def _instrument_scope(symbol: str) -> str:
     if symbol == "XAU/USD":
         return "USD, Fed, US yields, inflation/rates, geopolitics and material gold developments."
+    if symbol == "XAG/USD":
+        return "USD, Fed, US yields, industrial demand, China activity, risk sentiment and material silver developments."
     if symbol in {"WTI", "BRENT"}:
         return "OPEC/OPEC+, EIA, inventories, supply disruptions, sanctions, geopolitics and demand shocks."
+    if symbol == "NATGAS":
+        return "EIA storage, US weather, LNG flows, production, pipeline outages and seasonal demand."
     if symbol in {"NAS100", "SPX500", "US30"}:
         return "Fed, US yields, major US macro data, market-wide equity/technology and geopolitical risk."
+    if symbol == "AUS200":
+        return "RBA, AUD, China growth, iron ore/commodities, major Australian macro data and ASX-wide risk sentiment."
+    if symbol == "GER40":
+        return "ECB, euro-area yields/data, EUR, German industry and DAX-wide risk sentiment."
+    if symbol == "UK100":
+        return "BoE, GBP, UK yields/data, global commodities and FTSE-wide risk sentiment."
     if "/" in symbol:
         base, quote_currency = symbol.split("/", 1)
         extras = " Include BoJ policy, Japanese yields and intervention risk." if "JPY" in {base, quote_currency} else ""
@@ -343,7 +364,10 @@ def _research_from_stored(payload: Mapping[str, object]) -> TradeWebResearch:
 
 def _fingerprint(snapshot: Mapping[str, object], cache_seconds: int) -> str:
     bucket = int(datetime.now(UTC).timestamp()) // cache_seconds
-    raw = json.dumps({"bucket": bucket, "candidate": snapshot}, ensure_ascii=False, sort_keys=True)
+    raw = json.dumps(
+        {"bucket": bucket, "candidate": snapshot}, default=_json_default,
+        ensure_ascii=False, sort_keys=True,
+    )
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 

@@ -10,6 +10,7 @@ from typing import Sequence
 from .assets import get_asset_profile
 from .context import CalendarEvent, MacroFactor, NewsItem, assess_context
 from .contextual_evidence import assess_correlations, assess_session
+from .data_integrity import assess_price_family_coherence
 from .decision import ExecutionQuality, decide
 from .market_data import MultiTimeframeData
 from .market_regime import classify_market_regime
@@ -157,6 +158,7 @@ def _review_context(**items) -> dict[str, object]:
     technical = items["technical"]
     setup_technical = items["setup_technical"]
     news_macro = items["news_macro"]
+    integrity = assess_price_family_coherence(data)
     return {
         "asset_class": items["profile"].asset_class.value,
         "reference_price": items["reference_price"],
@@ -195,4 +197,13 @@ def _review_context(**items) -> dict[str, object]:
         "chase_protection": "passed",
         "news_articles_count": len(news_macro.events) if news_macro else 0,
         "closed_candle_timeframes": [timeframe.value for timeframe in data.series],
+        "latest_closed_candles": {
+            timeframe.value: {
+                "timestamp": series.latest.timestamp.isoformat(),
+                "close": series.latest.close,
+                "provider": series.provider,
+            }
+            for timeframe, series in data.series.items()
+        },
+        "data_integrity": integrity.as_context(),
     }

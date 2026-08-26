@@ -138,12 +138,28 @@ class OpenAITradeReviewer:
 
     def _unavailable(self, summary: str) -> TradeAIReview:
         return TradeAIReview(
-            TradeAIVerdict.NO_OPINION, 0, summary, summary,
-            "Teknik değerlendirme yapılamadı.", "Yapı değerlendirmesi yapılamadı.",
-            "Entry/SL/TP seviyeleri AI tarafından incelenemedi.",
-            "Haber ve makro değerlendirmesi yapılamadı.",
-            "Risk değerlendirmesi yapılamadı.", (summary,), False, False,
-            self.model, datetime.now(UTC), False,
+            verdict=TradeAIVerdict.NO_OPINION,
+            confidence=0,
+            summary=summary,
+            decision_reason=summary,
+            technical_assessment="Teknik değerlendirme yapılamadı.",
+            structure_assessment="Yapı değerlendirmesi yapılamadı.",
+            level_assessment="Entry/SL/TP seviyeleri AI tarafından incelenemedi.",
+            news_macro_assessment="Haber ve makro değerlendirmesi yapılamadı.",
+            risk_assessment="Risk değerlendirmesi yapılamadı.",
+            warnings=(summary,),
+            levels_plausible=False,
+            risk_acceptable=False,
+            model=self.model,
+            reviewed_at=datetime.now(UTC),
+            available=False,
+            timing="AVOID",
+            evidence_balance="INSUFFICIENT",
+            data_quality_acceptable=False,
+            event_risk_acceptable=False,
+            correlation_consistent=False,
+            session_execution_acceptable=False,
+            holistic_assessment=summary,
         )
 
     def _count(self, review: TradeAIReview) -> None:
@@ -192,6 +208,13 @@ class OpenAITradeReviewer:
                 reviewed_at=datetime.fromisoformat(payload["reviewed_at"]),
                 available=bool(payload.get("available", True)),
                 web_research=_web_research_from_payload(payload.get("web_research")),
+                timing=str(payload.get("timing", "ENTER_NOW")),
+                evidence_balance=str(payload.get("evidence_balance", "SUPPORTS")),
+                data_quality_acceptable=bool(payload.get("data_quality_acceptable", True)),
+                event_risk_acceptable=bool(payload.get("event_risk_acceptable", True)),
+                correlation_consistent=bool(payload.get("correlation_consistent", True)),
+                session_execution_acceptable=bool(payload.get("session_execution_acceptable", True)),
+                holistic_assessment=str(payload.get("holistic_assessment", "")),
             )
         except (KeyError, TypeError, ValueError, json.JSONDecodeError):
             return None
@@ -225,6 +248,18 @@ def trade_review_schema() -> dict[str, object]:
         "warnings": {"type": "array", "items": {"type": "string"}},
         "levels_plausible": {"type": "boolean"},
         "risk_acceptable": {"type": "boolean"},
+        "timing": {
+            "type": "string", "enum": ["ENTER_NOW", "WAIT_RETEST", "AVOID"],
+        },
+        "evidence_balance": {
+            "type": "string",
+            "enum": ["SUPPORTS", "MIXED", "CONTRADICTS", "INSUFFICIENT"],
+        },
+        "data_quality_acceptable": {"type": "boolean"},
+        "event_risk_acceptable": {"type": "boolean"},
+        "correlation_consistent": {"type": "boolean"},
+        "session_execution_acceptable": {"type": "boolean"},
+        "holistic_assessment": {"type": "string"},
     }
     return {
         "type": "object", "additionalProperties": False,
@@ -246,7 +281,8 @@ def trade_review_snapshot(analysis: MarketAnalysis) -> dict[str, object]:
             "market_structure", "price_action", "volatility",
             "news_macro_narrative", "economic_calendar_events",
             "macro_observations", "correlation_evidence", "session", "execution",
-            "closed_candle_timeframes",
+            "closed_candle_timeframes", "latest_closed_candles",
+            "signal_safety", "data_integrity",
         )
         if key in context
     }
@@ -255,6 +291,7 @@ def trade_review_snapshot(analysis: MarketAnalysis) -> dict[str, object]:
     compact_context["news_macro_narrative"] = _bounded(compact_context.get("news_macro_narrative"), 1500)
     return {
         "symbol": analysis.asset,
+        "candidate_created_at": analysis.created_at.isoformat(),
         "decision": analysis.decision.value,
         "quality": analysis.setup_quality.value,
         "deterministic_confidence": analysis.confidence,
@@ -283,25 +320,38 @@ def trade_review_snapshot(analysis: MarketAnalysis) -> dict[str, object]:
         "reasons_against": [asdict(item) for item in analysis.reasons_against[:8]],
         "data_quality_notes": [_bounded(item, 300) for item in analysis.data_quality_notes[:8]],
         "web_research": asdict(analysis.web_research) if analysis.web_research else None,
-        "evidence_version": "trade-plan-v1",
+        "evidence_version": "holistic-trade-review-v2",
     }
 
 
 def build_trade_review_prompt(snapshot: Mapping[str, object]) -> str:
     return (
-        "Respond in Turkish. Use concise, professional trading language. "
-        "Review ONLY the supplied evidence. Never invent news, prices, indicators, "
-        "support/resistance or events. Do not alter or manufacture Entry, SL or TP levels. "
+        "Respond in Turkish. Never invent news, prices, indicators or events. "
         "Do not invent or infer unnamed support/resistance levels. "
-        "Do not turn WAIT into BUY/SELL and do not change BUY to SELL or SELL to BUY. "
-        "Be skeptical about unrealistic Entry/SL/TP distances. Check that targets are "
-        "supported by supplied real zones and that SL reflects structural invalidation. "
-        "Treat missing news as missing news, not neutral news. If evidence is insufficient, "
-        "return NO_OPINION. Keep deterministic, RSS/calendar and web-research provenance separate. "
-        "Fresh, directly relevant, high-quality contradictory web evidence may justify REJECT, but a "
-        "single weak headline must not automatically override technicals. APPROVE is logically valid "
-        "only when levels_plausible and risk_acceptable are both true. The deterministic engine owns "
-        "every hard safety gate.\n\n"
+        "Türkçe yanıt ver ve kısa, profesyonel işlem dili kullan. Sen bir onay makinesi değil, "
+        "şüpheci ve gerçekçi bir son risk değerlendiricisisin. Yalnızca sağlanan kanıtı kullan; "
+        "haber, fiyat, gösterge, destek/direnç veya olay uydurma. Entry, SL ve TP seviyelerini "
+        "değiştirme; yön oluşturma ya da tersine çevirme. Deterministik hard güvenlik kapıları "
+        "sana ait değildir ve asla aşılamaz.\n\n"
+        "Kararı şu sırayla ve birlikte değerlendir: "
+        "(1) veri kaynağı/tazelik/ölçek bütünlüğü, "
+        "(2) M5-M15-H1-H4 giriş zamanlaması ile D1-W1 ana bağlamı, "
+        "(3) piyasa yapısı, gerçek bölgeler ve invalidasyon, "
+        "(4) Bollinger/RSI/MACD/ADX uzaması ve hareketin zaten fiyatlanıp fiyatlanmadığı, "
+        "(5) volatilite, likidite, spread, seans ve girişin kaçırılıp kaçırılmadığı, "
+        "(6) ekonomik takvim, güncel haber/web araştırması, merkez bankası ve jeopolitik risk, "
+        "(7) korelasyonlar ve risk iştahı, "
+        "(8) Entry-SL-TP yapısal mantığı ve gerçek RR. Teknik göstergeler tek başına APPROVE "
+        "nedeni değildir. Eksik haber nötr haber değildir; yetersiz kanıtta NO_OPINION ver. "
+        "Tek bir zayıf başlık teknik yapıyı otomatik bozmaz; ancak taze, doğrudan ilgili ve "
+        "yüksek etkili karşıt kanıt reddetme nedenidir.\n\n"
+        "APPROVE yalnızca timing=ENTER_NOW, veri/olay/korelasyon/seans-yürütme kontrollerinin "
+        "tamamı kabul edilebilir, seviyeler makul, risk kabul edilebilir ve kanıt dengesi "
+        "SUPPORTS olduğunda verilmelidir. Kanıt dengesi MIXED ise ancak belirgin üstünlük ve "
+        "yüksek güven varsa APPROVE düşünülebilir. Giriş uzamışsa WAIT_RETEST; açık çelişki, "
+        "veri sorunu veya uygunsuz olay riski varsa AVOID/REJECT kullan. holistic_assessment "
+        "alanında teknik, makro-haber, korelasyon, zamanlama ve riski tek bir gerçekçi sonuçta "
+        "birleştir.\n\n"
         "Deterministic trade candidate JSON:\n"
         + json.dumps(snapshot, default=_json_default, ensure_ascii=False, sort_keys=True)
     )
@@ -335,6 +385,13 @@ def _review_from_payload(
         risk_acceptable=bool(payload["risk_acceptable"]),
         model=model, reviewed_at=datetime.now(UTC), available=True,
         web_research=web_research,
+        timing=str(payload.get("timing", "ENTER_NOW")),
+        evidence_balance=str(payload.get("evidence_balance", "SUPPORTS")),
+        data_quality_acceptable=bool(payload.get("data_quality_acceptable", True)),
+        event_risk_acceptable=bool(payload.get("event_risk_acceptable", True)),
+        correlation_consistent=bool(payload.get("correlation_consistent", True)),
+        session_execution_acceptable=bool(payload.get("session_execution_acceptable", True)),
+        holistic_assessment=str(payload.get("holistic_assessment", payload.get("summary", ""))),
     )
 
 

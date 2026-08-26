@@ -342,21 +342,39 @@ def _scan_once_impl(
                 safety_context["signal_safety"] = {
                     "passed": safety.passed,
                     "blockers": tuple(safety.blockers),
+                    "hard_blockers": tuple(safety.hard_blockers),
+                    "soft_flags": tuple(safety.soft_flags),
+                    "requires_ai_review": safety.requires_ai_review,
                     "warnings": tuple(safety.warnings),
                     "metrics": dict(safety.metrics),
                 }
                 analysis = replace(analysis, review_context=safety_context)
+                safety_result = (
+                    "SETUP_WATCH" if safety.hard_blockers
+                    else "AI_REVIEW_REQUIRED" if safety.requires_ai_review
+                    else "PASS"
+                )
                 LOG.info(
                     "SIGNAL_SAFETY_GATE | symbol=%s | direction=%s | result=%s | "
-                    "blockers=%s | warnings=%s",
+                    "hard_blockers=%s | soft_flags=%s | warnings=%s",
                     profile.symbol, analysis.decision.value,
-                    "PASS" if safety.passed else "SETUP_WATCH",
-                    ",".join(item.split(":", 1)[0] for item in safety.blockers) or "none",
+                    safety_result,
+                    ",".join(item.split(":", 1)[0] for item in safety.hard_blockers) or "none",
+                    ",".join(item.split(":", 1)[0] for item in safety.soft_flags) or "none",
                     ",".join(item.split(":", 1)[0] for item in safety.warnings) or "none",
                 )
-                if not safety.passed:
+                if safety.hard_blockers:
                     counts["SETUP_WATCH"] += 1
-                    analysis = _safety_watch(analysis, safety.blockers)
+                    analysis = _safety_watch(analysis, safety.hard_blockers)
+                elif safety.requires_ai_review and not openai_enabled:
+                    counts["SETUP_WATCH"] += 1
+                    analysis = _safety_watch(
+                        analysis,
+                        (
+                            *safety.soft_flags,
+                            "AI_REVIEW_REQUIRED: bağlamsal riskler zorunlu AI incelemesi olmadan aşılamaz.",
+                        ),
+                    )
             trend_path = _trend_path_diagnostic(analysis, raw_direction)
             if trend_path is not None:
                 LOG.info(
@@ -683,9 +701,17 @@ def _finalize_pending_analyses(
                     analysis = replace(analysis, ai_review=review)
                     LOG.info(
                         "AI_TRADE_REVIEW | symbol=%s | candidate=%s | quality=%s | "
-                        "verdict=%s | confidence=%s | reason=%s",
+                        "verdict=%s | confidence=%s | timing=%s | evidence_balance=%s | "
+                        "data_quality=%s | event_risk=%s | correlation=%s | "
+                        "session_execution=%s | reason=%s",
                         profile.symbol, analysis.decision.value, analysis.setup_quality.value,
                         review.verdict.value, review.confidence,
+                        getattr(review, "timing", "UNKNOWN"),
+                        getattr(review, "evidence_balance", "UNKNOWN"),
+                        str(bool(getattr(review, "data_quality_acceptable", False))).lower(),
+                        str(bool(getattr(review, "event_risk_acceptable", False))).lower(),
+                        str(bool(getattr(review, "correlation_consistent", False))).lower(),
+                        str(bool(getattr(review, "session_execution_acceptable", False))).lower(),
                         _trade_review_log_reason(review, web_research),
                     )
                     block_code = _ai_block_code(review, required=ai_required)
@@ -854,10 +880,17 @@ def _select_ai_review_candidate(candidates):
     def selection_key(item):
         analysis = item["analysis"]
         quality = 2 if analysis.setup_quality == SetupQuality.A_PLUS else 1
+        safety = (
+            analysis.review_context.get("signal_safety", {})
+            if isinstance(analysis.review_context, dict) else {}
+        )
+        soft_risk_count = (
+            len(safety.get("soft_flags", ())) if isinstance(safety, dict) else 0
+        )
         validation = analysis.trade_plan_validation
         rr_values = tuple(validation.tp_rr_values) if validation is not None and validation.is_valid else ()
         actual_rr = max(rr_values, default=0.0)
-        return (-quality, -analysis.confidence, -actual_rr, analysis.asset)
+        return (-quality, soft_risk_count, -analysis.confidence, -actual_rr, analysis.asset)
 
     return sorted(candidates, key=selection_key)[0]
 
@@ -1340,14 +1373,43 @@ def _next_scan_wait(interval_seconds: float, elapsed_seconds: float) -> float:
 def _ai_block_code(review, *, required: bool) -> str | None:
     if review.verdict == TradeAIVerdict.REJECT:
         return "AI_REJECTED"
-    if review.verdict == TradeAIVerdict.APPROVE and (
-        not review.levels_plausible or not review.risk_acceptable
-    ):
-        return "AI_REJECTED"
     if required and not review.available:
         return "AI_REVIEW_UNAVAILABLE"
     if required and review.verdict == TradeAIVerdict.NO_OPINION:
         return "AI_NO_OPINION"
+    if review.verdict == TradeAIVerdict.APPROVE:
+        try:
+            configured_minimum = int(os.getenv("AI_TRADE_REVIEW_MIN_CONFIDENCE", "60"))
+        except ValueError:
+            configured_minimum = 60
+        minimum_confidence = max(0, min(100, configured_minimum))
+        timing = str(getattr(review, "timing", "ENTER_NOW")).upper()
+        balance = str(getattr(review, "evidence_balance", "SUPPORTS")).upper()
+        web = getattr(review, "web_research", None)
+        try:
+            web_confidence_floor = int(os.getenv("AI_WEB_CONTRADICTION_MIN_CONFIDENCE", "60"))
+        except ValueError:
+            web_confidence_floor = 60
+        web_contradiction = bool(
+            web is not None
+            and web.overall_web_bias == TradeWebBias.CONTRADICTS
+            and int(getattr(web, "confidence", 0)) >= web_confidence_floor
+        )
+        material_failure = any((
+            review.confidence < minimum_confidence,
+            not review.levels_plausible,
+            not review.risk_acceptable,
+            not bool(getattr(review, "data_quality_acceptable", True)),
+            not bool(getattr(review, "event_risk_acceptable", True)),
+            not bool(getattr(review, "correlation_consistent", True)),
+            not bool(getattr(review, "session_execution_acceptable", True)),
+            timing != "ENTER_NOW",
+            balance in {"CONTRADICTS", "INSUFFICIENT"},
+            balance == "MIXED" and review.confidence < max(70, minimum_confidence),
+            web_contradiction,
+        ))
+        if material_failure:
+            return "AI_REJECTED"
     return None
 
 
@@ -2306,6 +2368,17 @@ def _log_ai_status() -> None:
         os.getenv("AI_WEB_RESEARCH_FOR_A", "true").lower(),
         os.getenv("AI_WEB_RESEARCH_FOR_A_PLUS", "true").lower(),
         os.getenv("AI_WEB_RESEARCH_CACHE_SEC", "600"),
+    )
+    LOG.info(
+        "HOLISTIC_AI_POLICY | review_min_confidence=%s | "
+        "web_contradiction_min_confidence=%s | strict_confidence=%s | "
+        "absolute_confidence_floor=%s | commodity_price_family_ratio=%s | "
+        "soft_context_requires_ai=true | hard_math_override=false",
+        os.getenv("AI_TRADE_REVIEW_MIN_CONFIDENCE", "60"),
+        os.getenv("AI_WEB_CONTRADICTION_MIN_CONFIDENCE", "60"),
+        os.getenv("STRICT_MIN_CONFIDENCE", "64"),
+        os.getenv("STRICT_ABSOLUTE_MIN_CONFIDENCE", "55"),
+        os.getenv("COMMODITY_MAX_PRICE_FAMILY_RATIO", "4.0"),
     )
     LOG.info(
         "OPENAI_GUARDRAILS | max_calls_per_scan=%s | news_max_calls_per_scan=%s | "

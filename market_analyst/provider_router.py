@@ -106,6 +106,7 @@ class HybridMarketDataProvider:
         self._twelvedata_persistent: dict[tuple[str, Timeframe], tuple] = {}
         self._commodity_tf: dict[tuple[str, Timeframe], dict[str, object]] = {}
         self._commodity_reference: dict[str, dict[str, object]] = {}
+        self._commodity_integrity: dict[str, dict[str, object]] = {}
         self._week_open_audit_logs: set[tuple[object, ...]] = set()
 
     def begin_scan(self, scan_id: object) -> None:
@@ -115,6 +116,7 @@ class HybridMarketDataProvider:
         self._derived_series = {}
         self._commodity_tf = {}
         self._commodity_reference = {}
+        self._commodity_integrity = {}
         self._week_open_audit_logs = set()
 
     @staticmethod
@@ -1491,6 +1493,16 @@ class HybridMarketDataProvider:
                 "priority": priority,
             }
 
+    def record_price_family_integrity(self, symbol: str, assessment) -> None:
+        if symbol not in IG_COMMODITY_ASSETS:
+            return
+        self._commodity_integrity[symbol] = {
+            "passed": bool(getattr(assessment, "passed", False)),
+            "max_ratio": getattr(assessment, "max_ratio", None),
+            "allowed_ratio": getattr(assessment, "allowed_ratio", None),
+            "blockers": tuple(getattr(assessment, "blockers", ())),
+        }
+
     def commodity_data_status(self) -> tuple[dict[str, object], ...]:
         """Return the authoritative five-commodity end-of-scan readiness."""
         now = _market_data.datetime.now(UTC)
@@ -1551,12 +1563,16 @@ class HybridMarketDataProvider:
                 if timeframes[timeframe].get("display_provider")
             )
             reference_ready = reference is not None
+            integrity = dict(self._commodity_integrity.get(symbol, {}))
+            integrity_ready = bool(integrity.get("passed", True))
             usable_for_analysis = (
                 not missing and not stale and reference_ready
                 and all(timeframes[item]["usable"] for item in COMMODITY_TIMEFRAMES)
+                and integrity_ready
             )
             reason = (
                 "READY" if usable_for_analysis
+                else "PRICE_FAMILY_INTEGRITY_BLOCK" if not integrity_ready
                 else "MISSING_TIMEFRAMES:" + ",".join(missing) if missing
                 else "STALE_TIMEFRAMES:" + ",".join(stale) if stale
                 else "REFERENCE_UNAVAILABLE"
@@ -1571,6 +1587,7 @@ class HybridMarketDataProvider:
                 "selected_providers": selected,
                 "readiness_reason": reason,
                 "usable_for_analysis": usable_for_analysis,
+                "price_family_integrity": integrity,
             }
             LOG.info(
                 "COMMODITY_FINAL_READINESS | symbol=%s | usable=%s | "
@@ -1595,6 +1612,7 @@ class HybridMarketDataProvider:
         self._scan_candles = {}
         self._commodity_tf = {}
         self._commodity_reference = {}
+        self._commodity_integrity = {}
 
     def scan_metrics(self) -> Mapping[str, object]:
         td = self.twelve_data.scan_metrics()

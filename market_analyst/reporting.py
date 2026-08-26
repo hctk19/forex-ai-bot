@@ -172,10 +172,11 @@ def _short_ai_comment(review) -> str:
     if review is None:
         return "AI son kontrolü kullanılamadı."
     source_texts = (
+        getattr(review, "holistic_assessment", ""),
         review.summary,
         review.decision_reason,
-        review.technical_assessment,
         review.news_macro_assessment,
+        review.risk_assessment,
     )
     sentences: list[str] = []
     for source in source_texts:
@@ -194,8 +195,13 @@ def _render_ai(lines: list[str], analysis: MarketAnalysis) -> None:
     lines.extend([
         "", "🤖 AI SON KONTROL",
         f"{_ai_verdict(review.verdict.value, review.available)} | AI Güveni: %{review.confidence}",
+        f"Zamanlama: {getattr(review, 'timing', 'UNKNOWN')} | "
+        f"Kanıt dengesi: {getattr(review, 'evidence_balance', 'UNKNOWN')}",
         "", "KISA YORUM",
-        _natural_commentary(review.summary, review.decision_reason),
+        _natural_commentary(
+            getattr(review, "holistic_assessment", "") or review.summary,
+            review.decision_reason,
+        ),
         "", "🌐 GÜNCEL ARAŞTIRMA",
     ])
     if research is None:
