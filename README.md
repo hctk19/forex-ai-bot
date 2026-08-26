@@ -28,13 +28,15 @@ Actionable bir aday Telegram'a gönderilmeden hemen önce bütün 48 enstrüman 
 
 IG ayarları yalnızca ortam değişkenlerinden okunur: `IG_API_KEY`, `IG_IDENTIFIER`, `IG_PASSWORD`, `IG_ENVIRONMENT=DEMO|LIVE`. MT5 sembolü ile IG REST EPIC aynı kabul edilmez; EPIC authenticated market search ile bulunur ve kalıcı cache'e yazılır.
 
-## Sıkı deterministik mod ve isteğe bağlı AI
+## Hard güvenlik ve bütünsel AI incelemesi
 
 Dokuz doğrulanmış resmî RSS/Atom kaynağı varsayılan olarak etkindir. `NEWS_RSS_URLS` bunları genişletebilir; `NEWS_RSS_MODE=override` ile tamamen değiştirebilir. 24 saatten eski içerikler varsayılan olarak güncel kanıt sayılmaz.
 
-`OPENAI_FEATURES_ENABLED=false` varsayılandır; haber AI, web araştırması ve nihai AI incelemesi hiç çağrılmaz. Bu mod AI'sız gevşek fallback değildir: yalnız sıkı trend farkı, rejim, güven, Bollinger/RSI uzaması, momentum, karşıt bölge ve varlık sınıfına göre minimum stop/ATR kurallarını geçen adaylar IG son fiyat kapısına ulaşır. Geçemeyen adaylar sinyal değildir ve `SETUP_WATCH` olarak loglanır.
+`OPENAI_FEATURES_ENABLED=false` varsayılandır; haber AI, web araştırması ve nihai AI incelemesi hiç çağrılmaz. Bu mod AI'sız gevşek fallback değildir. Geçersiz veya fazla dar SL, karşıt bölge içinde giriş, eksik trend kanıtı, mutlak güven tabanı altı ve emtialarda zaman dilimleri arası fiyat ölçeği uyumsuzluğu hard-block olarak kalır. Bollinger/RSI uzaması, ılımlı düşük güven, MTF çatışması, zayıf rejim ve momentum çelişkisi AI kapalıyken yine `SETUP_WATCH` olur.
 
-OpenAI yeniden istenirse `OPENAI_FEATURES_ENABLED=true`, ilgili `AI_*_ENABLED=true` ve gerekli bütçe değişkenleri açıkça ayarlanmalıdır. Bu durumda web araştırması ve nihai inceleme yine yalnız deterministik kapıları geçmiş adaylarda çalışır.
+OpenAI açıldığında hard-block taşımayan A/A+ adayların bağlamsal riskleri web araştırması ve bütünsel nihai incelemeye gider. Nihai model yalnız teknik göstergelere bakmaz: veri bütünlüğü, M5-H4 giriş zamanlaması, D1-W1 bağlamı, yapı/bölgeler, volatilite, seans, canlı yürütme, ekonomik takvim, güncel haber, korelasyon, hareketin fiyatlanmış olma ihtimali ve gerçek RR birlikte değerlendirilir. `APPROVE` için güncel giriş zamanlaması, kabul edilebilir veri/olay/korelasyon/seans koşulları, makul seviyeler ve minimum AI güveni zorunludur. Güçlü karşıt web kanıtı, `WAIT_RETEST`, veri sorunu veya yetersiz kanıt sinyali engeller.
+
+Aktif günlerde daha yüksek sinyal kapasitesi için Render'da `OPENAI_MAX_CALLS_PER_DAY=30` kullanın. Web araştırması ve nihai inceleme ayrı çağrılardır; daha düşük günlük çağrı sınırı AI tarafından incelenebilecek aday sayısını doğrudan azaltır. Kod günlük sinyal kotası doldurmak için hard güvenliği aşmaz.
 
 ## Sonuç takibi
 
