@@ -106,7 +106,7 @@ def test_price_family_integrity_blocks_wti_point_currency_mixture():
     assert assess_price_family_coherence(coherent).passed
 
 
-def test_provider_snapshot_fails_before_analysis_on_scale_mismatch():
+def test_provider_snapshot_normalizes_allowlisted_ig_scale_before_analysis():
     class Provider:
         @staticmethod
         def is_commodity_symbol(symbol):
@@ -121,7 +121,30 @@ def test_provider_snapshot_fails_before_analysis_on_scale_mismatch():
             price = 8074.0 if timeframe == Timeframe.M5 else 84.0
             return (Candle(NOW - timedelta(hours=1), price, price * 1.01, price * .99, price),)
 
-    with pytest.raises(MarketDataUnavailable, match="PRICE_FAMILY_INTEGRITY_BLOCK"):
+    snapshot = build_provider_snapshot(
+        "WTI", Provider(), limit=1,
+        timeframes=(Timeframe.M5, Timeframe.H1),
+    )
+    assert snapshot.get(Timeframe.M5).latest.close == pytest.approx(80.74)
+    assert snapshot.get(Timeframe.H1).latest.close == pytest.approx(84.0)
+
+
+def test_provider_snapshot_still_fails_on_ambiguous_noncontract_scale():
+    class Provider:
+        @staticmethod
+        def is_commodity_symbol(symbol):
+            return symbol == "WTI"
+
+        @staticmethod
+        def effective_provider_name(_symbol, timeframe):
+            return "ig" if timeframe == Timeframe.M5 else "yfinance"
+
+        @staticmethod
+        def get_completed_candles(_symbol, timeframe, _limit, **_kwargs):
+            price = 430.0 if timeframe == Timeframe.M5 else 84.0
+            return (Candle(NOW - timedelta(hours=1), price, price * 1.01, price * .99, price),)
+
+    with pytest.raises(MarketDataUnavailable, match="PRICE_FAMILY_NORMALIZATION_BLOCK"):
         build_provider_snapshot(
             "WTI", Provider(), limit=1,
             timeframes=(Timeframe.M5, Timeframe.H1),
