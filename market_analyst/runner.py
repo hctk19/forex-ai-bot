@@ -12,7 +12,9 @@ from typing import Callable, Mapping, Sequence
 
 from .analyst import analyze_market
 from .context import CalendarEvent, NewsItem
-from .data_integrity import assess_price_family_coherence
+from .data_integrity import (
+    assess_price_family_coherence, normalize_commodity_price_family,
+)
 from .decision import ExecutionQuality
 from .market_data import CandleSeries, MarketDataUnavailable, MultiTimeframeData, normalize_candles
 from .models import MarketAnalysis, Timeframe
@@ -143,6 +145,45 @@ def build_provider_snapshot(
         )
     snapshot = MultiTimeframeData(symbol, series, fetched_at)
     if is_commodity:
+        normalization = normalize_commodity_price_family(snapshot)
+        LOG.info(
+            "COMMODITY_PRICE_NORMALIZATION | symbol=%s | result=%s | "
+            "anchor=%s | anchor_providers=%s | scales=%s | raw_latest=%s | "
+            "normalized_latest=%s | blockers=%s",
+            symbol,
+            "NORMALIZED" if normalization.applied else (
+                "PASSTHROUGH" if normalization.passed else "BLOCK"
+            ),
+            (
+                f"{normalization.anchor_price:.8g}"
+                if normalization.anchor_price is not None else "not_required"
+            ),
+            ",".join(normalization.anchor_providers) or "none",
+            ",".join(
+                f"{timeframe}:{scale:g}"
+                for timeframe, scale in normalization.scales.items()
+            ) or "none",
+            ",".join(
+                f"{timeframe}:{price:.8g}"
+                for timeframe, price in normalization.raw_latest_prices.items()
+            ) or "none",
+            ",".join(
+                f"{timeframe}:{price:.8g}"
+                for timeframe, price in normalization.normalized_latest_prices.items()
+            ) or "none",
+            ",".join(item.split(":", 1)[0] for item in normalization.blockers)
+            or "none",
+        )
+        if not normalization.passed:
+            if hasattr(provider, "record_price_family_integrity"):
+                provider.record_price_family_integrity(symbol, normalization)
+            raise MarketDataUnavailable(
+                f"{symbol} PRICE_FAMILY_NORMALIZATION_BLOCK | "
+                + " | ".join(normalization.blockers)
+            )
+        snapshot = normalization.data
+        if hasattr(provider, "record_commodity_price_normalization"):
+            provider.record_commodity_price_normalization(symbol, normalization)
         integrity = assess_price_family_coherence(snapshot)
         if hasattr(provider, "record_price_family_integrity"):
             provider.record_price_family_integrity(symbol, integrity)

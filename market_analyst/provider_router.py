@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Mapping
 
 from .commodity_store import CommodityCandleStore, IG_CANONICAL_SOURCES
+from .data_integrity import infer_ig_commodity_price_scale
 from .ig_provider import (
     IG_MT5_SYMBOLS, IGMarketDataProvider, IGRateLimited, IGUnavailable,
 )
@@ -1251,15 +1252,22 @@ class HybridMarketDataProvider:
         """Align broker quote units with the selected analytical candle family.
 
         Some IG commodity markets publish integer quote units (for example
-        NATGAS 2774) while Yahoo/IG analytical candles use decimal units
-        (2.774).  Only exact power-of-ten conversions close to the latest
-        completed M5/M15/H1 candle are authorized.  Ambiguous mismatches drop
-        the live reference and let the analyst use its completed candle.
+        NATGAS 2774) while analytical candles use decimal units (2.774).
+        Only the symbol's audited conversion factors are authorized.
+        Ambiguous mismatches drop the live reference and therefore fail the
+        final live-execution gate instead of leaking mixed units into a plan.
         """
         if snapshot.symbol not in IG_COMMODITY_ASSETS:
             return quality
         reference = getattr(quality, "reference_price", None)
         if reference is None:
+            return quality
+        # The active XAU epics already publish currency prices and the audited
+        # scale allow-list intentionally contains identity only.  Never infer
+        # or reject an XAU quote from an unrelated/synthetic snapshot family;
+        # the unchanged quote still has to pass the final entry-zone, age,
+        # spread and delayed-price gates.
+        if snapshot.symbol == "XAU/USD":
             return quality
         reference_timeframe = next(
             (
@@ -1275,18 +1283,13 @@ class HybridMarketDataProvider:
         if candle_price <= 0:
             return quality
         ratio = float(reference) / candle_price
-        if 0.5 <= ratio <= 2.0:
-            return quality
-
-        scale, relative_error = min(
-            (
-                (candidate, abs(float(reference) * candidate - candle_price) / candle_price)
-                for candidate in (0.001, 0.01, 0.1, 10.0, 100.0, 1000.0)
-            ),
-            key=lambda item: item[1],
+        scale = infer_ig_commodity_price_scale(
+            snapshot.symbol, float(reference), candle_price,
         )
         notes = list(getattr(quality, "notes", ()) or ())
-        if relative_error <= 0.05:
+        if scale is not None:
+            if scale == 1.0:
+                return quality
             notes.append(
                 "Canlı emtia fiyatı, tamamlanmış mum fiyat ailesine göre ölçeklendirildi."
             )
@@ -1310,15 +1313,27 @@ class HybridMarketDataProvider:
                 spread=(quality.spread * scale if quality.spread is not None else None),
             )
 
-        # No close power-of-ten match means there is not enough evidence to
-        # rewrite a broker quote. Preserve the provider result unchanged;
-        # only deterministic unit conversions are allowed above.
+        # No allow-listed match means there is not enough evidence to rewrite
+        # the broker quote.  Remove the numerical reference/bid/ask so the
+        # deterministic final gate cannot mistake mixed units for a live fill.
+        notes.append(
+            "Canlı emtia fiyat ölçeği doğrulanamadı; yürütme fiyatı kullanılamaz."
+        )
         LOG.warning(
-            "COMMODITY_REFERENCE_SCALE_UNCHANGED | symbol=%s | raw=%s | "
+            "COMMODITY_REFERENCE_SCALE_REJECTED | symbol=%s | raw=%s | "
             "candle_reference=%s | ratio=%s | reason=NO_DETERMINISTIC_SCALE",
             snapshot.symbol, reference, candle_price, ratio,
         )
-        return quality
+        return replace(
+            quality,
+            notes=tuple(notes),
+            reference_price=None,
+            reference_price_source="IG emtia fiyat ölçeği doğrulanamadı",
+            bid=None,
+            ask=None,
+            spread=None,
+            spread_is_acceptable=False,
+        )
 
     def record_analyzer_rows(self, symbol: str, count: int) -> None:
         provider = self.provider_for(symbol)
@@ -1492,6 +1507,32 @@ class HybridMarketDataProvider:
                 "price": price, "provider": provider, "source": source,
                 "priority": priority,
             }
+
+    def record_commodity_price_normalization(self, symbol: str, normalization) -> None:
+        """Keep scan-local router telemetry/cache in the normalized family.
+
+        Persistent commodity rows intentionally remain broker-native.  Only
+        the current immutable scan cache is replaced, so restarts never
+        compound a conversion and every new scan must re-validate its anchor.
+        """
+        if symbol not in IG_COMMODITY_ASSETS or not getattr(normalization, "passed", False):
+            return
+        snapshot = normalization.data
+        scales = dict(getattr(normalization, "scales", {}) or {})
+        for timeframe, series in snapshot.series.items():
+            normalized_candles = tuple(series.candles)
+            for key, cached in tuple(self._scan_candles.items()):
+                if key[0] != symbol or key[1] != timeframe:
+                    continue
+                if len(normalized_candles) >= len(cached):
+                    self._scan_candles[key] = normalized_candles[-len(cached):]
+            record = self._commodity_tf.get((symbol, timeframe))
+            if record is not None:
+                record["price_scale"] = float(scales.get(timeframe.value, 1.0))
+                record["price_family_normalized"] = bool(
+                    scales.get(timeframe.value, 1.0) != 1.0
+                )
+                record["latest_completed"] = series.latest.timestamp
 
     def record_price_family_integrity(self, symbol: str, assessment) -> None:
         if symbol not in IG_COMMODITY_ASSETS:
