@@ -62,7 +62,9 @@ FOREX_SYMBOLS = [
     "NZD/CAD",
     "NZD/CHF",
 
-    "CAD/CHF"
+    "CAD/CHF",
+    "EUR/NOK",
+    "GBP/SEK"
 
 ]
 
