@@ -7,6 +7,12 @@ import os
 from math import isfinite
 from typing import Sequence
 
+from .assets import AssetClass, get_asset_profile
+from .execution_distance import (
+    MINIMUM_FX_STOP_ATR,
+    MINIMUM_FX_STOP_PIPS,
+    instrument_distance_unit,
+)
 from .models import PriceZone, Timeframe, TradeIdea, TradePlanValidation, TradeTarget
 from .multi_timeframe import TrendDirection
 
@@ -82,6 +88,14 @@ def build_trade_plan(
             "Yapısal stop girişin doğru tarafında sonlu ve pozitif bir fiyat üretmiyor.",
         )
 
+    stop, safe_stop_note = _normalize_safe_fx_stop(
+        audit_symbol=audit_symbol,
+        direction=direction,
+        reference_price=reference_price,
+        structural_stop=stop,
+        setup_atr=setup_atr,
+        stop_zone=stop_zone,
+    )
     stop_distance = abs(reference_price - stop)
     stop_atr_multiple = stop_distance / setup_atr
     stop_percent = stop_distance / reference_price * 100
@@ -211,6 +225,7 @@ def build_trade_plan(
         tuple(item.rr for item in target_details), (),
         (
             f"Stop kaynağı: {_zone_source(stop_zone)}",
+            *((safe_stop_note,) if safe_stop_note else ()),
             *((bypass_note,) if bypass_note else ()),
             *(f"Hedef kaynağı: {item.source_zone}" for item in target_details),
         ),
@@ -228,7 +243,15 @@ def build_trade_plan(
         reference_price + entry_half_width,
         stop,
         targets,
-        "Stop, M15/M5 yapısal geçersizlik seviyesi ve ATR tamponıyla belirlenmiştir; seviyeler broker üzerinde doğrulanmalıdır.",
+        (
+            "Stop, M15/M5 yapısal geçersizlik seviyesi ve ATR tamponıyla "
+            "belirlenmiştir; manuel yürütme için gereken güvenli minimum mesafe "
+            "yapının dışına doğru uygulanmış ve RR yeniden doğrulanmıştır; seviyeler "
+            "broker üzerinde doğrulanmalıdır."
+            if safe_stop_note else
+            "Stop, M15/M5 yapısal geçersizlik seviyesi ve ATR tamponıyla "
+            "belirlenmiştir; seviyeler broker üzerinde doğrulanmalıdır."
+        ),
         tuple(item.rationale for item in target_details),
         reference_price,
         reference_price_source,
@@ -236,6 +259,63 @@ def build_trade_plan(
         target_details,
     )
     return idea, validation
+
+
+def _normalize_safe_fx_stop(
+    *, audit_symbol: str, direction: TrendDirection, reference_price: float,
+    structural_stop: float, setup_atr: float, stop_zone: PriceZone,
+) -> tuple[float, str | None]:
+    """Widen a real FX structural stop to the manual-execution safety floor.
+
+    The stop is only moved farther beyond the already validated invalidation
+    zone.  Targets are not moved; the caller recomputes every RR value from
+    the widened risk distance and blocks the plan when minimum RR no longer
+    holds.  This removes the starvation bug without allowing a tight stop to
+    bypass the execution-distance gate.
+    """
+    if os.getenv("SAFE_FX_STOP_NORMALIZATION_ENABLED", "true").strip().lower() != "true":
+        return structural_stop, None
+    try:
+        profile = get_asset_profile(audit_symbol)
+    except (KeyError, ValueError):
+        return structural_stop, None
+    if profile.asset_class != AssetClass.FOREX:
+        return structural_stop, None
+    unit_size, unit = instrument_distance_unit(audit_symbol, profile)
+    required_distance = max(
+        MINIMUM_FX_STOP_PIPS * unit_size,
+        MINIMUM_FX_STOP_ATR * setup_atr,
+    )
+    original_distance = abs(reference_price - structural_stop)
+    if original_distance + max(1e-12, reference_price * 1e-12) >= required_distance:
+        return structural_stop, None
+    normalized_stop = (
+        reference_price - required_distance
+        if direction == TrendDirection.BULLISH
+        else reference_price + required_distance
+    )
+    if not _positive(normalized_stop):
+        return structural_stop, None
+    original_units = original_distance / unit_size
+    normalized_units = required_distance / unit_size
+    note = (
+        "Yapısal stop manuel yürütme güvenliği için yapının dışına genişletildi: "
+        f"{original_units:.2f} {unit} / {original_distance / setup_atr:.2f} ATR -> "
+        f"{normalized_units:.2f} {unit} / {required_distance / setup_atr:.2f} ATR; "
+        "hedefler korunarak gerçek RR yeniden hesaplandı."
+    )
+    LOG.info(
+        "EXECUTION_SAFE_STOP_NORMALIZATION | symbol=%s | direction=%s | "
+        "zone_timeframe=%s | zone_label=%s | original_stop=%s | "
+        "normalized_stop=%s | original_distance_%s=%s | "
+        "normalized_distance_%s=%s | original_distance_atr=%s | "
+        "normalized_distance_atr=%s | result=APPLIED",
+        audit_symbol, direction.value, stop_zone.timeframe.value,
+        stop_zone.label, structural_stop, normalized_stop,
+        unit, original_units, unit, normalized_units,
+        original_distance / setup_atr, required_distance / setup_atr,
+    )
+    return normalized_stop, note
 
 
 def _nearest_stop_zone(
