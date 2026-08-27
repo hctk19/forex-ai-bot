@@ -302,6 +302,9 @@ def _scan_once_impl(
                 twelvedata_seconds += data_elapsed
             analysis_started = time.monotonic()
             _update_pending_signals(memory, profile.symbol, snapshot, now)
+            confirmed_setup_watches = _observe_setup_watches(
+                memory, profile.symbol, snapshot, now,
+            )
             market_state = _market_state(snapshot)
             news_macro = intelligence.build(
                 profile.symbol, articles, calendar, observations, None,
@@ -321,6 +324,9 @@ def _scan_once_impl(
                 snapshot, created_at=now, events=events, news=news, macro_factors=macro,
                 execution=execution, news_macro=news_macro, macro_observations=observations,
             )
+            analysis = _attach_confirmed_setup_watches(
+                analysis, confirmed_setup_watches,
+            )
             analysis = _apply_data_freshness_gate(
                 analysis, profile, provider, snapshot, now, freshness,
             )
@@ -332,6 +338,9 @@ def _scan_once_impl(
                 analysis = analyze_market(
                     snapshot, created_at=now, events=events, news=news, macro_factors=macro,
                     execution=execution, news_macro=news_macro, macro_observations=observations,
+                )
+                analysis = _attach_confirmed_setup_watches(
+                    analysis, confirmed_setup_watches,
                 )
                 analysis = _apply_data_freshness_gate(
                     analysis, profile, provider, snapshot, now, freshness,
@@ -364,6 +373,7 @@ def _scan_once_impl(
                     ",".join(item.split(":", 1)[0] for item in safety.warnings) or "none",
                 )
                 if safety.hard_blockers:
+                    _register_setup_watch(memory, analysis, safety, now)
                     counts["SETUP_WATCH"] += 1
                     analysis = _safety_watch(analysis, safety.hard_blockers)
                 elif safety.requires_ai_review and not openai_enabled:
@@ -1808,6 +1818,67 @@ def _safety_watch(analysis, blockers):
         waiting_conditions=tuple(analysis.waiting_conditions) + (reason,),
         wait_severity=WaitSeverity.HARD_BLOCK,
     )
+
+
+def _attach_confirmed_setup_watches(analysis, watches):
+    if not watches:
+        return analysis
+    context = dict(analysis.review_context)
+    context["confirmed_setup_watches"] = tuple(watches)
+    return replace(analysis, review_context=context)
+
+
+def _register_setup_watch(memory, analysis, safety, now: datetime) -> None:
+    if os.getenv("SETUP_WATCH_RECHECK_ENABLED", "true").lower() != "true":
+        return
+    if analysis.setup_quality not in {SetupQuality.A, SetupQuality.A_PLUS}:
+        return
+    codes = {str(item).split(":", 1)[0] for item in safety.hard_blockers}
+    if codes != {"OPPOSING_ZONE_ENTRY"} or analysis.trade_idea is None:
+        return
+    zone = safety.metrics.get("opposing_zone")
+    if not isinstance(zone, dict):
+        return
+    ttl = max(15, int(os.getenv("SETUP_WATCH_TTL_MINUTES", "90")))
+    memory.upsert_setup_watch(
+        symbol=analysis.asset, direction=analysis.decision.value,
+        setup_quality=analysis.setup_quality.value, confidence=analysis.confidence,
+        invalidation=analysis.trade_idea.invalidation, zone=zone, now=now,
+        ttl_minutes=ttl,
+    )
+    LOG.info(
+        "SETUP_WATCH_REGISTERED | symbol=%s | direction=%s | quality=%s | "
+        "confidence=%s | zone=%s_%s | lower=%s | upper=%s | ttl_minutes=%s",
+        analysis.asset, analysis.decision.value, analysis.setup_quality.value,
+        analysis.confidence, zone.get("timeframe"), zone.get("kind"),
+        zone.get("lower"), zone.get("upper"), ttl,
+    )
+
+
+def _observe_setup_watches(memory, symbol, snapshot, now: datetime):
+    if os.getenv("SETUP_WATCH_RECHECK_ENABLED", "true").lower() != "true":
+        return ()
+    try:
+        series = snapshot.get(Timeframe.M5)
+        candle = series.latest
+        confirmed = memory.observe_setup_watches(
+            symbol, candle_at=candle.timestamp, high=candle.high, low=candle.low,
+            close=candle.close, now=now,
+        )
+    except Exception as exc:
+        LOG.warning(
+            "SETUP_WATCH_RECHECK | symbol=%s | result=UNAVAILABLE | error=%s",
+            symbol, type(exc).__name__,
+        )
+        return ()
+    if confirmed:
+        LOG.info(
+            "SETUP_WATCH_RECHECK | symbol=%s | result=CONFIRMED | count=%s | "
+            "directions=%s",
+            symbol, len(confirmed),
+            ",".join(str(item.get("direction")) for item in confirmed),
+        )
+    return confirmed
 
 
 def _live_execution_watch(analysis, blockers):

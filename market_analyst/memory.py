@@ -191,6 +191,97 @@ class AnalysisMemory:
             "status": "WARNING" if scans and actionable == 0 else "NORMAL",
         }
 
+    def upsert_setup_watch(
+        self, *, symbol: str, direction: str, setup_quality: str, confidence: int,
+        invalidation: float, zone: dict[str, object], now: datetime,
+        ttl_minutes: int = 90,
+    ) -> None:
+        """Persist an A/A+ opposing-zone setup without turning it into a signal."""
+        expires_at = now + timedelta(minutes=max(15, ttl_minutes))
+        with closing(sqlite3.connect(self.database_path)) as connection, connection:
+            connection.execute(
+                """INSERT INTO setup_watches
+                (symbol,direction,created_at,updated_at,expires_at,setup_quality,
+                confidence,invalidation,zone_label,zone_timeframe,zone_kind,
+                zone_lower,zone_upper,status,outside_closes,last_candle_at,last_price)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'WATCHING',0,NULL,?)
+                ON CONFLICT(symbol,direction) DO UPDATE SET
+                updated_at=excluded.updated_at,expires_at=excluded.expires_at,
+                setup_quality=excluded.setup_quality,confidence=excluded.confidence,
+                invalidation=excluded.invalidation,zone_label=excluded.zone_label,
+                zone_timeframe=excluded.zone_timeframe,zone_kind=excluded.zone_kind,
+                zone_lower=excluded.zone_lower,zone_upper=excluded.zone_upper,
+                status=CASE WHEN setup_watches.status='CONFIRMED' THEN 'CONFIRMED' ELSE 'WATCHING' END,
+                last_price=excluded.last_price""",
+                (
+                    symbol, direction, now.isoformat(), now.isoformat(), expires_at.isoformat(),
+                    setup_quality, int(confidence), float(invalidation),
+                    str(zone.get("label", "Karşıt bölge")),
+                    str(zone.get("timeframe", "HTF")), str(zone.get("kind", "unknown")),
+                    float(zone["lower"]), float(zone["upper"]),
+                    float(zone.get("reference_price", 0.0)),
+                ),
+            )
+
+    def observe_setup_watches(
+        self, symbol: str, *, candle_at: datetime, high: float, low: float,
+        close: float, now: datetime,
+    ) -> tuple[dict[str, object], ...]:
+        """Advance watches from closed candles; return only confirmed watches."""
+        with closing(sqlite3.connect(self.database_path)) as connection, connection:
+            connection.execute(
+                "UPDATE setup_watches SET status='EXPIRED',updated_at=? "
+                "WHERE status IN ('WATCHING','BREAKOUT_SEEN','CONFIRMED') AND expires_at<?",
+                (now.isoformat(), now.isoformat()),
+            )
+            rows = connection.execute(
+                """SELECT direction,invalidation,zone_lower,zone_upper,status,
+                outside_closes,last_candle_at,expires_at FROM setup_watches
+                WHERE symbol=? AND status IN ('WATCHING','BREAKOUT_SEEN','CONFIRMED')""",
+                (symbol,),
+            ).fetchall()
+            for direction, invalidation, lower, upper, status, outside, last_candle_at, _ in rows:
+                if (direction == "BUY" and low <= invalidation) or (direction == "SELL" and high >= invalidation):
+                    connection.execute(
+                        "UPDATE setup_watches SET status='INVALIDATED',updated_at=?,last_price=? "
+                        "WHERE symbol=? AND direction=?",
+                        (now.isoformat(), close, symbol, direction),
+                    )
+                    continue
+                if status == "CONFIRMED" or last_candle_at == candle_at.isoformat():
+                    continue
+                outside_now = close > upper if direction == "BUY" else close < lower
+                prior_outside = int(outside or 0)
+                next_outside = prior_outside + 1 if outside_now else prior_outside
+                retest = (
+                    prior_outside >= 1 and outside_now
+                    and (low <= upper if direction == "BUY" else high >= lower)
+                )
+                next_status = (
+                    "CONFIRMED" if next_outside >= 2 or retest
+                    else "BREAKOUT_SEEN" if next_outside >= 1 else "WATCHING"
+                )
+                connection.execute(
+                    """UPDATE setup_watches SET status=?,outside_closes=?,
+                    last_candle_at=?,last_price=?,updated_at=?
+                    WHERE symbol=? AND direction=?""",
+                    (
+                        next_status, next_outside, candle_at.isoformat(), close,
+                        now.isoformat(), symbol, direction,
+                    ),
+                )
+            confirmed = connection.execute(
+                """SELECT direction,zone_lower,zone_upper,zone_timeframe,zone_kind,
+                outside_closes,expires_at FROM setup_watches
+                WHERE symbol=? AND status='CONFIRMED' AND expires_at>=?""",
+                (symbol, now.isoformat()),
+            ).fetchall()
+        return tuple({
+            "direction": row[0], "zone_lower": row[1], "zone_upper": row[2],
+            "zone_timeframe": row[3], "zone_kind": row[4],
+            "outside_closes": row[5], "expires_at": row[6],
+        } for row in confirmed)
+
     def record_outcome(self, analysis_id: str, outcome: str, r_multiple: float | None = None) -> None:
         if outcome not in {"WIN", "LOSS", "BREAKEVEN", "INVALIDATED", "SKIPPED"}:
             raise ValueError("Unsupported manual outcome.")
@@ -491,6 +582,21 @@ class AnalysisMemory:
             connection.execute(
                 "CREATE INDEX IF NOT EXISTS signal_pipeline_scans_created_at "
                 "ON signal_pipeline_scans(created_at)"
+            )
+            connection.execute(
+                """CREATE TABLE IF NOT EXISTS setup_watches (
+                symbol TEXT NOT NULL,direction TEXT NOT NULL,created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,expires_at TEXT NOT NULL,
+                setup_quality TEXT NOT NULL,confidence INTEGER NOT NULL,
+                invalidation REAL NOT NULL,zone_label TEXT NOT NULL,
+                zone_timeframe TEXT NOT NULL,zone_kind TEXT NOT NULL,
+                zone_lower REAL NOT NULL,zone_upper REAL NOT NULL,status TEXT NOT NULL,
+                outside_closes INTEGER NOT NULL DEFAULT 0,last_candle_at TEXT,
+                last_price REAL,PRIMARY KEY(symbol,direction))"""
+            )
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS setup_watches_status_expires "
+                "ON setup_watches(status,expires_at)"
             )
             pipeline_columns = {
                 row[1] for row in connection.execute(

@@ -15,7 +15,7 @@ from typing import Mapping, Sequence
 
 from .assets import AssetClass, get_asset_profile
 from .decision import ExecutionQuality
-from .models import Decision, MarketAnalysis, MarketRegime
+from .models import Decision, MarketAnalysis, MarketRegime, SetupQuality
 
 
 _DELAYED_M5_FALLBACK_ASSETS = frozenset({
@@ -140,11 +140,25 @@ def assess_signal_safety(analysis: MarketAnalysis) -> SignalSafetyAssessment:
             f"STOP_TOO_TIGHT: stop {stop_atr:.2f} ATR; {profile.asset_class.value} sıkı mod minimumu {minimum_stop_atr:.2f} ATR."
         )
 
-    opposing_zone = _opposing_zone(analysis)
+    opposing_zone = _opposing_zone_details(analysis)
     if opposing_zone is not None:
-        hard_blockers.append(
-            f"OPPOSING_ZONE_ENTRY: giriş {opposing_zone} bölgesinin içinde; kırılım teyidi olmadan işlem açılamaz."
-        )
+        if _confirmed_setup_watch_matches(analysis, opposing_zone):
+            soft_flags.append(
+                "CONFIRMED_WATCH_BREAKOUT: daha önce izlemeye alınan karşıt bölge "
+                "iki kapanış veya kırılım-retest ile doğrulandı; zamanlama zorunlu AI "
+                "incelemesine bırakıldı."
+            )
+        elif _opposing_zone_edge_ai_eligible(analysis, opposing_zone):
+            soft_flags.append(
+                "OPPOSING_ZONE_EDGE_AI_REVIEW: giriş karşıt bölgenin yalnız kenarında; "
+                "güçlü A/A+ teyitli plan zorunlu AI zamanlama incelemesine gönderildi."
+            )
+        else:
+            hard_blockers.append(
+                "OPPOSING_ZONE_ENTRY: giriş "
+                f"{opposing_zone['timeframe']} {opposing_zone['kind']} bölgesinin içinde; "
+                "kırılım teyidi olmadan işlem açılamaz."
+            )
 
     macd = _indicator(indicators, "MACD")
     macd_direction = _enum_value(macd.get("direction")) if macd else ""
@@ -173,6 +187,7 @@ def assess_signal_safety(analysis: MarketAnalysis) -> SignalSafetyAssessment:
         "minimum_stop_atr": minimum_stop_atr,
         "regime": analysis.regime.value,
         "absolute_minimum_confidence": absolute_minimum_confidence,
+        "opposing_zone": opposing_zone,
         "hard_blocker_codes": tuple(item.split(":", 1)[0] for item in hard_blockers),
         "soft_flag_codes": tuple(item.split(":", 1)[0] for item in soft_flags),
     }
@@ -327,6 +342,13 @@ def _minimum_stop_atr(asset_class: AssetClass) -> float:
 
 
 def _opposing_zone(analysis: MarketAnalysis) -> str | None:
+    details = _opposing_zone_details(analysis)
+    if details is None:
+        return None
+    return f"{details['timeframe']} {details['kind']}"
+
+
+def _opposing_zone_details(analysis: MarketAnalysis) -> dict[str, object] | None:
     idea = analysis.trade_idea
     if idea is None:
         return None
@@ -335,8 +357,88 @@ def _opposing_zone(analysis: MarketAnalysis) -> str | None:
     for zone in analysis.zones:
         kind = str(getattr(zone, "kind", "")).casefold()
         if kind in opposing and float(zone.lower) <= price <= float(zone.upper):
-            return f"{getattr(zone, 'timeframe', 'HTF')} {kind}"
+            lower = float(zone.lower)
+            upper = float(zone.upper)
+            width = max(upper - lower, 0.0)
+            penetration = price - lower if analysis.decision == Decision.BUY else upper - price
+            setup_atr = _number(getattr(idea, "setup_atr", None))
+            return {
+                "label": str(getattr(zone, "label", "Karşıt bölge")),
+                "timeframe": str(getattr(getattr(zone, "timeframe", None), "value", getattr(zone, "timeframe", "HTF"))),
+                "kind": kind,
+                "lower": lower,
+                "upper": upper,
+                "width": width,
+                "reference_price": price,
+                "penetration": max(0.0, penetration),
+                "penetration_ratio": max(0.0, penetration) / width if width > 0 else 1.0,
+                "penetration_atr": max(0.0, penetration) / setup_atr if setup_atr and setup_atr > 0 else None,
+            }
     return None
+
+
+def _opposing_zone_edge_ai_eligible(
+    analysis: MarketAnalysis, zone: Mapping[str, object],
+) -> bool:
+    """Send only a shallow, strongly confirmed zone touch to mandatory AI review."""
+    if not _env_bool("AI_OPPOSING_ZONE_EDGE_REVIEW_ENABLED", True):
+        return False
+    if analysis.setup_quality not in {SetupQuality.A, SetupQuality.A_PLUS}:
+        return False
+    context = analysis.review_context if isinstance(analysis.review_context, Mapping) else {}
+    if str(context.get("confirmation_tier", "")) != "STRONG_CONFIRMATION":
+        return False
+    validation = analysis.trade_plan_validation
+    if validation is None or not validation.is_valid or not validation.tp_rr_values:
+        return False
+    if float(validation.tp_rr_values[0]) + 1e-9 < float(validation.minimum_rr):
+        return False
+    ratio = _number(zone.get("penetration_ratio"))
+    atr = _number(zone.get("penetration_atr"))
+    return (
+        ratio is not None
+        and atr is not None
+        and ratio <= _env_float("AI_OPPOSING_ZONE_EDGE_MAX_DEPTH_RATIO", 0.15)
+        and atr <= _env_float("AI_OPPOSING_ZONE_EDGE_MAX_DEPTH_ATR", 0.15)
+    )
+
+
+def _confirmed_setup_watch_matches(
+    analysis: MarketAnalysis, zone: Mapping[str, object],
+) -> bool:
+    if not _env_bool("SETUP_WATCH_RECHECK_ENABLED", True):
+        return False
+    if analysis.setup_quality not in {SetupQuality.A, SetupQuality.A_PLUS}:
+        return False
+    context = analysis.review_context if isinstance(analysis.review_context, Mapping) else {}
+    if str(context.get("confirmation_tier", "")) != "STRONG_CONFIRMATION":
+        return False
+    validation = analysis.trade_plan_validation
+    if validation is None or not validation.is_valid or not validation.tp_rr_values:
+        return False
+    if float(validation.tp_rr_values[0]) + 1e-9 < float(validation.minimum_rr):
+        return False
+    watches = context.get("confirmed_setup_watches", ())
+    if not isinstance(watches, Sequence) or isinstance(watches, (str, bytes)):
+        return False
+    lower = _number(zone.get("lower"))
+    upper = _number(zone.get("upper"))
+    if lower is None or upper is None:
+        return False
+    for watch in watches:
+        if not isinstance(watch, Mapping):
+            continue
+        if str(watch.get("direction")) != analysis.decision.value:
+            continue
+        watch_lower = _number(watch.get("zone_lower"))
+        watch_upper = _number(watch.get("zone_upper"))
+        if watch_lower is None or watch_upper is None:
+            continue
+        overlap = min(upper, watch_upper) - max(lower, watch_lower)
+        tolerance = max(upper - lower, watch_upper - watch_lower) * 0.25
+        if overlap >= -tolerance:
+            return True
+    return False
 
 
 def _indicator(indicators: Sequence[object], name: str) -> Mapping[str, object]:
