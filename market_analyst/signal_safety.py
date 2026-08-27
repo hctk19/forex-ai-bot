@@ -74,15 +74,19 @@ def assess_signal_safety(analysis: MarketAnalysis) -> SignalSafetyAssessment:
     warnings: list[str] = []
 
     decision_soft_penalties = context.get("decision_soft_penalties", ())
-    if (
-        isinstance(decision_soft_penalties, Sequence)
-        and not isinstance(decision_soft_penalties, (str, bytes))
-        and "PRICE_ACTION_REJECTION_AI_REVIEW" in decision_soft_penalties
+    if isinstance(decision_soft_penalties, Sequence) and not isinstance(
+        decision_soft_penalties, (str, bytes),
     ):
-        soft_flags.append(
-            "PRICE_ACTION_REJECTION_CONFLICT: güçlü trendle çelişen tek mumluk "
-            "reddedilme fitili zorunlu AI incelemesi gerektiriyor."
-        )
+        if "PRICE_ACTION_REJECTION_AI_REVIEW" in decision_soft_penalties:
+            soft_flags.append(
+                "PRICE_ACTION_REJECTION_CONFLICT: güçlü trendle çelişen tek mumluk "
+                "reddedilme fitili zorunlu AI incelemesi gerektiriyor."
+            )
+        if "PRICE_ACTION_FALSE_BREAKOUT_AI_REVIEW" in decision_soft_penalties:
+            soft_flags.append(
+                "PRICE_ACTION_FALSE_BREAKOUT_CONFLICT: güçlü trendle çelişen tek "
+                "başarısız kırılım zorunlu AI incelemesi gerektiriyor."
+            )
 
     minimum_confidence = _env_float("STRICT_MIN_CONFIDENCE", 64.0)
     absolute_minimum_confidence = _env_float("STRICT_ABSOLUTE_MIN_CONFIDENCE", 55.0)

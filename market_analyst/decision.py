@@ -214,6 +214,11 @@ def decide(
         trend, structure, context, execution, technical, price_action,
         volatility, correlation, session, adx, setup_direction=direction,
     )
+    candidate_confidence = _overall_confidence(
+        breakdown, regime.confidence,
+        profile.confidence_weights if profile else None,
+    )
+    decision_diagnostics["pretrade_confidence"] = candidate_confidence
     positive, negative = _reasons(
         trend, structure, regime, context, execution, technical, price_action,
         volatility, correlation, session, adx, setup_direction=direction,
@@ -290,17 +295,31 @@ def decide(
             direction=direction, price_action=price_action,
             trend_path=trend_path, confirmation=confirmation,
             regime=regime, technical=technical, adx=adx,
+            candidate_confidence=candidate_confidence,
         )
         decision_diagnostics["price_action_supporting"] = supporting
         decision_diagnostics["price_action_opposing"] = opposing
         decision_diagnostics["price_action_contradiction"] = contradiction
         decision_diagnostics["price_action_rejection_ai_path"] = rejection_path
         decision_diagnostics["price_action_rejection_ai_reason"] = rejection_reason
+        LOG.info(
+            "CONTROLLED_PRICE_ACTION_AI_PATH | symbol=%s | direction=%s | "
+            "eligible=%s | reason=%s | supporting=%s | opposing=%s | "
+            "confidence=%s | adx=%s | signal_kinds=%s",
+            symbol, direction.value, rejection_path, rejection_reason,
+            supporting, opposing, candidate_confidence,
+            technical.adx if technical is not None else "unavailable",
+            tuple(signal.kind for signal in price_action.signals),
+        )
         if contradiction and not rejection_path:
             gate_audit["price_action"] = "BLOCK"
             return finish(_wait(symbol, created_at, breakdown, regime, positive, negative, "Fiyat hareketi kanıtları önerilen yönle çelişiyor.", profile, WaitSeverity.HARD_BLOCK))
         if contradiction:
-            soft_penalties.append("PRICE_ACTION_REJECTION_AI_REVIEW")
+            soft_penalties.append(
+                "PRICE_ACTION_FALSE_BREAKOUT_AI_REVIEW"
+                if "FALSE_BREAKOUT" in rejection_reason
+                else "PRICE_ACTION_REJECTION_AI_REVIEW"
+            )
         if supporting < 25:
             soft_penalties.append("SECONDARY_CONFIRMATION_WEAK")
     gate_audit["price_action"] = "PASS"
@@ -416,7 +435,7 @@ def decide(
         ))
     gate_audit["quality"] = "PASS"
     decision = Decision.BUY if direction == TrendDirection.BULLISH else Decision.SELL
-    confidence = _overall_confidence(breakdown, regime.confidence, profile.confidence_weights if profile else None)
+    confidence = candidate_confidence
     if news_direction == news_expected and news_strength:
         positive.append(AnalysisReason("news_macro", news_macro.narrative, min(100, news_strength), "NewsMacroIntelligence"))
     return finish(MarketAnalysis(
@@ -787,6 +806,14 @@ def _env_int(name: str, default: int, minimum: int, maximum: int) -> int:
     return max(minimum, min(maximum, value))
 
 
+def _env_float(name: str, default: float) -> float:
+    try:
+        value = float(os.getenv(name, str(default)))
+    except (TypeError, ValueError):
+        value = default
+    return value if isfinite(value) else default
+
+
 def _strong_structure_contradiction(trend, structure) -> bool:
     return (
         trend.direction == TrendDirection.BULLISH and structure.bias == StructureBias.BEARISH
@@ -915,14 +942,15 @@ def _price_action_contradiction(direction, price_action) -> bool:
 
 def _price_action_rejection_ai_path(
     *, direction, price_action, trend_path, confirmation, regime, technical, adx,
+    candidate_confidence=0,
 ) -> tuple[bool, str]:
-    """Route one isolated rejection wick to AI without weakening structure.
+    """Route one isolated candle contradiction to mandatory AI review.
 
-    BOS, CHOCH, displacement and failed-breakout evidence remain deterministic
-    hard blocks.  This path only handles a single-candle rejection wick when
-    every independent trend/momentum requirement is unusually strong; the
-    unchanged SL, TP1 RR, execution-distance and final live-price gates still
-    run afterwards.
+    BOS, CHOCH and displacement evidence remain deterministic hard blocks.
+    This path only handles one moderate rejection wick or failed breakout when
+    independent trend, momentum and confirmation requirements are unusually
+    strong.  The unchanged SL, TP1 RR, execution-distance and final live-price
+    gates still run afterwards.
     """
 
     if os.getenv(
@@ -941,13 +969,39 @@ def _price_action_rejection_ai_path(
     )
     if not strong_opposite:
         return False, "NO_STRONG_OPPOSITE_SIGNAL"
-    if any(signal.kind.casefold() != "rejection_wick" for signal in strong_opposite):
+    allowed_kinds = {"rejection_wick", "false_breakout"}
+    if any(signal.kind.casefold() not in allowed_kinds for signal in strong_opposite):
         return False, "STRUCTURAL_PRICE_ACTION_CONTRADICTION"
     if len(strong_opposite) != 1:
-        return False, "MULTIPLE_REJECTION_CONTRADICTIONS"
+        return False, "MULTIPLE_PRICE_ACTION_CONTRADICTIONS"
+    contradiction_kind = strong_opposite[0].kind.casefold()
+    supporting = (
+        price_action.bullish_score
+        if direction == TrendDirection.BULLISH else price_action.bearish_score
+    )
+    opposing = (
+        price_action.bearish_score
+        if direction == TrendDirection.BULLISH else price_action.bullish_score
+    )
+    minimum_candidate_confidence = _env_float(
+        "CONTROLLED_PRICE_ACTION_MIN_CONFIDENCE", 68.0,
+    )
+    expanded_path = candidate_confidence >= minimum_candidate_confidence
+    if contradiction_kind == "false_breakout" and not expanded_path:
+        return False, "CANDIDATE_CONFIDENCE_TOO_LOW"
     if trend_path.path != TrendPath.STRICT:
         return False, "TREND_PATH_NOT_STRICT"
-    if trend_path.dominant_weight < 85 or trend_path.opposing_weight > 5:
+    if trend_path.alignment_score < _env_float("CONTROLLED_PRICE_ACTION_MIN_ALIGNMENT", 90.0):
+        return False, "TREND_ALIGNMENT_TOO_LOW"
+    minimum_dominant_weight = (
+        _env_float("CONTROLLED_PRICE_ACTION_MIN_DOMINANT_WEIGHT", 60.0)
+        if expanded_path else 85.0
+    )
+    if (
+        trend_path.dominant_weight < minimum_dominant_weight
+        or trend_path.opposing_weight
+        > _env_float("CONTROLLED_PRICE_ACTION_MAX_OPPOSING_WEIGHT", 5.0)
+    ):
         return False, "INSUFFICIENT_MTF_DOMINANCE"
     if regime.regime not in {
         MarketRegime.STRONG_TREND, MarketRegime.BREAKOUT, MarketRegime.EXPANSION,
@@ -957,18 +1011,32 @@ def _price_action_rejection_ai_path(
         EvidenceDirection.BULLISH
         if direction == TrendDirection.BULLISH else EvidenceDirection.BEARISH
     )
+    minimum_technical_quality = 55.0 if expanded_path else 65.0
     if (
-        technical is None or technical.quality_score < 65
+        technical is None or technical.quality_score < minimum_technical_quality
         or technical.dominant_direction != expected
     ):
         return False, "TECHNICAL_CONFIRMATION_REQUIRED"
     if (
         adx is None or adx.serious_contradiction or not adx.confirmation
-        or technical.adx < 25
+        or technical.adx < _env_float("CONTROLLED_PRICE_ACTION_MIN_ADX", 25.0)
     ):
         return False, "ADX_CONFIRMATION_REQUIRED"
     if confirmation.confirmations < 6 or confirmation.contradictions > 1:
         return False, "INDEPENDENT_CONFIRMATION_REQUIRED"
+    minimum_supporting = _env_float(
+        "CONTROLLED_PRICE_ACTION_MIN_SUPPORTING_SCORE", 25.0,
+    )
+    maximum_opposing = _env_float(
+        "CONTROLLED_PRICE_ACTION_MAX_OPPOSING_SCORE", 40.0,
+    )
+    maximum_gap = _env_float("CONTROLLED_PRICE_ACTION_MAX_SCORE_GAP", 15.0)
+    if supporting < minimum_supporting:
+        return False, "PRICE_ACTION_SUPPORT_TOO_LOW"
+    if opposing > maximum_opposing or opposing - supporting > maximum_gap:
+        return False, "PRICE_ACTION_SCORE_TOO_OPPOSED"
+    if contradiction_kind == "false_breakout":
+        return True, "ISOLATED_FALSE_BREAKOUT_WITH_STRICT_MTF_AND_ADX"
     return True, "ISOLATED_REJECTION_WICK_WITH_STRICT_MTF_AND_ADX"
 
 
