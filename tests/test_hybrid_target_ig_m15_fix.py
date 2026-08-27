@@ -91,6 +91,28 @@ def test_compact_two_zone_m5_cluster_can_use_immediate_validated_htf_target():
     assert any("M5 mikro direnç 2" in note for note in validation.notes)
 
 
+def test_production_near_point_41_atr_two_zone_cluster_is_controlled_bypass():
+    idea, validation = build_trade_plan(
+        direction=TrendDirection.BULLISH,
+        reference_price=100.0,
+        reference_price_source="M5 kapanmış mum",
+        entry_zones=(
+            _zone("M15 destek", 98.80, 99.30, Timeframe.M15, "support", 80),
+        ),
+        target_zones=(
+            _zone("M5 mikro direnç 1", 100.05, 100.10, Timeframe.M5, "resistance", 60),
+            _zone("M5 mikro direnç 2", 100.41, 100.46, Timeframe.M5, "resistance", 65),
+            _zone("H1 gerçek direnç", 102.50, 102.80, Timeframe.H1, "resistance", 80),
+        ),
+        setup_atr=1.0,
+        minimum_rr=1.5,
+        allow_isolated_m5_bypass=True,
+    )
+    assert idea is not None and validation.is_valid
+    assert idea.targets[0] == pytest.approx(102.50)
+    assert validation.tp_rr_values[0] >= 1.5
+
+
 @pytest.mark.parametrize(
     "extra_zone",
     [

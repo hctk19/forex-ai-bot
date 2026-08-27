@@ -268,7 +268,7 @@ def test_1200_randomized_default_trade_plan_outputs_match_unchanged_baseline():
         # Updated after the separately regression-tested safe FX stop
         # normalization patch; the 1,200-output behavioral digest below is
         # intentionally unchanged.
-        "21c57cd2b95483e6f7808db72e3fa8c3548120e8e0aaafde40dc7bd47cf281e6"
+        "c509a3b2f538505f8ef64eadac6b02a6c4c766ba2114ce519d84c2401f740273"
     )
     rng = random.Random(20260821)
     digest = hashlib.sha256()

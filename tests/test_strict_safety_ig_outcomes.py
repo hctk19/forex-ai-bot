@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import sqlite3
 from collections import defaultdict
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -143,6 +144,30 @@ def test_recent_losing_pattern_guards_are_deterministic():
                   entry_low=9.296, entry_high=9.297, stop=9.305,
                   target=9.282)
     ))
+
+
+def test_controlled_index_micro_plan_routes_tight_structural_stop_to_ai():
+    analysis = _analysis(
+        symbol="GER40", confidence=75, dominant=95, opposing=0,
+        stop_atr=.52, entry_low=26_333.70, entry_high=26_333.80,
+        stop=26_316.03, target=26_365.62,
+    )
+    context = dict(analysis.review_context)
+    context.update({
+        "target_micro_zone_bypass_used": True,
+        "target_micro_zone_selected_source": "M15 Pivot direnç / direnç",
+        "decision_soft_penalties": ("TARGET_MICRO_ZONE_BYPASS_AI_REVIEW",),
+    })
+    analysis = replace(analysis, review_context=context)
+    assessment = assess_signal_safety(analysis)
+
+    assert assessment.passed
+    assert assessment.requires_ai_review
+    assert assessment.metrics["controlled_index_micro_path"] is True
+    assert assessment.metrics["minimum_stop_atr"] == .50
+    assert {
+        "TARGET_MICRO_ZONE_BYPASS", "CONTROLLED_INDEX_MICRO_PLAN",
+    } <= _codes(assessment)
 
 
 def test_live_ig_gate_uses_side_specific_fill_and_fails_closed():

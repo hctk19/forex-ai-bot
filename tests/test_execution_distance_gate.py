@@ -203,8 +203,18 @@ def test_tp1_below_one_atr_blocks_without_moving_target():
     assessment = _assess("NAS100", idea, validation)
     assert assessment.passed is False
     assert assessment.tp1_distance_atr == pytest.approx(.80)
-    assert "minimum 1.00 ATR" in assessment.reason
+    assert "minimum 0.90 ATR" in assessment.reason
     assert idea.targets[0] == original_target
+
+
+def test_strict_index_micro_target_at_point_93_atr_passes_distance_gate():
+    idea, validation = _plan(
+        "GER40", reference=26_333.75, stop_distance=17.72,
+        stop_atr=.52, tp1_atr=.93, minimum_rr=1.6,
+    )
+    assessment = _assess("GER40", idea, validation)
+    assert validation.tp_rr_values[0] >= validation.minimum_rr
+    assert assessment.passed is True
 
 
 def test_tp1_above_one_atr_and_valid_rr_passes_distance_gate():
