@@ -210,6 +210,38 @@ class HybridMarketDataProvider:
                 self._record_unavailable(symbol, timeframe, limit, str(exc), kwargs)
                 raise
         if self._index_intraday_ig_enabled(symbol, timeframe):
+            # The streaming connection already persists canonical completed M5
+            # candles.  Read those before IG historical REST: demo accounts can
+            # keep streaming normally while the separate historical allowance
+            # circuit is open.  Falling straight through to Yahoo in that state
+            # made otherwise fresh index setups fail the execution gate.
+            persisted = None
+            persisted_reason = "NOT_APPLICABLE"
+            if timeframe == Timeframe.M5:
+                persisted, persisted_reason = self._persistent_ig_m5(
+                    symbol, limit, minimum_required=limit, **kwargs,
+                )
+            elif timeframe == Timeframe.M15:
+                persisted, persisted_reason = self._persistent_ig_m15(
+                    symbol, limit, **kwargs,
+                )
+            if persisted is not None:
+                candles = tuple(persisted)[-limit:]
+                self._effective_sources[(symbol, timeframe)] = "ig_persistent"
+                LOG.info(
+                    "INDEX_INTRADAY_ROUTE | symbol=%s | timeframe=%s | "
+                    "provider=ig_persistent | rows=%s | latest=%s | "
+                    "result=ACCEPTED | historical_rest_called=false",
+                    symbol, timeframe.value, len(candles),
+                    candles[-1].timestamp.isoformat(),
+                )
+                return candles
+            if timeframe in {Timeframe.M5, Timeframe.M15}:
+                LOG.info(
+                    "INDEX_INTRADAY_ROUTE | symbol=%s | timeframe=%s | "
+                    "provider=ig_persistent | result=UNAVAILABLE | reason=%s",
+                    symbol, timeframe.value, persisted_reason,
+                )
             try:
                 candles = tuple(self.ig.get_completed_candles(
                     symbol, timeframe, limit, **kwargs,
