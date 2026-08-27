@@ -12,6 +12,7 @@ from .models import TradeIdea, TradePlanValidation
 MINIMUM_FX_STOP_PIPS = 8.0
 MINIMUM_FX_STOP_ATR = 0.80
 MINIMUM_TP1_ATR = 1.00
+MINIMUM_INDEX_TP1_ATR = 0.90
 MINIMUM_STOP_SPREAD_MULTIPLE = 3.0
 EXECUTION_DISTANCE_CODE = "EXECUTION_DISTANCE"
 
@@ -72,10 +73,14 @@ def assess_execution_distance(
                 f"gerekli minimum {MINIMUM_STOP_SPREAD_MULTIPLE:.1f} kat sağlanmıyor."
             )
 
-    if tp1_atr < MINIMUM_TP1_ATR:
+    minimum_tp1_atr = (
+        MINIMUM_INDEX_TP1_ATR
+        if profile.asset_class == AssetClass.INDEX else MINIMUM_TP1_ATR
+    )
+    if tp1_atr < minimum_tp1_atr:
         failures.append(
             f"Gerçek karşıt bölgeden gelen TP1 yalnızca {tp1_atr:.2f} ATR uzaklıkta; "
-            f"gerekli minimum {MINIMUM_TP1_ATR:.2f} ATR mesafe sağlanmıyor."
+            f"gerekli minimum {minimum_tp1_atr:.2f} ATR mesafe sağlanmıyor."
         )
 
     return ExecutionDistanceAssessment(

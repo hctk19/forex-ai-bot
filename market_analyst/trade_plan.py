@@ -444,7 +444,7 @@ def _isolated_m5_bypass_index(
         cluster_maximum_distance_atr = max(
             0.0,
             float(os.getenv(
-                "TARGET_M5_BYPASS_CLUSTER_MAX_DISTANCE_ATR", "0.35",
+                "TARGET_M5_BYPASS_CLUSTER_MAX_DISTANCE_ATR", "0.45",
             )),
         )
         if (

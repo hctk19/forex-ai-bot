@@ -87,6 +87,11 @@ def assess_signal_safety(analysis: MarketAnalysis) -> SignalSafetyAssessment:
                 "PRICE_ACTION_FALSE_BREAKOUT_CONFLICT: güçlü trendle çelişen tek "
                 "başarısız kırılım zorunlu AI incelemesi gerektiriyor."
             )
+        if "TARGET_MICRO_ZONE_BYPASS_AI_REVIEW" in decision_soft_penalties:
+            soft_flags.append(
+                "TARGET_MICRO_ZONE_BYPASS: zayıf M5 mikro hedefi güçlü yapı "
+                "kanıtıyla aşıldı; plan zorunlu AI incelemesi gerektiriyor."
+            )
 
     minimum_confidence = _env_float("STRICT_MIN_CONFIDENCE", 64.0)
     absolute_minimum_confidence = _env_float("STRICT_ABSOLUTE_MIN_CONFIDENCE", 55.0)
@@ -136,7 +141,46 @@ def assess_signal_safety(analysis: MarketAnalysis) -> SignalSafetyAssessment:
 
     validation = analysis.trade_plan_validation
     stop_atr = _number(getattr(validation, "stop_atr_multiple", None))
-    minimum_stop_atr = _minimum_stop_atr(profile.asset_class)
+    tp1_atr = (
+        _number(analysis.trade_idea.target_details[0].atr_multiple)
+        if analysis.trade_idea and analysis.trade_idea.target_details
+        else (
+            abs(analysis.trade_idea.targets[0] - validation.reference_price)
+            / validation.setup_atr
+            if analysis.trade_idea and analysis.trade_idea.targets
+            and validation is not None and validation.setup_atr > 0
+            else None
+        )
+    )
+    actual_rr = (
+        _number(validation.tp_rr_values[0])
+        if validation is not None and validation.tp_rr_values else None
+    )
+    selected_source = str(context.get("target_micro_zone_selected_source") or "")
+    controlled_index_micro_path = (
+        profile.asset_class == AssetClass.INDEX
+        and bool(context.get("target_micro_zone_bypass_used"))
+        and analysis.setup_quality in {SetupQuality.A, SetupQuality.A_PLUS}
+        and analysis.regime in {
+            MarketRegime.STRONG_TREND, MarketRegime.BREAKOUT,
+            MarketRegime.EXPANSION,
+        }
+        and alignment is not None and alignment >= 90
+        and dominant is not None and dominant >= 85
+        and opposing is not None and opposing <= 5
+        and actual_rr is not None and actual_rr >= profile.minimum_rr
+        and tp1_atr is not None and tp1_atr >= 0.90
+        and selected_source.startswith(("M15 ", "H1 ", "H4 ", "Daily ", "Weekly "))
+    )
+    minimum_stop_atr = (
+        _env_float("STRICT_CONTROLLED_INDEX_MIN_STOP_ATR", 0.50)
+        if controlled_index_micro_path else _minimum_stop_atr(profile.asset_class)
+    )
+    if controlled_index_micro_path:
+        soft_flags.append(
+            "CONTROLLED_INDEX_MICRO_PLAN: sıkı MTF ve gerçek HTF hedefli endeks "
+            "planı zorunlu AI ve canlı IG yürütme incelemesi gerektiriyor."
+        )
     if stop_atr is None:
         hard_blockers.append("STOP_EVIDENCE_UNAVAILABLE: stop/ATR oranı mevcut değil.")
     elif stop_atr < minimum_stop_atr:
@@ -189,6 +233,9 @@ def assess_signal_safety(analysis: MarketAnalysis) -> SignalSafetyAssessment:
         "rsi": rsi_value,
         "stop_atr": stop_atr,
         "minimum_stop_atr": minimum_stop_atr,
+        "tp1_atr": tp1_atr,
+        "actual_rr": actual_rr,
+        "controlled_index_micro_path": controlled_index_micro_path,
         "regime": analysis.regime.value,
         "absolute_minimum_confidence": absolute_minimum_confidence,
         "opposing_zone": opposing_zone,

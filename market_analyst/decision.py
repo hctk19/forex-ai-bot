@@ -384,6 +384,16 @@ def decide(
             symbol, created_at, breakdown, regime, positive, negative, reason,
             profile, WaitSeverity.HARD_BLOCK, trade_plan_validation=validation,
         ))
+    target_micro_bypass_used = any(
+        "Zayıf M5 mikro-bölgesi/kümesi" in str(note)
+        for note in validation.notes
+    )
+    decision_diagnostics["target_micro_zone_bypass_used"] = target_micro_bypass_used
+    decision_diagnostics["target_micro_zone_selected_source"] = (
+        idea.target_details[0].source_zone if idea.target_details else "unavailable"
+    )
+    if target_micro_bypass_used:
+        soft_penalties.append("TARGET_MICRO_ZONE_BYPASS_AI_REVIEW")
     gate_audit["stop"] = "PASS"
     gate_audit["targets"] = "PASS"
     gate_audit["min_rr"] = "PASS"
