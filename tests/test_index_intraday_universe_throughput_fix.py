@@ -70,6 +70,48 @@ def test_index_intraday_prefers_ig_canonical_history():
     yahoo.get_completed_candles.assert_not_called()
 
 
+def test_index_m5_uses_fresh_persisted_stream_before_historical_rest():
+    twelve, yahoo, ig = Mock(), Mock(), Mock(configured=True)
+    expected = _candles(260, Timeframe.M5)
+    router = HybridMarketDataProvider(twelve, yahoo, ig)
+    router._persistent_ig_m5 = Mock(return_value=(expected, "EXPECTED_COMPLETED_CANDLE"))
+
+    actual = router.get_completed_candles("GER40", Timeframe.M5, 260)
+
+    assert actual == expected
+    assert router.effective_provider_name("GER40", Timeframe.M5) == "ig_persistent"
+    ig.get_completed_candles.assert_not_called()
+    yahoo.get_completed_candles.assert_not_called()
+
+
+def test_index_m15_uses_resampled_persisted_stream_before_historical_rest():
+    twelve, yahoo, ig = Mock(), Mock(), Mock(configured=True)
+    expected = _candles(260, Timeframe.M15)
+    router = HybridMarketDataProvider(twelve, yahoo, ig)
+    router._persistent_ig_m15 = Mock(return_value=(expected, "SUCCESS"))
+
+    actual = router.get_completed_candles("NAS100", Timeframe.M15, 260)
+
+    assert actual == expected
+    assert router.effective_provider_name("NAS100", Timeframe.M15) == "ig_persistent"
+    ig.get_completed_candles.assert_not_called()
+    yahoo.get_completed_candles.assert_not_called()
+
+
+def test_index_persisted_shortage_still_uses_existing_safe_fallback_chain():
+    twelve, yahoo, ig = Mock(), Mock(), Mock(configured=True)
+    expected = _candles(260, Timeframe.M5)
+    ig.get_completed_candles.side_effect = IGUnavailable("historical circuit open")
+    yahoo.get_completed_candles.return_value = expected
+    router = HybridMarketDataProvider(twelve, yahoo, ig)
+    router._persistent_ig_m5 = Mock(return_value=(None, "INSUFFICIENT_COMPLETED_CANDLES"))
+
+    actual = router.get_completed_candles("SPX500", Timeframe.M5, 260)
+
+    assert actual == expected
+    assert router.effective_provider_name("SPX500", Timeframe.M5) == "yfinance"
+
+
 def test_index_intraday_falls_back_to_yahoo_when_ig_is_unavailable():
     twelve, yahoo, ig = Mock(), Mock(), Mock(configured=True)
     expected = _candles(260, Timeframe.H1)
