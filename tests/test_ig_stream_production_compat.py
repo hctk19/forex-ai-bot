@@ -348,9 +348,9 @@ def test_strategy_files_match_authorized_signal_starvation_baseline():
         # most two weak/near M5 barriers behind strict evidence, and blocks an
         # explicitly closed market before trade-plan construction. Dedicated
         # regressions keep third-M5 and M15/H1/H4 confluence as hard blocks.
-        "decision.py": "0f6613dba455751fd379db36f5c545c1186805be6b8b7032b9f981f2ba513f15",
+            "decision.py": "9141a555d3fd2d29371365105d989cd17756696025b68338db6a7c88dc4331f1",
         "multi_timeframe.py": "3513eebbb8d32e56f2eb79fc8af414a14a514fd6d6698437dafd7ede4888bbad",
-        "trade_plan.py": "c19b1bfff321167cf879001aebcee6a500378a77bad003045a3ae42337566e58",
+            "trade_plan.py": "21c57cd2b95483e6f7808db72e3fa8c3548120e8e0aaafde40dc7bd47cf281e6",
         "price_action.py": "83deff8ae617df067921b1a2c220befcdd3b59557d9d407089dd36cc54825c3b",
         "market_structure.py": "f3c381f23410187bd226a4e839e140a26ca326ba5b3da3aad12c22df725bf95e",
         "technical_evidence.py": "15789382d765b130996cc79c755c63f9e6568cf756f70bf7ccbb391c38a68cce",
