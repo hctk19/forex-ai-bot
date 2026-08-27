@@ -265,7 +265,10 @@ def test_delivery_telemetry_normal_for_no_candidates_or_clean_success(tmp_path):
 def test_1200_randomized_default_trade_plan_outputs_match_unchanged_baseline():
     source = Path(__file__).parents[1] / "market_analyst" / "trade_plan.py"
     assert hashlib.sha256(source.read_bytes()).hexdigest() == (
-        "c19b1bfff321167cf879001aebcee6a500378a77bad003045a3ae42337566e58"
+        # Updated after the separately regression-tested safe FX stop
+        # normalization patch; the 1,200-output behavioral digest below is
+        # intentionally unchanged.
+        "21c57cd2b95483e6f7808db72e3fa8c3548120e8e0aaafde40dc7bd47cf281e6"
     )
     rng = random.Random(20260821)
     digest = hashlib.sha256()
