@@ -265,7 +265,7 @@ def test_delivery_telemetry_normal_for_no_candidates_or_clean_success(tmp_path):
 def test_1200_randomized_default_trade_plan_outputs_match_unchanged_baseline():
     source = Path(__file__).parents[1] / "market_analyst" / "trade_plan.py"
     assert hashlib.sha256(source.read_bytes()).hexdigest() == (
-        "40a48f33ced552194161076376a03370020860c6b8c1081fce0851ef12ead7dc"
+        "c19b1bfff321167cf879001aebcee6a500378a77bad003045a3ae42337566e58"
     )
     rng = random.Random(20260821)
     digest = hashlib.sha256()

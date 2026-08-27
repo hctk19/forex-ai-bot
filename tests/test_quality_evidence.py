@@ -99,10 +99,13 @@ class ProviderAndMemoryQualityTests(unittest.TestCase):
         for symbol in ("DXY", "US10Y", "VIX"):
             self.assertIs(yahoo, router.provider_for(symbol))
 
-    def test_crypto_session_is_24_7(self):
-        result = assess_session(get_asset_profile("BTC/USD"), datetime.now(UTC))
-        self.assertEqual("Crypto 24/7", result.session)
-        self.assertTrue(result.relevant)
+    def test_active_universe_replaces_crypto_with_scandinavian_fx(self):
+        symbols = {profile.symbol for profile in list_asset_profiles()}
+        self.assertNotIn("BTC/USD", symbols)
+        self.assertNotIn("ETH/USD", symbols)
+        self.assertIn("EUR/NOK", symbols)
+        self.assertIn("GBP/SEK", symbols)
+        self.assertEqual(48, len(symbols))
 
     def test_signal_outcome_snapshot_persists(self):
         from market_analyst.models import ConfidenceBreakdown, MarketAnalysis, MarketRegime, TradeIdea

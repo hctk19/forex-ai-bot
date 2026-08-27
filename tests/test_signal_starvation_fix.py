@@ -28,6 +28,7 @@ from market_analyst.multi_timeframe import AlignmentState, MultiTimeframeTrend, 
 from market_analyst.price_action import PriceActionAssessment, PriceActionSignal
 from market_analyst.provider_router import HybridMarketDataProvider
 from market_analyst.runner import build_provider_snapshot
+from market_analyst.signal_safety import assess_signal_safety
 from market_analyst.technical_evidence import AdxState, EvidenceDirection, TechnicalAssessment
 from market_analyst.yfinance_provider import YFinanceProvider
 
@@ -340,6 +341,47 @@ def test_price_action_only_hard_blocks_explicit_strong_opposition():
     assert contrary.decision == Decision.WAIT
     assert contrary.wait_severity == WaitSeverity.HARD_BLOCK
     assert contrary.review_context["decision_gate_audit"]["price_action"] == "BLOCK"
+
+
+def test_isolated_rejection_wick_uses_controlled_ai_path_but_structure_stays_hard():
+    isolated_wick = PriceActionAssessment(
+        (
+            PriceActionSignal(
+                "rejection_wick", EvidenceDirection.BEARISH, 65, "fixture",
+            ),
+            PriceActionSignal(
+                "corrective_move", EvidenceDirection.BULLISH, 80, "fixture",
+            ),
+        ),
+        33, 40, 40, "discount", ("fixture",),
+    )
+    rescued = _decide_fixture(
+        "EUR/SEK", TrendDirection.BULLISH,
+        technical=_technical(TrendDirection.BULLISH, adx=35),
+        price_action=isolated_wick,
+    )
+    safety = assess_signal_safety(rescued)
+
+    assert rescued.decision == Decision.BUY
+    assert rescued.setup_quality == SetupQuality.A
+    assert rescued.review_context["price_action_rejection_ai_path"] is True
+    assert "PRICE_ACTION_REJECTION_AI_REVIEW" in (
+        rescued.review_context["decision_soft_penalties"]
+    )
+    assert safety.passed
+    assert safety.requires_ai_review
+    assert any(
+        item.startswith("PRICE_ACTION_REJECTION_CONFLICT:")
+        for item in safety.soft_flags
+    )
+
+    structural = _decide_fixture(
+        "EUR/SEK", TrendDirection.BULLISH,
+        technical=_technical(TrendDirection.BULLISH, adx=35),
+        price_action=_price_action(TrendDirection.BEARISH),
+    )
+    assert structural.decision == Decision.WAIT
+    assert structural.wait_severity == WaitSeverity.HARD_BLOCK
 
 
 def test_weak_opposing_aggregate_without_signal_is_soft_not_contradiction():

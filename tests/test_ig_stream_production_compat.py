@@ -19,7 +19,8 @@ from market_analyst.app import (
 from market_analyst.commodity_store import CommodityCandleStore
 from market_analyst.ig_provider import IGMarket, IGMarketDataProvider
 from market_analyst.ig_streaming import (
-    CHART_FIELDS, PRICE_FIELDS, IGChartM5CandleBuilder, IGStreamingManager,
+    CHART_FIELDS, PRICE_FIELDS, IG_STREAM_SYMBOLS,
+    IGChartM5CandleBuilder, IGStreamingManager,
     LightstreamerSDKConnection, StreamSubscription, _epoch_millis,
 )
 from market_analyst.models import Candle, Decision, SetupQuality, Timeframe
@@ -100,7 +101,7 @@ def test_chart_bad_ohlc_is_rejected(tmp_path, field, value):
 
 
 def test_manager_builds_exact_price_and_chart_targets_on_one_connection(tmp_path):
-    symbols = ("XAU/USD", "XAG/USD", "WTI", "BRENT", "NATGAS")
+    symbols = IG_STREAM_SYMBOLS
     markets = {
         symbol: IGMarket(symbol, symbol, f"EPIC.{index}", symbol.replace("/", ""))
         for index, symbol in enumerate(symbols)
@@ -125,8 +126,12 @@ def test_manager_builds_exact_price_and_chart_targets_on_one_connection(tmp_path
     _, account, subscriptions = captured[0]
     price, chart = subscriptions
     assert account == "CURRENT-ACCOUNT"
-    assert price.items == tuple(f"PRICE:CURRENT-ACCOUNT:EPIC.{index}" for index in range(5))
-    assert chart.items == tuple(f"CHART:EPIC.{index}:5MINUTE" for index in range(5))
+    assert price.items == tuple(
+        f"PRICE:CURRENT-ACCOUNT:EPIC.{index}" for index in range(len(symbols))
+    )
+    assert chart.items == tuple(
+        f"CHART:EPIC.{index}:5MINUTE" for index in range(len(symbols))
+    )
     assert price.fields == PRICE_FIELDS and price.data_adapter == "Pricing"
     assert chart.fields == CHART_FIELDS and chart.data_adapter == "DEFAULT"
     assert not any(item.startswith("MARKET:") for spec in subscriptions for item in spec.items)
@@ -343,9 +348,9 @@ def test_strategy_files_match_authorized_signal_starvation_baseline():
         # most two weak/near M5 barriers behind strict evidence, and blocks an
         # explicitly closed market before trade-plan construction. Dedicated
         # regressions keep third-M5 and M15/H1/H4 confluence as hard blocks.
-        "decision.py": "790baf27e531fea4bc1e696d93830ea46a1dceb4f9ab96353ce54cd2e2d77e8b",
+        "decision.py": "0f6613dba455751fd379db36f5c545c1186805be6b8b7032b9f981f2ba513f15",
         "multi_timeframe.py": "3513eebbb8d32e56f2eb79fc8af414a14a514fd6d6698437dafd7ede4888bbad",
-        "trade_plan.py": "40a48f33ced552194161076376a03370020860c6b8c1081fce0851ef12ead7dc",
+        "trade_plan.py": "c19b1bfff321167cf879001aebcee6a500378a77bad003045a3ae42337566e58",
         "price_action.py": "83deff8ae617df067921b1a2c220befcdd3b59557d9d407089dd36cc54825c3b",
         "market_structure.py": "f3c381f23410187bd226a4e839e140a26ca326ba5b3da3aad12c22df725bf95e",
         "technical_evidence.py": "15789382d765b130996cc79c755c63f9e6568cf756f70bf7ccbb391c38a68cce",
