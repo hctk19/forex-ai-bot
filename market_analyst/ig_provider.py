@@ -24,7 +24,7 @@ from urllib.request import Request, urlopen
 
 from .commodity_store import CommodityCandleStore, IG_CANONICAL_SOURCES
 from .decision import ExecutionQuality
-from .ig_streaming import IGStreamingManager
+from .ig_streaming import IGStreamingManager, IG_STREAM_SYMBOLS
 from .market_data import MarketDataUnavailable, evaluate_freshness
 from .models import Candle, Timeframe
 
@@ -42,9 +42,10 @@ _IG_FOREX_SYMBOLS = (
     "EUR/GBP", "EUR/AUD", "EUR/CAD", "EUR/CHF", "EUR/NZD",
     "GBP/AUD", "GBP/CAD", "GBP/CHF", "GBP/NZD", "AUD/CAD", "AUD/CHF",
     "AUD/NZD", "NZD/CAD", "NZD/CHF", "CAD/CHF", "USD/NOK", "USD/SEK", "EUR/SEK",
+    "EUR/NOK", "GBP/SEK",
 )
 
-_IG_STREAM_SYMBOLS = ("XAU/USD", "XAG/USD", "WTI", "BRENT", "NATGAS")
+_IG_STREAM_SYMBOLS = IG_STREAM_SYMBOLS
 
 IG_MT5_SYMBOLS: Mapping[str, str] = {
     **{symbol: symbol.replace("/", "") for symbol in _IG_FOREX_SYMBOLS},
@@ -275,9 +276,9 @@ class IGMarketDataProvider:
                 self._auth_failure_reason or "AUTHENTICATION_FAILED", suffix,
             )
         if authenticated:
-            # Only the five configured commodity streams are pre-discovered.
-            # Every other instrument is discovered lazily if and only if it
-            # survives the deterministic gates and needs a final IG quote.
+            # Audited commodities and the major indices with unreliable Yahoo
+            # intraday publication are pre-discovered for persistent CHART data.
+            # Every other instrument remains lazy until a final IG quote is needed.
             for symbol in _IG_STREAM_SYMBOLS:
                 try:
                     self.discover_market(symbol)
@@ -296,9 +297,9 @@ class IGMarketDataProvider:
             persistence.candle_count, persistence.reason,
         )
         LOG.info(
-            "IG_STREAM_CONFIG | enabled=%s | symbols=5 | database_backend=%s | "
+            "IG_STREAM_CONFIG | enabled=%s | symbols=%s | database_backend=%s | "
             "bootstrap_points_per_tf=%s | bootstrap_max_points=%s",
-            str(self.stream.enabled).lower(), persistence.backend,
+            str(self.stream.enabled).lower(), len(_IG_STREAM_SYMBOLS), persistence.backend,
             _env_int("IG_COMMODITY_BOOTSTRAP_POINTS_PER_TF", 260),
             _env_int("IG_COMMODITY_BOOTSTRAP_MAX_POINTS", 8000),
         )
@@ -709,6 +710,7 @@ class IGMarketDataProvider:
             latest, expected, limit_seconds, market_open,
             "NOT_NEEDED", False, now=now,
             require_expected_match=require_expected_match,
+            candle_duration_seconds=self._SOURCE[timeframe][1],
         )
         if timeframe == Timeframe.M5 and not evaluation.data_fresh:
             key = (symbol, expected, latest)
@@ -729,6 +731,7 @@ class IGMarketDataProvider:
                 )
         return {
             **evaluation.metadata(),
+            "authoritative_data_fresh": evaluation.data_fresh,
             "usable_for_analysis": evaluation.data_fresh,
             "require_expected_match": require_expected_match,
             "source": "IG_CANONICAL_CHART",
@@ -1196,7 +1199,10 @@ def _canonical_is_fresh(
         Timeframe.DAILY: 259200,
         Timeframe.WEEKLY: 1209600,
     }[timeframe]
-    return timedelta(0) <= now - candle.timestamp.astimezone(UTC) <= timedelta(seconds=maximum_age)
+    completed_at = candle.timestamp.astimezone(UTC) + timedelta(
+        seconds=IGMarketDataProvider._SOURCE[timeframe][1],
+    )
+    return timedelta(0) <= now - completed_at <= timedelta(seconds=maximum_age)
 
 
 def _latest_completed_boundary(now: datetime, seconds: int) -> datetime:

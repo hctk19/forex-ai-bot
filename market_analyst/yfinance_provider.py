@@ -68,6 +68,7 @@ YFINANCE_SYMBOLS: Mapping[str, str] = {
     "UK100": "^FTSE", "JPN225": "^N225",
     "FRA40": "^FCHI", "EU50": "^STOXX50E", "AUS200": "^AXJO", "HK50": "^HSI",
     "USD/NOK": "NOK=X", "USD/SEK": "SEK=X", "EUR/SEK": "EURSEK=X",
+    "EUR/NOK": "EURNOK=X", "GBP/SEK": "GBPSEK=X",
     "BTC/USD": "BTC-USD", "ETH/USD": "ETH-USD",
     "DXY": "DX-Y.NYB", "US10Y": "^TNX", "VIX": "^VIX",
 }
@@ -541,12 +542,19 @@ class YFinanceProvider:
         market_open = _yahoo_market_is_open(symbol, now)
         expected = _expected_latest_completed_candle(symbol, timeframe, now)
         result = self._scan_refresh.get((symbol, timeframe), "NOT_NEEDED")
+        if result == "SUCCESS" and latest is not None and expected is not None and latest < expected:
+            # A successful HTTP/download is not a successful freshness repair.
+            # Yahoo can return a valid but still delayed cash-index payload;
+            # report that truth instead of claiming the stale refresh worked.
+            result = "STALE_AFTER_REFRESH"
         evaluation = evaluate_freshness(
             latest, expected, freshness_limit_seconds, market_open, result,
             self._scan_cache_used.get((symbol, timeframe), False), now=now,
+            candle_duration_seconds=self.SECONDS[timeframe],
         )
         return {
             **evaluation.metadata(),
+            "authoritative_data_fresh": evaluation.data_fresh,
             "effective_provider": "yfinance",
             "refresh_attempted": result not in {"NOT_NEEDED", "SKIPPED_CIRCUIT"},
         }

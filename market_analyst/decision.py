@@ -286,12 +286,21 @@ def decide(
         supporting = price_action.bullish_score if direction == TrendDirection.BULLISH else price_action.bearish_score
         opposing = price_action.bearish_score if direction == TrendDirection.BULLISH else price_action.bullish_score
         contradiction = _price_action_contradiction(direction, price_action)
+        rejection_path, rejection_reason = _price_action_rejection_ai_path(
+            direction=direction, price_action=price_action,
+            trend_path=trend_path, confirmation=confirmation,
+            regime=regime, technical=technical, adx=adx,
+        )
         decision_diagnostics["price_action_supporting"] = supporting
         decision_diagnostics["price_action_opposing"] = opposing
         decision_diagnostics["price_action_contradiction"] = contradiction
-        if contradiction:
+        decision_diagnostics["price_action_rejection_ai_path"] = rejection_path
+        decision_diagnostics["price_action_rejection_ai_reason"] = rejection_reason
+        if contradiction and not rejection_path:
             gate_audit["price_action"] = "BLOCK"
             return finish(_wait(symbol, created_at, breakdown, regime, positive, negative, "Fiyat hareketi kanıtları önerilen yönle çelişiyor.", profile, WaitSeverity.HARD_BLOCK))
+        if contradiction:
+            soft_penalties.append("PRICE_ACTION_REJECTION_AI_REVIEW")
         if supporting < 25:
             soft_penalties.append("SECONDARY_CONFIRMATION_WEAK")
     gate_audit["price_action"] = "PASS"
@@ -902,6 +911,65 @@ def _price_action_contradiction(direction, price_action) -> bool:
         for signal in price_action.signals
     )
     return strong_opposite
+
+
+def _price_action_rejection_ai_path(
+    *, direction, price_action, trend_path, confirmation, regime, technical, adx,
+) -> tuple[bool, str]:
+    """Route one isolated rejection wick to AI without weakening structure.
+
+    BOS, CHOCH, displacement and failed-breakout evidence remain deterministic
+    hard blocks.  This path only handles a single-candle rejection wick when
+    every independent trend/momentum requirement is unusually strong; the
+    unchanged SL, TP1 RR, execution-distance and final live-price gates still
+    run afterwards.
+    """
+
+    if os.getenv(
+        "CONTROLLED_PRICE_ACTION_REJECTION_AI_PATH_ENABLED", "true",
+    ).strip().casefold() != "true":
+        return False, "DISABLED"
+    if direction not in {TrendDirection.BULLISH, TrendDirection.BEARISH} or price_action is None:
+        return False, "DIRECTION_OR_PRICE_ACTION_UNAVAILABLE"
+    opposite = (
+        EvidenceDirection.BEARISH
+        if direction == TrendDirection.BULLISH else EvidenceDirection.BULLISH
+    )
+    strong_opposite = tuple(
+        signal for signal in price_action.signals
+        if signal.direction == opposite and signal.strength >= 60
+    )
+    if not strong_opposite:
+        return False, "NO_STRONG_OPPOSITE_SIGNAL"
+    if any(signal.kind.casefold() != "rejection_wick" for signal in strong_opposite):
+        return False, "STRUCTURAL_PRICE_ACTION_CONTRADICTION"
+    if len(strong_opposite) != 1:
+        return False, "MULTIPLE_REJECTION_CONTRADICTIONS"
+    if trend_path.path != TrendPath.STRICT:
+        return False, "TREND_PATH_NOT_STRICT"
+    if trend_path.dominant_weight < 85 or trend_path.opposing_weight > 5:
+        return False, "INSUFFICIENT_MTF_DOMINANCE"
+    if regime.regime not in {
+        MarketRegime.STRONG_TREND, MarketRegime.BREAKOUT, MarketRegime.EXPANSION,
+    }:
+        return False, "REGIME_NOT_MOMENTUM_COMPATIBLE"
+    expected = (
+        EvidenceDirection.BULLISH
+        if direction == TrendDirection.BULLISH else EvidenceDirection.BEARISH
+    )
+    if (
+        technical is None or technical.quality_score < 65
+        or technical.dominant_direction != expected
+    ):
+        return False, "TECHNICAL_CONFIRMATION_REQUIRED"
+    if (
+        adx is None or adx.serious_contradiction or not adx.confirmation
+        or technical.adx < 25
+    ):
+        return False, "ADX_CONFIRMATION_REQUIRED"
+    if confirmation.confirmations < 6 or confirmation.contradictions > 1:
+        return False, "INDEPENDENT_CONFIRMATION_REQUIRED"
+    return True, "ISOLATED_REJECTION_WICK_WITH_STRICT_MTF_AND_ADX"
 
 
 def _news_macro_direction(context):

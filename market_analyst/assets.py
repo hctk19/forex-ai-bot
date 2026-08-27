@@ -128,7 +128,7 @@ _FOREX_SYMBOLS = (
     "EUR/GBP", "EUR/AUD", "EUR/CAD", "EUR/CHF", "EUR/NZD",
     "GBP/AUD", "GBP/CAD", "GBP/CHF", "GBP/NZD",
     "AUD/CAD", "AUD/CHF", "AUD/NZD", "NZD/CAD", "NZD/CHF", "CAD/CHF",
-    "USD/NOK", "USD/SEK", "EUR/SEK",
+    "USD/NOK", "USD/SEK", "EUR/SEK", "EUR/NOK", "GBP/SEK",
 )
 
 
@@ -283,8 +283,6 @@ PROFILES: Mapping[str, AssetProfile] = {
     **_SPECIAL_PROFILES,
     **{symbol: _index_profile(symbol) for symbol in _INDEX_DETAILS},
     "NATGAS": _commodity_profile("NATGAS", "Natural Gas", AssetClass.ENERGY, ("WTI",), ("weather", "storage", "supply")),
-    "BTC/USD": _crypto_profile("BTC/USD", "Bitcoin"),
-    "ETH/USD": _crypto_profile("ETH/USD", "Ethereum"),
 }
 
 

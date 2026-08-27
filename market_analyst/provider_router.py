@@ -14,6 +14,7 @@ from .data_integrity import infer_ig_commodity_price_scale
 from .ig_provider import (
     IG_MT5_SYMBOLS, IGMarketDataProvider, IGRateLimited, IGUnavailable,
 )
+from .ig_streaming import IG_INDEX_STREAM_SYMBOLS
 from . import market_data as _market_data
 from .market_data import MarketDataUnavailable, TwelveDataV2Provider, evaluate_freshness
 from .models import Timeframe
@@ -54,6 +55,10 @@ TWELVEDATA_SYMBOLS = {
 }
 TWELVEDATA_ASSETS = frozenset(TWELVEDATA_INSTRUMENTS)
 IG_COMMODITY_ASSETS = frozenset(YFINANCE_COMMODITY_PROXIES)
+IG_INDEX_INTRADAY_ASSETS = frozenset(IG_INDEX_STREAM_SYMBOLS)
+IG_INDEX_INTRADAY_TIMEFRAMES = frozenset({
+    Timeframe.H4, Timeframe.H1, Timeframe.M15, Timeframe.M5,
+})
 COMMODITY_STATUS_ORDER = ("XAU/USD", "XAG/USD", "WTI", "BRENT", "NATGAS")
 WEEK_OPEN_H4_COMMODITIES = frozenset(COMMODITY_STATUS_ORDER)
 COMMODITY_TIMEFRAMES = (
@@ -204,6 +209,34 @@ class HybridMarketDataProvider:
             except MarketDataUnavailable as exc:
                 self._record_unavailable(symbol, timeframe, limit, str(exc), kwargs)
                 raise
+        if self._index_intraday_ig_enabled(symbol, timeframe):
+            try:
+                candles = tuple(self.ig.get_completed_candles(
+                    symbol, timeframe, limit, **kwargs,
+                ))
+                if not candles:
+                    raise IGUnavailable(
+                        f"IG_INDEX_INTRADAY_EMPTY | symbol={symbol} | "
+                        f"timeframe={timeframe.value}"
+                    )
+                self._effective_sources[(symbol, timeframe)] = "ig"
+                LOG.info(
+                    "INDEX_INTRADAY_ROUTE | symbol=%s | timeframe=%s | "
+                    "provider=ig | rows=%s | latest=%s | result=ACCEPTED",
+                    symbol, timeframe.value, len(candles),
+                    candles[-1].timestamp.isoformat(),
+                )
+                return candles
+            except (MarketDataUnavailable, TypeError) as exc:
+                reason = _ig_failure_reason(exc)
+                self._log_fallback(
+                    symbol, self.yfinance, reason, source_provider=self.ig,
+                )
+                LOG.info(
+                    "INDEX_INTRADAY_ROUTE | symbol=%s | timeframe=%s | "
+                    "provider=ig | result=FALLBACK | reason=%s",
+                    symbol, timeframe.value, reason,
+                )
         provider = self.provider_for(symbol)
         provider_symbol = self._twelvedata_symbol(symbol) if provider is self.twelve_data else symbol
         try:
@@ -249,6 +282,16 @@ class HybridMarketDataProvider:
             except MarketDataUnavailable:
                 self._record_unavailable(symbol, timeframe, limit, str(exc), kwargs)
                 raise exc
+
+    def _index_intraday_ig_enabled(
+        self, symbol: str, timeframe: Timeframe,
+    ) -> bool:
+        return (
+            symbol in IG_INDEX_INTRADAY_ASSETS
+            and timeframe in IG_INDEX_INTRADAY_TIMEFRAMES
+            and _environment_flag(os.getenv("IG_INDEX_INTRADAY_ENABLED", "true"))
+            and bool(getattr(self.ig, "configured", False))
+        )
 
     def _commodity_completed_candles(self, symbol, timeframe, limit, **kwargs):
         """Fetch one complete commodity series without ever splicing sources."""
@@ -1437,13 +1480,18 @@ class HybridMarketDataProvider:
     def refresh_m5(self, symbols, expected, *, limit: int = 260):
         """Refresh only M5 through the established route/fallback chain."""
         for symbol in symbols:
-            if symbol in IG_COMMODITY_ASSETS:
+            if (
+                symbol in IG_COMMODITY_ASSETS
+                or self._index_intraday_ig_enabled(symbol, Timeframe.M5)
+            ):
                 self._invalidate_scan_timeframe(symbol, Timeframe.M5)
         requested: set[str] = set()
         updated: set[str] = set()
         failed: set[str] = set()
         yahoo_symbols = tuple(
-            symbol for symbol in symbols if self.provider_for(symbol) is self.yfinance
+            symbol for symbol in symbols
+            if self.provider_for(symbol) is self.yfinance
+            and not self._index_intraday_ig_enabled(symbol, Timeframe.M5)
         )
         yahoo_result = self.yfinance.prepare_m5_refresh(
             yahoo_symbols, expected, limit=limit,
@@ -1470,7 +1518,11 @@ class HybridMarketDataProvider:
             self._record_pre_analysis_refresh(symbol, expected, result)
 
         for symbol in symbols:
-            primary = self.provider_for(symbol)
+            primary = (
+                self.ig
+                if self._index_intraday_ig_enabled(symbol, Timeframe.M5)
+                else self.provider_for(symbol)
+            )
             if primary is self.yfinance:
                 continue
             requested.add(symbol)
@@ -1496,7 +1548,10 @@ class HybridMarketDataProvider:
             candidates.append(self.twelve_data)
         if primary not in candidates:
             candidates.append(primary)
-        if symbol in YFINANCE_COMMODITY_PROXIES:
+        if (
+            symbol in YFINANCE_COMMODITY_PROXIES
+            or symbol in IG_INDEX_INTRADAY_ASSETS
+        ):
             candidates.append(self.yfinance)
         failure_reason = "PRE_ANALYSIS_REFRESH_FAILED"
         for candidate in candidates:

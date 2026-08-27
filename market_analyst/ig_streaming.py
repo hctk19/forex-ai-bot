@@ -1,4 +1,4 @@
-"""Long-lived IG PRICE/CHART Lightstreamer ingestion for commodities."""
+"""Long-lived IG PRICE/CHART Lightstreamer ingestion for audited instruments."""
 
 from __future__ import annotations
 
@@ -17,7 +17,13 @@ from .models import Candle, Timeframe
 
 
 LOG = logging.getLogger("market_analyst.ig_stream")
-IG_STREAM_SYMBOLS = ("XAU/USD", "XAG/USD", "WTI", "BRENT", "NATGAS")
+IG_COMMODITY_STREAM_SYMBOLS = ("XAU/USD", "XAG/USD", "WTI", "BRENT", "NATGAS")
+IG_INDEX_STREAM_SYMBOLS = ("GER40", "UK100", "US30", "NAS100", "SPX500")
+IG_STREAM_SYMBOLS = (
+    IG_COMMODITY_STREAM_SYMBOLS + IG_INDEX_STREAM_SYMBOLS
+    if os.getenv("IG_INDEX_INTRADAY_ENABLED", "true").strip().lower() == "true"
+    else IG_COMMODITY_STREAM_SYMBOLS
+)
 PRICE_FIELDS = ("TIMESTAMP", "BIDPRICE1", "ASKPRICE1", "DLG_FLAG", "DELAY")
 CHART_FIELDS = (
     "UTM", "BID_OPEN", "BID_HIGH", "BID_LOW", "BID_CLOSE",
