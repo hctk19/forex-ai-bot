@@ -87,6 +87,8 @@ def test_trade_ai_schema_and_prompt_require_nontechnical_context():
     prompt = build_trade_review_prompt({"symbol": "XAU/USD", "decision": "BUY"})
     for concept in ("veri", "korelasyon", "ekonomik takvim", "fiyatlan"):
         assert concept in prompt.casefold()
+    assert "bid/ask veya spread bulunmaması tek başına" in prompt
+    assert "zorunlu deterministik ig kapısında" in prompt.casefold()
 
 
 def test_price_family_integrity_blocks_wti_point_currency_mixture():

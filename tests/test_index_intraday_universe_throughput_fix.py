@@ -222,12 +222,35 @@ def test_index_intraday_stitches_current_ig_segment_onto_yahoo_ema_history(
             "NAS100", timeframe, native, 260,
         )
 
+        # Production replay: the native Yahoo tail can be many hours stale,
+        # but the exact series selected for analysis now ends in current IG
+        # M5-derived candles.  Central freshness must judge that selected tail,
+        # not revert to the stale Yahoo metadata.
+        router._effective_sources[("NAS100", timeframe)] = (
+            "ig_persistent_yfinance_backfill"
+        )
+        yahoo.freshness_metadata.return_value = {
+            "latest_candle_timestamp": datetime(2026, 8, 27, 19, 45, tzinfo=UTC),
+            "authoritative_data_fresh": False,
+            "data_fresh": False,
+            "market_open": False,
+            "freshness_reason": "STALE_AFTER_REFRESH",
+        }
+        metadata = router.freshness_metadata(
+            "NAS100", timeframe, 260, freshness_limit_seconds=7200,
+        )
+
     assert repaired is True
     assert len(stitched) == 260
     assert stitched[-1].timestamp == expected_latest
     assert stitched[-1].close == pytest.approx(1010.0)
     assert stitched[0].close == pytest.approx(1010.0)
     assert router._derived_series[("NAS100", timeframe)] == stitched
+    assert metadata["latest_candle_timestamp"] == expected_latest
+    assert metadata["authoritative_data_fresh"] is True
+    assert metadata["data_fresh"] is True
+    assert metadata["resampled"] is True
+    assert metadata["refresh_result"] == "M5_RESAMPLE_SUCCESS"
 
 
 def test_index_intraday_stitch_refuses_unvalidated_price_family():

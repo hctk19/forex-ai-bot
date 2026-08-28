@@ -26,9 +26,12 @@ from market_analyst.models import (
 from market_analyst.openai_gateway import (
     OpenAIBudgetBlocked, OpenAIGateway, OpenAIStage,
 )
-from market_analyst.trade_ai import OpenAITradeReviewer, TradeReviewResult
+from market_analyst.trade_ai import (
+    OpenAITradeReviewer, TradeReviewResult, _fingerprint as trade_fingerprint,
+)
 from market_analyst.web_research import (
     OpenAITradeWebResearcher, TradeWebResearchResult, unavailable_research,
+    _fingerprint as web_fingerprint,
 )
 
 
@@ -159,6 +162,43 @@ def test_model_usage_keeps_mini_and_final_trade_models_separate(tmp_path):
         "output_tokens": 4,
     }
     assert usage["gpt-5"]["calls"] == 1
+
+
+def test_trade_review_cache_reuses_same_semantic_setup_across_scan_timestamps():
+    first = {
+        "symbol": "NAS100",
+        "candidate_created_at": "2026-08-28T05:22:16+00:00",
+        "plan": {"entry": 23500.123451, "rr": 1.800001},
+    }
+    next_scan = {
+        "symbol": "NAS100",
+        "candidate_created_at": "2026-08-28T05:27:16+00:00",
+        "plan": {"entry": 23500.123449, "rr": 1.800002},
+    }
+
+    assert trade_fingerprint(first) == trade_fingerprint(next_scan)
+    next_scan["plan"]["rr"] = 1.65
+    assert trade_fingerprint(first) != trade_fingerprint(next_scan)
+
+
+def test_web_research_cache_ignores_only_candidate_scan_timestamp():
+    fixed = datetime(2026, 8, 28, 5, 27, tzinfo=UTC)
+    clock = Mock(wraps=datetime)
+    clock.now.return_value = fixed
+    first = {
+        "symbol": "NAS100",
+        "candidate_created_at": "2026-08-28T05:22:16+00:00",
+        "direction": "BUY",
+    }
+    next_scan = {
+        **first,
+        "candidate_created_at": "2026-08-28T05:27:16+00:00",
+    }
+
+    with patch("market_analyst.web_research.datetime", clock):
+        assert web_fingerprint(first, 3600) == web_fingerprint(next_scan, 3600)
+        next_scan["direction"] = "SELL"
+        assert web_fingerprint(first, 3600) != web_fingerprint(next_scan, 3600)
 
 
 def test_budget_blocked_required_trade_review_is_not_approved(tmp_path, monkeypatch):
