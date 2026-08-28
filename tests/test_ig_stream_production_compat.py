@@ -344,13 +344,12 @@ def test_near_miss_reports_known_first_failed_gate_count(caplog):
 
 def test_strategy_files_match_authorized_signal_starvation_baseline():
     expected = {
-        # The authorized micro-cluster patch keeps RR unchanged, permits at
-        # most two weak/near M5 barriers behind strict evidence, and blocks an
-        # explicitly closed market before trade-plan construction. Dedicated
-        # regressions keep third-M5 and M15/H1/H4 confluence as hard blocks.
-            "decision.py": "ced1c6f71620c40844baa254e99e774de4524c87710b9dce1cefef85c06b4e67",
+        # The authorized target-breakout watch keeps RR unchanged and retires
+        # exactly one near M5/M15 barrier only after two closes plus a later
+        # holding retest. All normal deterministic/AI/live gates remain.
+            "decision.py": "8b7f7c8c2b620859459211bccd9540ebd42baab3c0690fc8b6959b08fef6994b",
         "multi_timeframe.py": "3513eebbb8d32e56f2eb79fc8af414a14a514fd6d6698437dafd7ede4888bbad",
-            "trade_plan.py": "c509a3b2f538505f8ef64eadac6b02a6c4c766ba2114ce519d84c2401f740273",
+            "trade_plan.py": "e934be2ec11e5ab629a628280f682854280ff2d52acea037304d51f8471cdee6",
         "price_action.py": "83deff8ae617df067921b1a2c220befcdd3b59557d9d407089dd36cc54825c3b",
         "market_structure.py": "f3c381f23410187bd226a4e839e140a26ca326ba5b3da3aad12c22df725bf95e",
         "technical_evidence.py": "15789382d765b130996cc79c755c63f9e6568cf756f70bf7ccbb391c38a68cce",

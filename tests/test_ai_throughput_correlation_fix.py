@@ -262,13 +262,12 @@ def test_delivery_telemetry_normal_for_no_candidates_or_clean_success(tmp_path):
     assert memory.signal_delivery_status(now)["status"] == "NORMAL"
 
 
-def test_1200_randomized_default_trade_plan_outputs_match_unchanged_baseline():
+def test_1200_randomized_default_trade_plan_outputs_match_authorized_baseline():
     source = Path(__file__).parents[1] / "market_analyst" / "trade_plan.py"
     assert hashlib.sha256(source.read_bytes()).hexdigest() == (
-        # Updated after the separately regression-tested safe FX stop
-        # normalization patch; the 1,200-output behavioral digest below is
-        # intentionally unchanged.
-        "c509a3b2f538505f8ef64eadac6b02a6c4c766ba2114ce519d84c2401f740273"
+        # Updated after the separately regression-tested target-breakout
+        # watch plan was added to invalid low-RR validations.
+        "e934be2ec11e5ab629a628280f682854280ff2d52acea037304d51f8471cdee6"
     )
     rng = random.Random(20260821)
     digest = hashlib.sha256()
@@ -294,5 +293,7 @@ def test_1200_randomized_default_trade_plan_outputs_match_unchanged_baseline():
         )
         digest.update(repr(build_trade_plan(**kwargs)).encode("utf-8"))
     assert digest.hexdigest() == (
-        "1e73e7976e6c2249a40d49aa5243522cf1d82cc650b81a501fbbaead930e1f6a"
+        # Actionable plans and minimum RR are unchanged; eligible invalid
+        # low-RR results now carry deterministic watch metadata.
+        "6613169be13e3e25090fc6b03485da1c0603c6bf0fbb7c855dd14663519925e9"
     )
