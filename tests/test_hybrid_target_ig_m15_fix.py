@@ -173,7 +173,11 @@ def test_m5_bypass_never_skips_cluster_or_higher_timeframe_confluence(
 
 
 def test_decision_authorizes_m5_bypass_only_for_strong_confirmed_momentum():
-    trend_path = TrendPathAssessment(TrendPath.STRICT, 100, 95, 0, "fixture")
+    # The production NAS100 case had four aligned intraday timeframes,
+    # dominant weight 75, opposing weight 0, strong confirmation and ADX 60.
+    # Requiring 85 made the controlled path unreachable for that otherwise
+    # strict setup.
+    trend_path = TrendPathAssessment(TrendPath.STRICT, 100, 75, 0, "fixture")
     confirmation = ConfirmationAssessment(
         ConfirmationTier.STRONG_CONFIRMATION, 7, 0, ("fixture",),
     )
@@ -208,6 +212,32 @@ def test_decision_authorizes_m5_bypass_only_for_strong_confirmed_momentum():
         adx=RegimeAdxAssessment(12, True, False, "fixture"),
     )
     assert blocked == (False, "STRONG_CONFIRMATION_REQUIRED")
+
+    insufficient_dominance = _m5_bypass_eligibility(
+        trend_path=TrendPathAssessment(
+            TrendPath.STRICT, 100, 55, 0, "fixture",
+        ),
+        confirmation=confirmation,
+        regime=RegimeAssessment(MarketRegime.STRONG_TREND, 80, ("fixture",)),
+        technical=technical,
+        price_action=price_action,
+        direction=TrendDirection.BULLISH,
+        adx=RegimeAdxAssessment(12, True, False, "fixture"),
+    )
+    assert insufficient_dominance == (False, "INSUFFICIENT_MTF_DOMINANCE")
+
+    opposing = _m5_bypass_eligibility(
+        trend_path=TrendPathAssessment(
+            TrendPath.STRICT, 100, 75, 10, "fixture",
+        ),
+        confirmation=confirmation,
+        regime=RegimeAssessment(MarketRegime.STRONG_TREND, 80, ("fixture",)),
+        technical=technical,
+        price_action=price_action,
+        direction=TrendDirection.BULLISH,
+        adx=RegimeAdxAssessment(12, True, False, "fixture"),
+    )
+    assert opposing == (False, "INSUFFICIENT_MTF_DOMINANCE")
 
 
 def test_pivot_role_reversal_requires_two_closes_and_separate_recent_retest():

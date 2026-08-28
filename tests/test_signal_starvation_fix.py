@@ -25,6 +25,7 @@ from market_analyst.market_regime import RegimeAssessment
 from market_analyst.market_structure import LiquiditySweep, MarketStructureAnalysis, StructureBias
 from market_analyst.models import Candle, Decision, MarketRegime, PriceZone, SetupQuality, Timeframe, WaitSeverity
 from market_analyst.multi_timeframe import AlignmentState, MultiTimeframeTrend, TimeframeTrend, TrendDirection
+from market_analyst.news_macro import NewsMacroContext
 from market_analyst.price_action import PriceActionAssessment, PriceActionSignal
 from market_analyst.provider_router import HybridMarketDataProvider
 from market_analyst.runner import build_provider_snapshot
@@ -275,6 +276,7 @@ def _decide_fixture(
     execution_score: int = 90,
     execution_fresh: bool = True,
     regime: MarketRegime = MarketRegime.STRONG_TREND,
+    news_macro: NewsMacroContext | None = None,
 ):
     return decide(
         symbol=symbol, created_at=datetime(2026, 8, 21, 12, tzinfo=UTC),
@@ -286,6 +288,7 @@ def _decide_fixture(
         technical=technical,
         price_action=price_action,
         setup_atr=1.0,
+        news_macro=news_macro,
     )
 
 
@@ -425,6 +428,31 @@ def test_execution_weak_is_soft_but_unsafe_execution_remains_hard():
     assert unsafe.decision == Decision.NO_TRADE
     assert unsafe.wait_severity == WaitSeverity.HARD_BLOCK
     assert unsafe.review_context["execution_tier"] == "EXECUTION_BLOCK"
+
+
+def test_news_narrative_wait_word_is_ai_caution_not_machine_hard_block():
+    news = NewsMacroContext(
+        "NAS100", True, (), (), (), (), None,
+        (
+            "Haber/makro kanıtlar yükselişi destekliyor ancak fiyat uzadı; "
+            "yeni BUY kovalamak yerine beklemek daha uygun."
+        ),
+        (),
+    )
+    result = _decide_fixture(
+        "NAS100", TrendDirection.BULLISH,
+        technical=_technical(TrendDirection.BULLISH, adx=60),
+        price_action=_price_action(TrendDirection.BULLISH),
+        regime=MarketRegime.BREAKOUT,
+        news_macro=news,
+    )
+
+    assert result.decision == Decision.BUY
+    assert result.setup_quality == SetupQuality.A_PLUS
+    assert result.review_context["news_macro_timing_caution"] is True
+    assert "NEWS_MACRO_TIMING_CAUTION_AI_REVIEW" in (
+        result.review_context["decision_soft_penalties"]
+    )
 
 
 @pytest.mark.parametrize(
