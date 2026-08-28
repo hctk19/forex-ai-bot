@@ -2061,7 +2061,18 @@ class HybridMarketDataProvider:
         return "ig" if provider is self.ig else "twelvedata" if provider is self.twelve_data else "yfinance"
 
     def _provider_for_label(self, label: str):
-        return self.ig if label == "ig" else self.twelve_data if label == "twelvedata" else self.yfinance
+        # ``ig_persistent`` is the canonical completed-candle store populated
+        # by the IG stream.  Treating an unknown label as Yahoo meant the M5
+        # series could be selected from IG while its freshness/session verdict
+        # was silently requested from Yahoo.  That split truth incorrectly
+        # marked open index setups stale at the central execution gate.
+        return (
+            self.ig
+            if label in {"ig", "ig_persistent"}
+            else self.twelve_data
+            if label == "twelvedata"
+            else self.yfinance
+        )
 
 
 def _ig_failure_reason(exc: Exception) -> str:
