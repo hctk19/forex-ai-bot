@@ -1233,6 +1233,60 @@ class HybridMarketDataProvider:
             ))
         else:
             metadata = {}
+        # IG demo index CHART streams are explicitly marked delayed and can
+        # publish the just-closed M5 bucket one boundary behind the theoretical
+        # UTC clock.  The selected candle is still safe for analysis when it is
+        # completed, no more than one M5 boundary behind, younger than 15
+        # minutes after close, and the independent IG PRICE stream confirms
+        # that new entries are allowed.  Without this narrow reconciliation,
+        # the router accepts the persistent candle but the app immediately
+        # rejects the same candle at the central freshness gate.
+        persisted_delayed_index_m5 = (
+            symbol in IG_INDEX_STREAM_SYMBOLS
+            and timeframe == Timeframe.M5
+            and effective == "ig_persistent"
+        )
+        if persisted_delayed_index_m5:
+            dealing_status = self.ig.stream.dealing_status(symbol)
+            latest = metadata.get("latest_candle_timestamp")
+            expected = metadata.get("expected_latest_completed_candle")
+            gap_seconds = (
+                max(0.0, (expected - latest).total_seconds())
+                if isinstance(latest, datetime) and isinstance(expected, datetime)
+                else None
+            )
+            close_age = metadata.get("candle_age_seconds")
+            delayed_one_bar_valid = (
+                isinstance(dealing_status, dict)
+                and bool(dealing_status.get("price_connected"))
+                and bool(dealing_status.get("new_entry_allowed"))
+                and dealing_status.get("delayed_price") is True
+                and metadata.get("freshness_reason") == "MISSING_EXPECTED_COMPLETED_M5"
+                and gap_seconds is not None
+                and 0 < gap_seconds <= 300
+                and isinstance(close_age, (int, float))
+                and 0 <= float(close_age) <= 900
+            )
+            if delayed_one_bar_valid:
+                metadata.update({
+                    "data_fresh": True,
+                    "authoritative_data_fresh": True,
+                    "usable_for_analysis": True,
+                    "market_open": True,
+                    "require_expected_match": False,
+                    "cache_used": True,
+                    "refresh_result": "IG_DELAYED_ONE_BAR_VALID",
+                    "freshness_reason": "IG_DELAYED_ONE_BAR_COMPLETED_M5",
+                    "source": "IG_PERSISTENT_DELAYED_M5",
+                })
+                LOG.info(
+                    "INDEX_DELAYED_M5_FRESHNESS | symbol=%s | latest=%s | "
+                    "expected=%s | gap_seconds=%s | close_age_seconds=%s | "
+                    "dealing_flag=%s | result=ACCEPTED",
+                    symbol, latest.isoformat(), expected.isoformat(),
+                    gap_seconds, close_age,
+                    dealing_status.get("dealing_flag") or "UNKNOWN",
+                )
         metadata["primary_provider"] = self.provider_name(symbol)
         metadata["effective_provider"] = effective
         derived = self._derived_series.get((symbol, timeframe))
