@@ -180,6 +180,19 @@ class HybridMarketDataProvider:
         provider = self.provider_for(symbol)
         return "ig" if provider is self.ig else "twelvedata" if provider is self.twelve_data else "yfinance"
 
+    def analysis_history_limit(
+        self, symbol: str, timeframe: Timeframe, default: int = 260,
+    ) -> int | None:
+        """Keep the persistent index M5/M15 contract aligned with warmup.
+
+        The stream route is explicitly validated at 260 completed candles.
+        Letting the Yahoo fallback label silently raise that same request to
+        400 rejected an otherwise ready 320-row IG series.
+        """
+        if self._index_intraday_ig_enabled(symbol, timeframe):
+            return default
+        return None
+
     @staticmethod
     def _twelvedata_symbol(symbol: str) -> str:
         instrument = TWELVEDATA_INSTRUMENTS[symbol]
@@ -1300,6 +1313,7 @@ class HybridMarketDataProvider:
                 if effective and not effective.startswith("mixed:") and effective != "ig":
                     quality = replace(quality, provider=effective)
             quality = self._normalize_commodity_execution_quality(snapshot, quality)
+            quality = self._apply_index_stream_market_truth(snapshot, quality)
             self._record_reference(snapshot.symbol, quality)
             return quality
         except MarketDataUnavailable as exc:
@@ -1315,6 +1329,7 @@ class HybridMarketDataProvider:
                         fallback_kwargs["provider_symbol"] = self._twelvedata_symbol(snapshot.symbol)
                     quality = fallback.execution_quality(snapshot, **fallback_kwargs)
                     quality = self._normalize_commodity_execution_quality(snapshot, quality)
+                    quality = self._apply_index_stream_market_truth(snapshot, quality)
                     self._record_reference(snapshot.symbol, quality)
                     return quality
                 except MarketDataUnavailable:
@@ -1334,10 +1349,108 @@ class HybridMarketDataProvider:
         quality = self._normalize_commodity_execution_quality(snapshot, quality)
         if quality.delayed_price is True:
             closed_m5 = self._delayed_commodity_m5_execution(snapshot, quality)
+            if closed_m5 is None:
+                closed_m5 = self._delayed_index_m5_execution(snapshot, quality)
             if closed_m5 is not None:
                 quality = closed_m5
         self._record_reference(snapshot.symbol, quality)
         return quality
+
+    def _apply_index_stream_market_truth(self, snapshot, quality):
+        """Use IG dealing state for tradability without pretending delay is live."""
+        if snapshot.symbol not in IG_INDEX_STREAM_SYMBOLS:
+            return quality
+        stream = getattr(self.ig, "stream", None)
+        status = stream.dealing_status(snapshot.symbol) if stream is not None else None
+        if not status or not status.get("price_connected"):
+            return quality
+        flag = str(status.get("dealing_flag") or "UNKNOWN")
+        if flag == "UNKNOWN":
+            return quality
+        market_open = bool(status.get("new_entry_allowed"))
+        delayed = bool(status.get("delayed_price"))
+        LOG.info(
+            "INDEX_MARKET_STATE_ROUTE | symbol=%s | source=ig_stream | "
+            "dealing_flag=%s | market_open=%s | delayed_price=%s | "
+            "analysis_reference_provider=%s",
+            snapshot.symbol, flag, str(market_open).lower(),
+            str(delayed).lower(), quality.provider or "unknown",
+        )
+        return replace(
+            quality,
+            market_open=market_open,
+            dealing_flag=flag,
+            delayed_price=delayed,
+            notes=tuple(quality.notes or ()) + (
+                "Endeks işlem yapılabilirlik durumu IG stream DLG_FLAG verisinden doğrulandı.",
+            ),
+        )
+
+    def _delayed_index_m5_execution(
+        self, snapshot, delayed_quality, *, now: datetime | None = None,
+    ):
+        """Provide an honest completed-M5 manual reference for delayed indices."""
+        enabled = _environment_flag(os.getenv(
+            "IG_DELAYED_INDEX_M5_FALLBACK_ENABLED", "true",
+        ))
+        if not enabled or snapshot.symbol not in IG_INDEX_STREAM_SYMBOLS:
+            return None
+        if delayed_quality.delayed_price is not True:
+            return None
+        stream = getattr(self.ig, "stream", None)
+        status = stream.dealing_status(snapshot.symbol) if stream is not None else None
+        if not status or not status.get("price_connected") or not status.get("new_entry_allowed"):
+            return None
+        series = snapshot.series.get(Timeframe.M5)
+        if series is None or "ig" not in str(series.provider).casefold():
+            return None
+        now = (now or datetime.now(UTC)).astimezone(UTC)
+        candle = series.latest
+        completed_at = candle.timestamp.astimezone(UTC) + timedelta(minutes=5)
+        age_seconds = (now - completed_at).total_seconds()
+        try:
+            maximum_age = max(1.0, float(os.getenv(
+                "IG_DELAYED_INDEX_M5_MAX_AGE_SEC", "900",
+            )))
+        except ValueError:
+            maximum_age = 900.0
+        if age_seconds < 0 or age_seconds > maximum_age:
+            LOG.warning(
+                "IG_DELAYED_INDEX_M5_FALLBACK_REJECTED | symbol=%s | "
+                "reason=STALE_OR_FUTURE | age_seconds=%.1f | maximum_age=%.1f",
+                snapshot.symbol, age_seconds, maximum_age,
+            )
+            return None
+        flag = str(status.get("dealing_flag") or "UNKNOWN")
+        LOG.warning(
+            "IG_DELAYED_INDEX_M5_FALLBACK | symbol=%s | completed_at=%s | "
+            "age_seconds=%.1f | reference=%s | dealing_flag=%s | "
+            "manual_verification_required=true",
+            snapshot.symbol, completed_at.isoformat(), age_seconds,
+            candle.close, flag,
+        )
+        return replace(
+            delayed_quality,
+            score=min(int(delayed_quality.score), 70),
+            spread_is_acceptable=None,
+            data_is_fresh=True,
+            notes=tuple(delayed_quality.notes or ()) + (
+                "IG endeks fiyatı gecikmeli; referans tamamlanmış IG M5 kapanışıdır. "
+                "Girişten önce güncel fiyat ve spread manuel doğrulanmalıdır.",
+            ),
+            reference_price=float(candle.close),
+            reference_price_source="IG endeks tamamlanmış M5 kapanışı (manuel doğrulama gerekli)",
+            bid=None,
+            ask=None,
+            spread_bps=None,
+            provider="ig_index_closed_m5",
+            spread=None,
+            quote_timestamp=completed_at,
+            proxy_type="closed_m5_manual_verification",
+            market_open=True,
+            delayed_price=True,
+            dealing_flag=flag,
+        )
 
     def _delayed_commodity_m5_execution(
         self, snapshot, delayed_quality, *, now: datetime | None = None,

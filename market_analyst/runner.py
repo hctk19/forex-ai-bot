@@ -207,6 +207,10 @@ def analysis_history_limit(provider, symbol: str, timeframe: Timeframe, default:
     """Bound Yahoo analyzer history while preserving explicit test/custom limits."""
     if default != 260:
         return default
+    if hasattr(provider, "analysis_history_limit"):
+        routed = provider.analysis_history_limit(symbol, timeframe, default)
+        if routed is not None:
+            return max(1, int(routed))
     if isinstance(provider, YFinanceProvider):
         return REQUIRED_HISTORY[timeframe]
     if hasattr(provider, "provider_name") and provider.provider_name(symbol) == "yfinance":

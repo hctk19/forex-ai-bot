@@ -21,6 +21,9 @@ from .models import Decision, MarketAnalysis, MarketRegime, SetupQuality
 _DELAYED_M5_FALLBACK_ASSETS = frozenset({
     "XAU/USD", "XAG/USD", "WTI", "BRENT", "NATGAS",
 })
+_DELAYED_INDEX_M5_FALLBACK_ASSETS = frozenset({
+    "GER40", "UK100", "US30", "NAS100", "SPX500",
+})
 
 
 @dataclass(frozen=True)
@@ -273,12 +276,37 @@ def assess_live_execution(
     if "ig" not in provider.casefold() and "ig" not in source.casefold():
         blockers.append("IG_QUOTE_REQUIRED: son fiyat IG kaynağından gelmedi.")
     if manual_m5:
-        if analysis.asset not in _DELAYED_M5_FALLBACK_ASSETS:
-            blockers.append("IG_M5_FALLBACK_SCOPE: M5 fallback yalnız denetlenmiş beş emtiada kullanılabilir.")
+        manual_index = analysis.asset in _DELAYED_INDEX_M5_FALLBACK_ASSETS
+        if analysis.asset not in _DELAYED_M5_FALLBACK_ASSETS | _DELAYED_INDEX_M5_FALLBACK_ASSETS:
+            blockers.append("IG_M5_FALLBACK_SCOPE: M5 fallback yalnız denetlenmiş emtia ve endekslerde kullanılabilir.")
         if execution.delayed_price is not True:
             blockers.append("IG_M5_FALLBACK_INVALID: M5 fallback yalnız gecikmeli IG fiyatında kullanılabilir.")
-        if not _env_bool("IG_DELAYED_COMMODITY_M5_FALLBACK_ENABLED", True):
+        enabled_name = (
+            "IG_DELAYED_INDEX_M5_FALLBACK_ENABLED"
+            if manual_index else "IG_DELAYED_COMMODITY_M5_FALLBACK_ENABLED"
+        )
+        if not _env_bool(enabled_name, True):
             blockers.append("IG_M5_FALLBACK_DISABLED: gecikmeli fiyat için M5 fallback kapalı.")
+        if manual_index:
+            context = analysis.review_context if isinstance(analysis.review_context, dict) else {}
+            review = analysis.ai_review
+            review_verdict = (
+                str(getattr(getattr(review, "verdict", None), "value", ""))
+                if review is not None else ""
+            )
+            if review is None or not getattr(review, "available", False) or review_verdict != "APPROVE":
+                blockers.append("IG_DELAYED_INDEX_AI: zorunlu AI onayı bulunmuyor.")
+            minimum_confidence = int(_env_float("IG_DELAYED_INDEX_MIN_CONFIDENCE", 70.0))
+            if analysis.confidence < minimum_confidence:
+                blockers.append(
+                    f"IG_DELAYED_INDEX_CONFIDENCE: güven %{analysis.confidence}; minimum %{minimum_confidence}."
+                )
+            if analysis.setup_quality not in {SetupQuality.A, SetupQuality.A_PLUS}:
+                blockers.append("IG_DELAYED_INDEX_QUALITY: yalnız A/A+ endeks planı kullanılabilir.")
+            if context.get("trend_path") != "STRICT":
+                blockers.append("IG_DELAYED_INDEX_TREND: yalnız sıkı MTF trend yolu kullanılabilir.")
+            if context.get("confirmation_tier") != "STRONG_CONFIRMATION":
+                blockers.append("IG_DELAYED_INDEX_CONFIRMATION: güçlü teyit zorunludur.")
     else:
         if execution.delayed_price is None:
             blockers.append("IG_DELAY_STATUS_UNKNOWN: IG fiyatının gecikmesiz olduğu doğrulanamadı.")
@@ -312,7 +340,12 @@ def assess_live_execution(
         if raw_quote_age < -5.0:
             blockers.append("IG_QUOTE_TIME_INVALID: fiyat zamanı gelecekte görünüyor.")
         if manual_m5:
-            maximum_age = _env_float("IG_DELAYED_COMMODITY_M5_MAX_AGE_SEC", 900.0)
+            maximum_age = _env_float(
+                "IG_DELAYED_INDEX_M5_MAX_AGE_SEC"
+                if analysis.asset in _DELAYED_INDEX_M5_FALLBACK_ASSETS
+                else "IG_DELAYED_COMMODITY_M5_MAX_AGE_SEC",
+                900.0,
+            )
         else:
             maximum_age = _env_float(
                 "IG_LIVE_STREAM_MAX_AGE_SEC" if provider.casefold() == "ig_stream" else "IG_LIVE_REST_MAX_AGE_SEC",

@@ -447,7 +447,9 @@ class IGStreamingManager:
                     if state.last_price_at else None
                 ),
                 "last_completed_m5_age_seconds": (
-                    round(max(0.0, (now - state.last_completed_m5_at).total_seconds()), 3)
+                    round(max(0.0, (
+                        now - (state.last_completed_m5_at + timedelta(minutes=5))
+                    ).total_seconds()), 3)
                     if state.last_completed_m5_at else None
                 ),
                 "bid_available": state.last_bid is not None,
