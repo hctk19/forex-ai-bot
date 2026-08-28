@@ -305,6 +305,9 @@ def _scan_once_impl(
             confirmed_setup_watches = _observe_setup_watches(
                 memory, profile.symbol, snapshot, now,
             )
+            _observe_rr_retest_watches(
+                memory, profile.symbol, snapshot, now,
+            )
             market_state = _market_state(snapshot)
             news_macro = intelligence.build(
                 profile.symbol, articles, calendar, observations, None,
@@ -458,6 +461,10 @@ def _scan_once_impl(
                     _log_signal_gate_audit(
                         analysis, raw_direction, diagnostic, audit, execution,
                     )
+                if _register_rr_retest_watch(
+                    memory, analysis, raw_direction, diagnostic, execution, now,
+                ):
+                    counts["SETUP_WATCH"] += 1
             if diagnostic is None and raw_direction in {"BUY", "SELL"}:
                 _log_signal_gate_audit(
                     analysis, raw_direction,
@@ -1552,8 +1559,17 @@ def _evaluate_snapshot_freshness(
 
 
 def _execution_with_freshness(execution, freshness: dict[str, object]):
-    """Bind execution's data flag to the same assessment used by telemetry."""
-    return replace(execution, data_is_fresh=bool(freshness["data_fresh"]))
+    """Bind execution to the same freshness/session truth used by telemetry."""
+    market_open = getattr(execution, "market_open", None)
+    if market_open is None:
+        reference = freshness.get("reference", {})
+        if isinstance(reference, dict):
+            market_open = reference.get("market_open")
+    return replace(
+        execution,
+        data_is_fresh=bool(freshness["data_fresh"]),
+        market_open=market_open,
+    )
 
 
 def _freshness_diagnostic(
@@ -1879,6 +1895,98 @@ def _observe_setup_watches(memory, symbol, snapshot, now: datetime):
             ",".join(str(item.get("direction")) for item in confirmed),
         )
     return confirmed
+
+
+def _register_rr_retest_watch(
+    memory, analysis, raw_direction, diagnostic, execution, now: datetime,
+) -> bool:
+    """Persist only strong, near-threshold RR plans for a better entry.
+
+    This never promotes the current analysis and never lowers configured RR.
+    A future scan still has to pass every normal deterministic and AI gate.
+    """
+    if os.getenv("RR_RETEST_WATCH_ENABLED", "true").lower() != "true":
+        return False
+    if raw_direction not in {"BUY", "SELL"}:
+        return False
+    if diagnostic.get("blocked_at") != "MIN_RR":
+        return False
+    if getattr(execution, "market_open", None) is not True:
+        return False
+    context = analysis.review_context if isinstance(analysis.review_context, dict) else {}
+    if context.get("trend_path") != "STRICT":
+        return False
+    if context.get("confirmation_tier") != "STRONG_CONFIRMATION":
+        return False
+    try:
+        minimum_confidence = int(os.getenv("RR_RETEST_WATCH_MIN_CONFIDENCE", "68"))
+        minimum_ratio = float(os.getenv("RR_RETEST_WATCH_MIN_RATIO", "0.80"))
+        maximum_opposing = int(os.getenv("RR_RETEST_WATCH_MAX_OPPOSING_WEIGHT", "5"))
+        opposing_weight = int(context.get("trend_opposing_weight", 100))
+    except (TypeError, ValueError):
+        return False
+    if analysis.confidence < max(0, min(100, minimum_confidence)):
+        return False
+    if opposing_weight > max(0, maximum_opposing):
+        return False
+    validation = analysis.trade_plan_validation
+    if validation is None or not validation.tp_rr_values:
+        return False
+    try:
+        reference = float(validation.reference_price)
+        stop_distance = float(validation.stop_distance)
+        actual_rr = float(validation.tp_rr_values[0])
+        minimum_rr = float(validation.minimum_rr)
+    except (TypeError, ValueError):
+        return False
+    minimum_ratio = max(0.50, min(0.99, minimum_ratio))
+    if stop_distance <= 0 or not minimum_rr * minimum_ratio <= actual_rr < minimum_rr:
+        return False
+    side = 1.0 if raw_direction == "BUY" else -1.0
+    stop_price = reference - side * stop_distance
+    target_price = reference + side * actual_rr * stop_distance
+    desired_entry = (target_price + minimum_rr * stop_price) / (1.0 + minimum_rr)
+    ttl = max(15, int(os.getenv("RR_RETEST_WATCH_TTL_MINUTES", "180")))
+    memory.upsert_rr_retest_watch(
+        symbol=analysis.asset, direction=raw_direction,
+        confidence=analysis.confidence, current_rr=actual_rr,
+        minimum_rr=minimum_rr, reference_price=reference,
+        stop_price=stop_price, target_price=target_price,
+        desired_entry=desired_entry, now=now, ttl_minutes=ttl,
+    )
+    LOG.info(
+        "RR_RETEST_WATCH_REGISTERED | symbol=%s | direction=%s | "
+        "confidence=%s | current_rr=%.2f | minimum_rr=%.2f | "
+        "reference_price=%s | desired_entry=%s | ttl_minutes=%s",
+        analysis.asset, raw_direction, analysis.confidence, actual_rr,
+        minimum_rr, reference, desired_entry, ttl,
+    )
+    return True
+
+
+def _observe_rr_retest_watches(memory, symbol, snapshot, now: datetime):
+    if os.getenv("RR_RETEST_WATCH_ENABLED", "true").lower() != "true":
+        return ()
+    try:
+        candle = snapshot.get(Timeframe.M5).latest
+        ready = memory.observe_rr_retest_watches(
+            symbol, candle_at=candle.timestamp, high=candle.high,
+            low=candle.low, close=candle.close, now=now,
+        )
+    except Exception as exc:
+        LOG.warning(
+            "RR_RETEST_WATCH_RECHECK | symbol=%s | result=UNAVAILABLE | error=%s",
+            symbol, type(exc).__name__,
+        )
+        return ()
+    if ready:
+        LOG.info(
+            "RR_RETEST_WATCH_RECHECK | symbol=%s | result=ENTRY_REACHED | "
+            "count=%s | directions=%s | action=FULL_PIPELINE_RECHECK",
+            symbol, len(ready),
+            ",".join(str(item.get("direction")) for item in ready),
+        )
+    return ready
 
 
 def _live_execution_watch(analysis, blockers):

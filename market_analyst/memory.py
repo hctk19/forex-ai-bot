@@ -282,6 +282,83 @@ class AnalysisMemory:
             "outside_closes": row[5], "expires_at": row[6],
         } for row in confirmed)
 
+    def upsert_rr_retest_watch(
+        self, *, symbol: str, direction: str, confidence: int,
+        current_rr: float, minimum_rr: float, reference_price: float,
+        stop_price: float, target_price: float, desired_entry: float,
+        now: datetime, ttl_minutes: int = 180,
+    ) -> None:
+        """Persist a strong near-RR setup without weakening the RR gate."""
+        expires_at = now + timedelta(minutes=max(15, ttl_minutes))
+        with closing(sqlite3.connect(self.database_path)) as connection, connection:
+            connection.execute(
+                """INSERT INTO rr_retest_watches
+                (symbol,direction,created_at,updated_at,expires_at,confidence,
+                current_rr,minimum_rr,reference_price,stop_price,target_price,
+                desired_entry,status,last_candle_at,last_price)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'WATCHING',NULL,?)
+                ON CONFLICT(symbol,direction) DO UPDATE SET
+                updated_at=excluded.updated_at,expires_at=excluded.expires_at,
+                confidence=excluded.confidence,current_rr=excluded.current_rr,
+                minimum_rr=excluded.minimum_rr,reference_price=excluded.reference_price,
+                stop_price=excluded.stop_price,target_price=excluded.target_price,
+                desired_entry=excluded.desired_entry,
+                status=CASE WHEN rr_retest_watches.status='READY' THEN 'READY' ELSE 'WATCHING' END,
+                last_price=excluded.last_price""",
+                (
+                    symbol, direction, now.isoformat(), now.isoformat(),
+                    expires_at.isoformat(), int(confidence), float(current_rr),
+                    float(minimum_rr), float(reference_price), float(stop_price),
+                    float(target_price), float(desired_entry), float(reference_price),
+                ),
+            )
+
+    def observe_rr_retest_watches(
+        self, symbol: str, *, candle_at: datetime, high: float, low: float,
+        close: float, now: datetime,
+    ) -> tuple[dict[str, object], ...]:
+        """Mark a watch ready only after a closed M5 candle reaches entry."""
+        with closing(sqlite3.connect(self.database_path)) as connection, connection:
+            connection.execute(
+                "UPDATE rr_retest_watches SET status='EXPIRED',updated_at=? "
+                "WHERE status IN ('WATCHING','READY') AND expires_at<?",
+                (now.isoformat(), now.isoformat()),
+            )
+            rows = connection.execute(
+                """SELECT direction,stop_price,target_price,desired_entry,status,
+                last_candle_at FROM rr_retest_watches
+                WHERE symbol=? AND status IN ('WATCHING','READY')""",
+                (symbol,),
+            ).fetchall()
+            for direction, stop, target, desired, status, last_candle_at in rows:
+                if status == "READY" or last_candle_at == candle_at.isoformat():
+                    continue
+                invalid = (
+                    close <= stop or close >= target
+                    if direction == "BUY"
+                    else close >= stop or close <= target
+                )
+                reached = close <= desired if direction == "BUY" else close >= desired
+                next_status = "INVALIDATED" if invalid else "READY" if reached else "WATCHING"
+                connection.execute(
+                    """UPDATE rr_retest_watches SET status=?,last_candle_at=?,
+                    last_price=?,updated_at=? WHERE symbol=? AND direction=?""",
+                    (
+                        next_status, candle_at.isoformat(), float(close),
+                        now.isoformat(), symbol, direction,
+                    ),
+                )
+            ready = connection.execute(
+                """SELECT direction,current_rr,minimum_rr,desired_entry,expires_at
+                FROM rr_retest_watches
+                WHERE symbol=? AND status='READY' AND expires_at>=?""",
+                (symbol, now.isoformat()),
+            ).fetchall()
+        return tuple({
+            "direction": row[0], "current_rr": row[1], "minimum_rr": row[2],
+            "desired_entry": row[3], "expires_at": row[4],
+        } for row in ready)
+
     def record_outcome(self, analysis_id: str, outcome: str, r_multiple: float | None = None) -> None:
         if outcome not in {"WIN", "LOSS", "BREAKEVEN", "INVALIDATED", "SKIPPED"}:
             raise ValueError("Unsupported manual outcome.")
@@ -597,6 +674,21 @@ class AnalysisMemory:
             connection.execute(
                 "CREATE INDEX IF NOT EXISTS setup_watches_status_expires "
                 "ON setup_watches(status,expires_at)"
+            )
+            connection.execute(
+                """CREATE TABLE IF NOT EXISTS rr_retest_watches (
+                symbol TEXT NOT NULL,direction TEXT NOT NULL,created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,expires_at TEXT NOT NULL,
+                confidence INTEGER NOT NULL,current_rr REAL NOT NULL,
+                minimum_rr REAL NOT NULL,reference_price REAL NOT NULL,
+                stop_price REAL NOT NULL,target_price REAL NOT NULL,
+                desired_entry REAL NOT NULL,status TEXT NOT NULL,
+                last_candle_at TEXT,last_price REAL,
+                PRIMARY KEY(symbol,direction))"""
+            )
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS rr_retest_watches_status_expires "
+                "ON rr_retest_watches(status,expires_at)"
             )
             pipeline_columns = {
                 row[1] for row in connection.execute(
