@@ -283,6 +283,105 @@ def test_index_intraday_stitch_refuses_unvalidated_price_family():
     assert stitched == native
 
 
+@pytest.mark.parametrize(
+    ("timeframe", "native_start", "native_seconds", "latest_derived", "freshness_limit"),
+    (
+        (
+            Timeframe.M15,
+            datetime(2026, 8, 25, 3, 0, tzinfo=UTC),
+            900,
+            datetime(2026, 8, 28, 6, 30, tzinfo=UTC),
+            1800,
+        ),
+        (
+            Timeframe.H1,
+            datetime(2026, 8, 17, 0, 30, tzinfo=UTC),
+            3600,
+            datetime(2026, 8, 28, 5, 0, tzinfo=UTC),
+            7200,
+        ),
+    ),
+)
+def test_hour_boundary_accepts_only_one_target_bucket_when_ig_is_one_m5_late(
+    timeframe, native_start, native_seconds, latest_derived, freshness_limit,
+):
+    """Replay the 07:01 production failure without blessing stale Yahoo data."""
+    now = datetime(2026, 8, 28, 7, 1, tzinfo=UTC)
+    native = _flat_candles(native_start, 260, native_seconds, 1000.0)
+    latest_m5 = datetime(2026, 8, 28, 6, 50, tzinfo=UTC)
+    recent_m5 = _flat_candles(
+        latest_m5 - timedelta(minutes=5 * 365), 366, 300, 1010.0,
+    )
+    twelve, yahoo, ig = Mock(), Mock(), Mock(configured=True)
+    ig.stream.dealing_status.return_value = {
+        "price_connected": True,
+        "new_entry_allowed": True,
+        "delayed_price": True,
+        "dealing_flag": "DEAL",
+    }
+    ig.candle_store.completed_candles.return_value = recent_m5
+    ig._markets = {}
+    yahoo.freshness_metadata.return_value = {
+        "latest_candle_timestamp": datetime(2026, 8, 27, 19, 45, tzinfo=UTC),
+        "authoritative_data_fresh": False,
+        "data_fresh": False,
+        "market_open": False,
+        "freshness_reason": "STALE_AFTER_REFRESH",
+    }
+    router = HybridMarketDataProvider(twelve, yahoo, ig)
+    clock = Mock(wraps=datetime)
+    clock.now.return_value = now
+
+    with patch("market_analyst.provider_router._market_data.datetime", clock):
+        stitched, repaired = router._stitch_index_intraday_history(
+            "NAS100", timeframe, native, 260,
+        )
+        router._effective_sources[("NAS100", timeframe)] = (
+            "ig_persistent_yfinance_backfill"
+        )
+        metadata = router.freshness_metadata(
+            "NAS100", timeframe, 260,
+            freshness_limit_seconds=freshness_limit,
+        )
+
+    assert repaired is True
+    assert stitched[-1].timestamp == latest_derived
+    assert metadata["latest_candle_timestamp"] == latest_derived
+    assert metadata["authoritative_data_fresh"] is True
+    assert metadata["data_fresh"] is True
+
+
+def test_hour_boundary_never_accepts_two_missing_m5_bars():
+    now = datetime(2026, 8, 28, 7, 1, tzinfo=UTC)
+    native = _flat_candles(
+        datetime(2026, 8, 25, 3, 0, tzinfo=UTC), 260, 900, 1000.0,
+    )
+    latest_m5 = datetime(2026, 8, 28, 6, 45, tzinfo=UTC)
+    recent_m5 = _flat_candles(
+        latest_m5 - timedelta(minutes=5 * 364), 365, 300, 1010.0,
+    )
+    twelve, yahoo, ig = Mock(), Mock(), Mock(configured=True)
+    ig.stream.dealing_status.return_value = {
+        "price_connected": True,
+        "new_entry_allowed": True,
+        "delayed_price": True,
+        "dealing_flag": "DEAL",
+    }
+    ig.candle_store.completed_candles.return_value = recent_m5
+    ig._markets = {}
+    router = HybridMarketDataProvider(twelve, yahoo, ig)
+    clock = Mock(wraps=datetime)
+    clock.now.return_value = now
+
+    with patch("market_analyst.provider_router._market_data.datetime", clock):
+        stitched, repaired = router._stitch_index_intraday_history(
+            "NAS100", Timeframe.M15, native, 260,
+        )
+
+    assert repaired is False
+    assert stitched == native
+
+
 def test_index_m15_uses_resampled_persisted_stream_before_historical_rest():
     twelve, yahoo, ig = Mock(), Mock(), Mock(configured=True)
     expected = _candles(260, Timeframe.M15)
