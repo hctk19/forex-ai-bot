@@ -280,15 +280,15 @@ def trade_review_snapshot(analysis: MarketAnalysis) -> dict[str, object]:
             "setup_atr_timeframe", "timeframe_trends", "technical_evidence",
             "market_structure", "price_action", "volatility",
             "news_macro_narrative", "economic_calendar_events",
-            "macro_observations", "correlation_evidence", "session", "execution",
-            "closed_candle_timeframes", "latest_closed_candles",
+            "macro_observations", "correlation_evidence", "session",
+            "closed_candle_timeframes",
             "signal_safety", "data_integrity",
         )
         if key in context
     }
-    compact_context["economic_calendar_events"] = list(compact_context.get("economic_calendar_events") or ())[:8]
-    compact_context["macro_observations"] = list(compact_context.get("macro_observations") or ())[:8]
-    compact_context["news_macro_narrative"] = _bounded(compact_context.get("news_macro_narrative"), 1500)
+    compact_context["economic_calendar_events"] = list(compact_context.get("economic_calendar_events") or ())[:4]
+    compact_context["macro_observations"] = list(compact_context.get("macro_observations") or ())[:4]
+    compact_context["news_macro_narrative"] = _bounded(compact_context.get("news_macro_narrative"), 600)
     return {
         "symbol": analysis.asset,
         "candidate_created_at": analysis.created_at.isoformat(),
@@ -301,7 +301,7 @@ def trade_review_snapshot(analysis: MarketAnalysis) -> dict[str, object]:
         "entry_low": idea.entry_low,
         "entry_high": idea.entry_high,
         "sl": idea.invalidation,
-        "targets": [asdict(item) for item in idea.target_details],
+        "targets": [asdict(item) for item in idea.target_details[:3]],
         "trade_plan_validation": {
             "is_valid": validation.is_valid,
             "reference_price": validation.reference_price,
@@ -312,15 +312,20 @@ def trade_review_snapshot(analysis: MarketAnalysis) -> dict[str, object]:
             "stop_percent": validation.stop_percent,
             "minimum_rr": validation.minimum_rr,
             "tp_rr_values": list(validation.tp_rr_values),
-            "problems": list(validation.problems)[:8],
-            "notes": list(validation.notes)[:8],
+            "problems": list(validation.problems)[:4],
+            "notes": list(validation.notes)[:4],
         },
         "evidence": compact_context,
-        "reasons_for": [asdict(item) for item in analysis.reasons_for[:8]],
-        "reasons_against": [asdict(item) for item in analysis.reasons_against[:8]],
-        "data_quality_notes": [_bounded(item, 300) for item in analysis.data_quality_notes[:8]],
+        "reasons_for": [asdict(item) for item in analysis.reasons_for[:4]],
+        "reasons_against": [asdict(item) for item in analysis.reasons_against[:4]],
+        "data_quality_notes": [_bounded(item, 240) for item in analysis.data_quality_notes[:4]],
         "web_research": asdict(analysis.web_research) if analysis.web_research else None,
-        "evidence_version": "holistic-trade-review-v2",
+        "execution_contract": {
+            "live_bid_ask_and_spread_checked_after_ai": True,
+            "missing_pre_review_bid_ask_is_not_a_rejection_reason": True,
+            "final_live_rr_and_spread_gate_cannot_be_bypassed": True,
+        },
+        "evidence_version": "holistic-trade-review-v3-compact",
     }
 
 
@@ -333,12 +338,19 @@ def build_trade_review_prompt(snapshot: Mapping[str, object]) -> str:
         "haber, fiyat, gösterge, destek/direnç veya olay uydurma. Entry, SL ve TP seviyelerini "
         "değiştirme; yön oluşturma ya da tersine çevirme. Deterministik hard güvenlik kapıları "
         "sana ait değildir ve asla aşılamaz.\n\n"
+        "Bu inceleme canlı broker yürütme kontrolünden ÖNCE yapılır. Bu aşamada bid/ask veya "
+        "spread bulunmaması tek başına REJECT, NO_OPINION, AVOID ya da "
+        "session_execution_acceptable=false nedeni değildir. Gerçek bid/ask, spread, fiyat yaşı, "
+        "giriş bandı ve final RR hemen sonra zorunlu deterministik IG kapısında kontrol edilir. "
+        "Elindeki kapanmış mum verisi gerçekten bayatsa veya seans/piyasa uygun değilse bunu yine "
+        "reddet; yalnız gelecekteki broker kontrolünün henüz yapılmamış olmasını veri hatası sayma.\n\n"
         "Kararı şu sırayla ve birlikte değerlendir: "
         "(1) veri kaynağı/tazelik/ölçek bütünlüğü, "
         "(2) M5-M15-H1-H4 giriş zamanlaması ile D1-W1 ana bağlamı, "
         "(3) piyasa yapısı, gerçek bölgeler ve invalidasyon, "
         "(4) Bollinger/RSI/MACD/ADX uzaması ve hareketin zaten fiyatlanıp fiyatlanmadığı, "
-        "(5) volatilite, likidite, spread, seans ve girişin kaçırılıp kaçırılmadığı, "
+        "(5) volatilite, likidite, seans ve girişin kaçırılıp kaçırılmadığı; canlı spread daha "
+        "sonraki zorunlu broker kapısına aittir, "
         "(6) ekonomik takvim, güncel haber/web araştırması, merkez bankası ve jeopolitik risk, "
         "(7) korelasyonlar ve risk iştahı, "
         "(8) Entry-SL-TP yapısal mantığı ve gerçek RR. Teknik göstergeler tek başına APPROVE "
@@ -358,8 +370,26 @@ def build_trade_review_prompt(snapshot: Mapping[str, object]) -> str:
 
 
 def _fingerprint(snapshot: Mapping[str, object]) -> str:
-    payload = json.dumps(snapshot, default=_json_default, ensure_ascii=False, sort_keys=True)
+    payload = json.dumps(
+        _semantic_cache_value(snapshot), default=_json_default,
+        ensure_ascii=False, sort_keys=True,
+    )
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _semantic_cache_value(value: object, *, key: str = "") -> object:
+    """Stabilize the same setup across adjacent scans without hiding changes."""
+    if isinstance(value, Mapping):
+        return {
+            str(item_key): _semantic_cache_value(item_value, key=str(item_key))
+            for item_key, item_value in value.items()
+            if str(item_key) not in {"candidate_created_at", "researched_at"}
+        }
+    if isinstance(value, (list, tuple)):
+        return [_semantic_cache_value(item, key=key) for item in value]
+    if isinstance(value, float):
+        return float(f"{value:.5g}")
+    return value
 
 
 def _bounded(value: object, limit: int) -> str:

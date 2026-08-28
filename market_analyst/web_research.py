@@ -364,8 +364,12 @@ def _research_from_stored(payload: Mapping[str, object]) -> TradeWebResearch:
 
 def _fingerprint(snapshot: Mapping[str, object], cache_seconds: int) -> str:
     bucket = int(datetime.now(UTC).timestamp()) // cache_seconds
+    candidate = {
+        key: value for key, value in snapshot.items()
+        if key != "candidate_created_at"
+    }
     raw = json.dumps(
-        {"bucket": bucket, "candidate": snapshot}, default=_json_default,
+        {"bucket": bucket, "candidate": candidate}, default=_json_default,
         ensure_ascii=False, sort_keys=True,
     )
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
