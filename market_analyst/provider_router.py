@@ -7,9 +7,12 @@ import os
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from statistics import median
 from typing import Mapping
 
-from .commodity_store import CommodityCandleStore, IG_CANONICAL_SOURCES
+from .commodity_store import (
+    CommodityCandleStore, IG_CANONICAL_SOURCES, aggregate_complete_candles,
+)
 from .data_integrity import infer_ig_commodity_price_scale
 from .ig_provider import (
     IG_MT5_SYMBOLS, IGMarketDataProvider, IGRateLimited, IGUnavailable,
@@ -17,7 +20,7 @@ from .ig_provider import (
 from .ig_streaming import IG_INDEX_STREAM_SYMBOLS
 from . import market_data as _market_data
 from .market_data import MarketDataUnavailable, TwelveDataV2Provider, evaluate_freshness
-from .models import Timeframe
+from .models import Candle, Timeframe
 from .yfinance_provider import (
     YFINANCE_COMMODITY_PROXIES, YFINANCE_SYMBOLS, YFinanceProvider,
     _expected_latest_completed_candle, _yahoo_market_is_open,
@@ -287,7 +290,22 @@ class HybridMarketDataProvider:
         try:
             candles = tuple(provider.get_completed_candles(provider_symbol, timeframe, limit, **kwargs))
             effective_label = self._provider_label(provider)
-            if provider is self.yfinance and timeframe == Timeframe.M15:
+            index_history_stitched = False
+            if (
+                provider is self.yfinance
+                and symbol in IG_INDEX_STREAM_SYMBOLS
+                and timeframe in {Timeframe.M15, Timeframe.H1}
+            ):
+                candles, index_history_stitched = self._stitch_index_intraday_history(
+                    symbol, timeframe, candles, limit,
+                )
+                if index_history_stitched:
+                    effective_label = "ig_persistent_yfinance_backfill"
+            if (
+                provider is self.yfinance
+                and timeframe == Timeframe.M15
+                and not index_history_stitched
+            ):
                 candles, repaired = self._repair_stale_yfinance_m15(
                     symbol, candles, limit, **kwargs,
                 )
@@ -1170,6 +1188,130 @@ class HybridMarketDataProvider:
             expected.isoformat(), len(repaired),
         )
         return repaired, True
+
+    def _stitch_index_intraday_history(self, symbol, timeframe, native, limit):
+        """Backfill EMA history with Yahoo but source current M15/H1 from IG M5.
+
+        Cash-index Yahoo intraday data stops at the cash close while IG's CFD
+        remains tradeable.  Freshness must not bless that stale tail.  Instead,
+        resample the persistent IG M5 stream and retain only older, normalized
+        Yahoo candles before the IG segment.  Common-session observations are
+        used solely to validate/normalize the price family.
+        """
+        native = tuple(native)
+        if timeframe not in {Timeframe.M15, Timeframe.H1} or not native:
+            return native, False
+        status = self.ig.stream.dealing_status(symbol)
+        if not (
+            isinstance(status, dict)
+            and status.get("price_connected")
+            and status.get("new_entry_allowed")
+            and status.get("delayed_price") is True
+        ):
+            return native, False
+        now = _market_data.datetime.now(UTC)
+        seconds = YFinanceProvider.SECONDS[timeframe]
+        expected_epoch = (int(now.timestamp()) // seconds - 1) * seconds
+        expected = datetime.fromtimestamp(expected_epoch, tz=UTC)
+        if native[-1].timestamp.astimezone(UTC) >= expected:
+            return native, False
+
+        store = getattr(self.ig, "candle_store", None)
+        if store is None:
+            return native, False
+        factor = 3 if timeframe == Timeframe.M15 else 12
+        requested_m5 = limit * factor + factor
+        aliases = list(IG_PERSISTED_SYMBOL_ALIASES.get(symbol, ()))
+        mt5_symbol = IG_MT5_SYMBOLS.get(symbol)
+        if mt5_symbol:
+            aliases.append(mt5_symbol)
+        market = getattr(self.ig, "_markets", {}).get(symbol)
+        epic = getattr(market, "ig_epic", None) if market is not None else None
+        if epic:
+            aliases.append(str(epic))
+        try:
+            source = tuple(store.completed_candles(
+                symbol, Timeframe.M5, requested_m5,
+                sources=IG_CANONICAL_SOURCES,
+                symbol_aliases=tuple(dict.fromkeys(aliases)),
+                timeframe_aliases=IG_PERSISTED_M5_TIMEFRAME_ALIASES,
+            ))
+        except TypeError:
+            source = tuple(store.completed_candles(
+                symbol, Timeframe.M5, requested_m5,
+                sources=IG_CANONICAL_SOURCES,
+            ))
+        completed = tuple(
+            candle for candle in source
+            if candle.timestamp.astimezone(UTC) + timedelta(minutes=5) <= now
+        )
+        recent = tuple(aggregate_complete_candles(
+            completed, Timeframe.M5, timeframe, now=now,
+        ))
+        if len(recent) < 4 or recent[-1].timestamp.astimezone(UTC) < expected:
+            LOG.info(
+                "INDEX_INTRADAY_HISTORY_STITCH | symbol=%s | timeframe=%s | "
+                "result=FAILED | reason=CURRENT_IG_BUCKET_UNAVAILABLE | "
+                "ig_m5_rows=%s | derived_rows=%s | derived_latest=%s | expected=%s",
+                symbol, timeframe.value, len(completed), len(recent),
+                _candle_timestamp_text(recent[-1]) if recent else "unknown",
+                expected.isoformat(),
+            )
+            return native, False
+
+        # Yahoo H1 cash candles can be stamped on the half-hour while the IG
+        # resampler uses UTC hour buckets.  Use the nearest common-session bar
+        # within half a target bucket and a robust median ratio.
+        native_sorted = tuple(sorted(native, key=lambda candle: candle.timestamp))
+        tolerance = seconds / 2 + 1
+        ratios: list[float] = []
+        for ig_candle in recent:
+            nearest = min(
+                native_sorted,
+                key=lambda item: abs((item.timestamp - ig_candle.timestamp).total_seconds()),
+            )
+            delta = abs((nearest.timestamp - ig_candle.timestamp).total_seconds())
+            if delta <= tolerance and nearest.close > 0:
+                ratios.append(ig_candle.close / nearest.close)
+        if len(ratios) < 5:
+            LOG.info(
+                "INDEX_INTRADAY_HISTORY_STITCH | symbol=%s | timeframe=%s | "
+                "result=FAILED | reason=PRICE_FAMILY_OVERLAP_INSUFFICIENT | overlap=%s",
+                symbol, timeframe.value, len(ratios),
+            )
+            return native, False
+        scale = float(median(ratios))
+        if not 0.80 <= scale <= 1.20:
+            LOG.warning(
+                "INDEX_INTRADAY_HISTORY_STITCH | symbol=%s | timeframe=%s | "
+                "result=FAILED | reason=PRICE_FAMILY_SCALE_INVALID | scale=%.6f",
+                symbol, timeframe.value, scale,
+            )
+            return native, False
+
+        first_ig = recent[0].timestamp
+        backfill = tuple(Candle(
+            item.timestamp, item.open * scale, item.high * scale,
+            item.low * scale, item.close * scale, item.volume,
+        ) for item in native_sorted if item.timestamp < first_ig)
+        stitched = tuple(sorted((*backfill, *recent), key=lambda item: item.timestamp))[-limit:]
+        minimum_rows = min(limit, 200)
+        if len(stitched) < minimum_rows:
+            LOG.info(
+                "INDEX_INTRADAY_HISTORY_STITCH | symbol=%s | timeframe=%s | "
+                "result=FAILED | reason=EMA200_HISTORY_INSUFFICIENT | rows=%s | required=%s",
+                symbol, timeframe.value, len(stitched), minimum_rows,
+            )
+            return native, False
+        self._derived_series[(symbol, timeframe)] = stitched
+        LOG.info(
+            "INDEX_INTRADAY_HISTORY_STITCH | symbol=%s | timeframe=%s | "
+            "result=SUCCESS | yahoo_backfill_rows=%s | ig_derived_rows=%s | "
+            "rows=%s | latest=%s | scale=%.6f",
+            symbol, timeframe.value, len(backfill), len(recent), len(stitched),
+            stitched[-1].timestamp.isoformat(), scale,
+        )
+        return stitched, True
 
     def _provider_resamples(self, provider, symbol, timeframe) -> bool:
         if timeframe == Timeframe.H4 and provider in {self.yfinance, self.ig}:
