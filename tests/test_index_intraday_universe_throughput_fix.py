@@ -382,6 +382,84 @@ def test_hour_boundary_never_accepts_two_missing_m5_bars():
     assert stitched == native
 
 
+def test_index_freshness_uses_exact_selected_series_not_missing_yahoo_cache_key():
+    """Replay latest=expected but authoritative=false from production."""
+    now = datetime(2026, 8, 28, 7, 25, tzinfo=UTC)
+    selected = _flat_candles(
+        datetime(2026, 8, 25, 14, 15, tzinfo=UTC), 260, 900, 1000.0,
+    )
+    assert selected[-1].timestamp == datetime(2026, 8, 28, 7, 0, tzinfo=UTC)
+    twelve, yahoo, ig = Mock(), Mock(), Mock(configured=True)
+    yahoo.freshness_metadata.return_value = {
+        "authoritative_data_fresh": False,
+        "data_fresh": False,
+        "market_open": True,
+        "freshness_reason": "LATEST_CANDLE_MISSING",
+    }
+    ig.stream.dealing_status.return_value = {
+        "price_connected": True,
+        "new_entry_allowed": True,
+        "delayed_price": True,
+        "dealing_flag": "DEAL",
+    }
+    router = HybridMarketDataProvider(twelve, yahoo, ig)
+    router.begin_scan(1)
+    router._effective_sources[("GER40", Timeframe.M15)] = "yfinance"
+    router._store_scan_candles(
+        "GER40", Timeframe.M15, 260, selected, yahoo, {},
+    )
+    clock = Mock(wraps=datetime)
+    clock.now.return_value = now
+
+    with patch("market_analyst.provider_router._market_data.datetime", clock):
+        metadata = router.freshness_metadata(
+            "GER40", Timeframe.M15, 260, freshness_limit_seconds=1800,
+        )
+
+    assert metadata["selected_series"] is True
+    assert metadata["latest_candle_timestamp"] == selected[-1].timestamp
+    assert metadata["authoritative_data_fresh"] is True
+    assert metadata["data_fresh"] is True
+    assert metadata["refresh_result"] == "SELECTED_SERIES_FRESHNESS"
+
+
+def test_index_selected_series_truth_does_not_bless_stale_snapshot():
+    now = datetime(2026, 8, 28, 7, 25, tzinfo=UTC)
+    stale = _flat_candles(
+        datetime(2026, 8, 24, 22, 45, tzinfo=UTC), 260, 900, 1000.0,
+    )
+    assert stale[-1].timestamp == datetime(2026, 8, 27, 15, 30, tzinfo=UTC)
+    twelve, yahoo, ig = Mock(), Mock(), Mock(configured=True)
+    yahoo.freshness_metadata.return_value = {
+        "authoritative_data_fresh": True,
+        "data_fresh": True,
+        "market_open": True,
+    }
+    ig.stream.dealing_status.return_value = {
+        "price_connected": True,
+        "new_entry_allowed": True,
+        "delayed_price": True,
+        "dealing_flag": "DEAL",
+    }
+    router = HybridMarketDataProvider(twelve, yahoo, ig)
+    router.begin_scan(1)
+    router._effective_sources[("GER40", Timeframe.M15)] = "yfinance"
+    router._store_scan_candles(
+        "GER40", Timeframe.M15, 260, stale, yahoo, {},
+    )
+    clock = Mock(wraps=datetime)
+    clock.now.return_value = now
+
+    with patch("market_analyst.provider_router._market_data.datetime", clock):
+        metadata = router.freshness_metadata(
+            "GER40", Timeframe.M15, 260, freshness_limit_seconds=1800,
+        )
+
+    assert metadata["selected_series"] is True
+    assert metadata["authoritative_data_fresh"] is False
+    assert metadata["data_fresh"] is False
+
+
 def test_index_m15_uses_resampled_persisted_stream_before_historical_rest():
     twelve, yahoo, ig = Mock(), Mock(), Mock(configured=True)
     expected = _candles(260, Timeframe.M15)
