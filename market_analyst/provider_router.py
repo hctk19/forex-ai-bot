@@ -1248,14 +1248,48 @@ class HybridMarketDataProvider:
         recent = tuple(aggregate_complete_candles(
             completed, Timeframe.M5, timeframe, now=now,
         ))
-        if len(recent) < 4 or recent[-1].timestamp.astimezone(UTC) < expected:
+        latest_derived = (
+            recent[-1].timestamp.astimezone(UTC) if recent else None
+        )
+        latest_m5 = (
+            completed[-1].timestamp.astimezone(UTC) if completed else None
+        )
+        expected_m5_epoch = (int(now.timestamp()) // 300 - 1) * 300
+        expected_m5 = datetime.fromtimestamp(expected_m5_epoch, tz=UTC)
+        m5_gap_seconds = (
+            (expected_m5 - latest_m5).total_seconds()
+            if latest_m5 is not None else None
+        )
+        target_gap_seconds = (
+            (expected - latest_derived).total_seconds()
+            if latest_derived is not None else None
+        )
+        # At the first scan after an M15/H1 boundary, IG's audited delayed
+        # CHART stream can still be missing only the final M5 constituent. In
+        # that narrow case the immediately preceding completed target candle
+        # remains within the normal app freshness policy. Accept the history
+        # stitch so central freshness evaluates the selected IG-derived tail;
+        # never use this path for two missing M5 bars or more than one missing
+        # target bucket.
+        delayed_boundary_valid = (
+            m5_gap_seconds == 300
+            and target_gap_seconds == seconds
+        )
+        current_bucket_available = (
+            latest_derived is not None and latest_derived >= expected
+        )
+        if (
+            len(recent) < 4
+            or not (current_bucket_available or delayed_boundary_valid)
+        ):
             LOG.info(
                 "INDEX_INTRADAY_HISTORY_STITCH | symbol=%s | timeframe=%s | "
                 "result=FAILED | reason=CURRENT_IG_BUCKET_UNAVAILABLE | "
-                "ig_m5_rows=%s | derived_rows=%s | derived_latest=%s | expected=%s",
+                "ig_m5_rows=%s | derived_rows=%s | derived_latest=%s | expected=%s | "
+                "m5_gap_seconds=%s | target_gap_seconds=%s",
                 symbol, timeframe.value, len(completed), len(recent),
                 _candle_timestamp_text(recent[-1]) if recent else "unknown",
-                expected.isoformat(),
+                expected.isoformat(), m5_gap_seconds, target_gap_seconds,
             )
             return native, False
 
@@ -1306,10 +1340,14 @@ class HybridMarketDataProvider:
         self._derived_series[(symbol, timeframe)] = stitched
         LOG.info(
             "INDEX_INTRADAY_HISTORY_STITCH | symbol=%s | timeframe=%s | "
-            "result=SUCCESS | yahoo_backfill_rows=%s | ig_derived_rows=%s | "
-            "rows=%s | latest=%s | scale=%.6f",
-            symbol, timeframe.value, len(backfill), len(recent), len(stitched),
-            stitched[-1].timestamp.isoformat(), scale,
+            "result=%s | yahoo_backfill_rows=%s | ig_derived_rows=%s | "
+            "rows=%s | latest=%s | scale=%.6f | m5_gap_seconds=%s | "
+            "target_gap_seconds=%s",
+            symbol, timeframe.value,
+            "SUCCESS_DELAYED_BOUNDARY" if delayed_boundary_valid else "SUCCESS",
+            len(backfill), len(recent), len(stitched),
+            stitched[-1].timestamp.isoformat(), scale, m5_gap_seconds,
+            target_gap_seconds,
         )
         return stitched, True
 
