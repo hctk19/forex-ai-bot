@@ -327,8 +327,13 @@ def decide(
     news_expected = Direction.BULLISH if direction == TrendDirection.BULLISH else Direction.BEARISH
     if news_direction not in {Direction.NEUTRAL, Direction.UNKNOWN, news_expected} and news_strength >= 35:
         return finish(_wait(symbol, created_at, breakdown, regime, positive, negative, "Haber ve makro kanıtlar teknik yönle belirgin biçimde çelişiyor.", profile, WaitSeverity.SOFT_CONFLICT))
+    # Human-readable narrative is evidence for the final review, not a
+    # machine-control channel.  Previously any sentence containing the word
+    # "beklemek" returned WAIT here, even when structured news direction was
+    # neutral/supportive and every technical gate was strong.
     if news_macro and "beklemek" in news_macro.narrative.lower():
-        return finish(_wait(symbol, created_at, breakdown, regime, positive, negative, news_macro.narrative, profile, WaitSeverity.NOT_READY))
+        decision_diagnostics["news_macro_timing_caution"] = True
+        soft_penalties.append("NEWS_MACRO_TIMING_CAUTION_AI_REVIEW")
     correlation_audit = _correlation_gate_assessment(correlation, evidence_direction)
     decision_diagnostics.update({
         "correlation_direction": correlation_audit["direction"],
@@ -465,7 +470,16 @@ def _m5_bypass_eligibility(
 
     if trend_path.path != TrendPath.STRICT:
         return False, "TREND_PATH_NOT_STRICT"
-    if trend_path.dominant_weight < 85 or trend_path.opposing_weight > 5:
+    minimum_dominant_weight = max(
+        0, min(100, int(os.getenv("TARGET_M5_BYPASS_MIN_DOMINANT_WEIGHT", "60"))),
+    )
+    maximum_opposing_weight = max(
+        0, min(100, int(os.getenv("TARGET_M5_BYPASS_MAX_OPPOSING_WEIGHT", "5"))),
+    )
+    if (
+        trend_path.dominant_weight < minimum_dominant_weight
+        or trend_path.opposing_weight > maximum_opposing_weight
+    ):
         return False, "INSUFFICIENT_MTF_DOMINANCE"
     if confirmation.tier != ConfirmationTier.STRONG_CONFIRMATION:
         return False, "STRONG_CONFIRMATION_REQUIRED"
