@@ -108,6 +108,67 @@ def test_index_persistent_m5_uses_ig_freshness_not_yahoo_freshness():
     yahoo.freshness_metadata.assert_not_called()
 
 
+def test_delayed_index_accepts_only_one_completed_m5_boundary_with_live_dealing():
+    twelve, yahoo, ig = Mock(), Mock(), Mock(configured=True)
+    router = HybridMarketDataProvider(twelve, yahoo, ig)
+    router._effective_sources[("NAS100", Timeframe.M5)] = "ig_persistent"
+    latest = datetime(2026, 8, 28, 4, 30, tzinfo=UTC)
+    expected = latest + timedelta(minutes=5)
+    ig.stream.dealing_status.return_value = {
+        "price_connected": True,
+        "new_entry_allowed": True,
+        "delayed_price": True,
+        "dealing_flag": "DEAL",
+    }
+    ig.freshness_metadata.return_value = {
+        "latest_candle_timestamp": latest,
+        "expected_latest_completed_candle": expected,
+        "candle_age_seconds": 419.0,
+        "authoritative_data_fresh": False,
+        "data_fresh": False,
+        "market_open": True,
+        "freshness_reason": "MISSING_EXPECTED_COMPLETED_M5",
+    }
+
+    metadata = router.freshness_metadata(
+        "NAS100", Timeframe.M5, 260, freshness_limit_seconds=3600,
+    )
+
+    assert metadata["authoritative_data_fresh"] is True
+    assert metadata["freshness_reason"] == "IG_DELAYED_ONE_BAR_COMPLETED_M5"
+    assert metadata["refresh_result"] == "IG_DELAYED_ONE_BAR_VALID"
+    assert metadata["source"] == "IG_PERSISTENT_DELAYED_M5"
+
+
+def test_delayed_index_never_accepts_two_missing_m5_boundaries():
+    twelve, yahoo, ig = Mock(), Mock(), Mock(configured=True)
+    router = HybridMarketDataProvider(twelve, yahoo, ig)
+    router._effective_sources[("GER40", Timeframe.M5)] = "ig_persistent"
+    latest = datetime(2026, 8, 28, 4, 25, tzinfo=UTC)
+    ig.stream.dealing_status.return_value = {
+        "price_connected": True,
+        "new_entry_allowed": True,
+        "delayed_price": True,
+        "dealing_flag": "DEAL",
+    }
+    ig.freshness_metadata.return_value = {
+        "latest_candle_timestamp": latest,
+        "expected_latest_completed_candle": latest + timedelta(minutes=10),
+        "candle_age_seconds": 700.0,
+        "authoritative_data_fresh": False,
+        "data_fresh": False,
+        "market_open": True,
+        "freshness_reason": "MISSING_EXPECTED_COMPLETED_M5",
+    }
+
+    metadata = router.freshness_metadata(
+        "GER40", Timeframe.M5, 260, freshness_limit_seconds=3600,
+    )
+
+    assert metadata["authoritative_data_fresh"] is False
+    assert metadata["freshness_reason"] == "MISSING_EXPECTED_COMPLETED_M5"
+
+
 def test_index_m15_uses_resampled_persisted_stream_before_historical_rest():
     twelve, yahoo, ig = Mock(), Mock(), Mock(configured=True)
     expected = _candles(260, Timeframe.M15)
