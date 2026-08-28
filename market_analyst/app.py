@@ -308,6 +308,9 @@ def _scan_once_impl(
             _observe_rr_retest_watches(
                 memory, profile.symbol, snapshot, now,
             )
+            confirmed_target_breakouts = _observe_target_breakout_watches(
+                memory, profile.symbol, snapshot, now,
+            )
             market_state = _market_state(snapshot)
             news_macro = intelligence.build(
                 profile.symbol, articles, calendar, observations, None,
@@ -326,6 +329,7 @@ def _scan_once_impl(
             analysis = analyze_market(
                 snapshot, created_at=now, events=events, news=news, macro_factors=macro,
                 execution=execution, news_macro=news_macro, macro_observations=observations,
+                confirmed_target_breakouts=confirmed_target_breakouts,
             )
             analysis = _attach_confirmed_setup_watches(
                 analysis, confirmed_setup_watches,
@@ -341,6 +345,7 @@ def _scan_once_impl(
                 analysis = analyze_market(
                     snapshot, created_at=now, events=events, news=news, macro_factors=macro,
                     execution=execution, news_macro=news_macro, macro_observations=observations,
+                    confirmed_target_breakouts=confirmed_target_breakouts,
                 )
                 analysis = _attach_confirmed_setup_watches(
                     analysis, confirmed_setup_watches,
@@ -462,6 +467,10 @@ def _scan_once_impl(
                         analysis, raw_direction, diagnostic, audit, execution,
                     )
                 if _register_rr_retest_watch(
+                    memory, analysis, raw_direction, diagnostic, execution, now,
+                ):
+                    counts["SETUP_WATCH"] += 1
+                if _register_target_breakout_watch(
                     memory, analysis, raw_direction, diagnostic, execution, now,
                 ):
                     counts["SETUP_WATCH"] += 1
@@ -1982,6 +1991,115 @@ def _observe_rr_retest_watches(memory, symbol, snapshot, now: datetime):
     if ready:
         LOG.info(
             "RR_RETEST_WATCH_RECHECK | symbol=%s | result=ENTRY_REACHED | "
+            "count=%s | directions=%s | action=FULL_PIPELINE_RECHECK",
+            symbol, len(ready),
+            ",".join(str(item.get("direction")) for item in ready),
+        )
+    return ready
+
+
+def _register_target_breakout_watch(
+    memory, analysis, raw_direction, diagnostic, execution, now: datetime,
+) -> bool:
+    """Watch a near real target; never make the current setup actionable."""
+    if os.getenv("TARGET_BREAKOUT_WATCH_ENABLED", "true").lower() != "true":
+        return False
+    if raw_direction not in {"BUY", "SELL"}:
+        return False
+    if diagnostic.get("blocked_at") != "MIN_RR":
+        return False
+    if getattr(execution, "market_open", None) is not True:
+        return False
+    validation = analysis.trade_plan_validation
+    watch = getattr(validation, "target_breakout_watch", None)
+    if validation is None or watch is None or not validation.tp_rr_values:
+        return False
+    context = analysis.review_context if isinstance(analysis.review_context, dict) else {}
+    audit = context.get("decision_gate_audit", {})
+    if not isinstance(audit, dict):
+        return False
+    if any(audit.get(gate) != "PASS" for gate in (
+        "volatility", "execution", "trend", "structure",
+        "price_action", "correlation", "stop", "targets",
+    )):
+        return False
+    if context.get("trend_path") != "STRICT":
+        return False
+    if context.get("confirmation_tier") != "STRONG_CONFIRMATION":
+        return False
+    if context.get("price_action_contradiction") is True:
+        return False
+    if context.get("regime_gate_actual") not in {
+        "strong_trend", "breakout", "expansion",
+    }:
+        return False
+    try:
+        minimum_confidence = int(os.getenv(
+            "TARGET_BREAKOUT_WATCH_MIN_CONFIDENCE", "68",
+        ))
+        maximum_opposing = int(os.getenv(
+            "TARGET_BREAKOUT_WATCH_MAX_OPPOSING_WEIGHT", "5",
+        ))
+        opposing_weight = int(context.get("trend_opposing_weight", 100))
+        reference = float(validation.reference_price)
+        stop_distance = float(validation.stop_distance)
+        current_rr = float(validation.tp_rr_values[0])
+        minimum_rr = float(validation.minimum_rr)
+    except (TypeError, ValueError):
+        return False
+    if analysis.confidence < max(0, min(100, minimum_confidence)):
+        return False
+    if opposing_weight > max(0, maximum_opposing) or stop_distance <= 0:
+        return False
+    side = 1.0 if raw_direction == "BUY" else -1.0
+    stop_price = reference - side * stop_distance
+    ttl = max(15, int(os.getenv(
+        "TARGET_BREAKOUT_WATCH_TTL_MINUTES", "180",
+    )))
+    memory.upsert_target_breakout_watch(
+        symbol=analysis.asset, direction=raw_direction,
+        confidence=analysis.confidence, current_rr=current_rr,
+        minimum_rr=minimum_rr, reference_price=reference,
+        stop_price=stop_price,
+        farther_target_price=watch.farther_target_price,
+        zone_lower=watch.zone_lower, zone_upper=watch.zone_upper,
+        zone_timeframe=watch.zone_timeframe.value,
+        zone_label=watch.zone_label, zone_kind=watch.zone_kind,
+        breakout_buffer=watch.breakout_buffer,
+        now=now, ttl_minutes=ttl,
+    )
+    LOG.info(
+        "TARGET_BREAKOUT_WATCH_REGISTERED | symbol=%s | direction=%s | "
+        "confidence=%s | current_rr=%.2f | minimum_rr=%.2f | "
+        "zone_timeframe=%s | zone_label=%s | zone_lower=%s | zone_upper=%s | "
+        "farther_target=%s | farther_target_rr=%.2f | ttl_minutes=%s",
+        analysis.asset, raw_direction, analysis.confidence, current_rr,
+        minimum_rr, watch.zone_timeframe.value, watch.zone_label,
+        watch.zone_lower, watch.zone_upper, watch.farther_target_price,
+        watch.farther_target_rr, ttl,
+    )
+    return True
+
+
+def _observe_target_breakout_watches(memory, symbol, snapshot, now: datetime):
+    if os.getenv("TARGET_BREAKOUT_WATCH_ENABLED", "true").lower() != "true":
+        return ()
+    try:
+        candle = snapshot.get(Timeframe.M5).latest
+        ready = memory.observe_target_breakout_watches(
+            symbol, candle_at=candle.timestamp, high=candle.high,
+            low=candle.low, close=candle.close, now=now,
+        )
+    except Exception as exc:
+        LOG.warning(
+            "TARGET_BREAKOUT_WATCH_RECHECK | symbol=%s | "
+            "result=UNAVAILABLE | error=%s",
+            symbol, type(exc).__name__,
+        )
+        return ()
+    if ready:
+        LOG.info(
+            "TARGET_BREAKOUT_WATCH_RECHECK | symbol=%s | result=RETEST_CONFIRMED | "
             "count=%s | directions=%s | action=FULL_PIPELINE_RECHECK",
             symbol, len(ready),
             ",".join(str(item.get("direction")) for item in ready),

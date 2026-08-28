@@ -196,6 +196,35 @@ class TradeTarget:
 
 
 @dataclass(frozen=True)
+class TargetBreakoutWatchPlan:
+    """A real near target that may be retired only after break-and-retest."""
+
+    zone_lower: float
+    zone_upper: float
+    zone_timeframe: Timeframe
+    zone_label: str
+    zone_kind: str
+    zone_strength: int
+    breakout_buffer: float
+    farther_target_price: float
+    farther_target_rr: float
+
+    def __post_init__(self) -> None:
+        values = (
+            self.zone_lower, self.zone_upper, self.breakout_buffer,
+            self.farther_target_price, self.farther_target_rr,
+        )
+        if not all(isfinite(value) and value >= 0 for value in values):
+            raise ValueError("Target breakout watch metrics must be finite and non-negative.")
+        if self.zone_lower <= 0 or self.zone_upper < self.zone_lower:
+            raise ValueError("Target breakout watch zone must be positive and ordered.")
+        if self.farther_target_price <= 0:
+            raise ValueError("Target breakout watch requires a positive farther target.")
+        if not 0 <= self.zone_strength <= 100:
+            raise ValueError("Target breakout watch strength must be in 0..100.")
+
+
+@dataclass(frozen=True)
 class TradePlanValidation:
     """Deterministic validation; invalid structure is rejected, never clamped."""
 
@@ -210,6 +239,7 @@ class TradePlanValidation:
     tp_rr_values: Sequence[float] = field(default_factory=tuple)
     problems: Sequence[str] = field(default_factory=tuple)
     notes: Sequence[str] = field(default_factory=tuple)
+    target_breakout_watch: TargetBreakoutWatchPlan | None = None
 
     def __post_init__(self) -> None:
         numeric = (

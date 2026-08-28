@@ -157,6 +157,7 @@ def decide(
     planning_zones: Sequence[PriceZone] | None = None,
     setup_atr: float | None = None,
     reference_price_source: str = "H1 kapanmış mum",
+    confirmed_target_breakouts: Sequence[Mapping[str, object]] = (),
 ) -> MarketAnalysis:
     # Kurulum yönü yalnızca mevcut trend + yapı yolundan gelir; ADX yön üretmez.
     gate_audit = _new_gate_audit()
@@ -381,6 +382,7 @@ def decide(
         minimum_rr=profile.minimum_rr if profile else 1.5,
         audit_symbol=symbol,
         allow_isolated_m5_bypass=allow_m5_bypass,
+        confirmed_target_breakouts=confirmed_target_breakouts,
     )
     if idea is None:
         reason = validation.problems[0] if validation.problems else "Savunulabilir bir işlem planı bulunmuyor."

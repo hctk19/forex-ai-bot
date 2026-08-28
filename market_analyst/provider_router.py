@@ -111,6 +111,7 @@ class HybridMarketDataProvider:
         self._ig_historical_fallbacks = {"twelvedata": 0, "yfinance": 0}
         self._scan_id: object | None = None
         self._scan_candles: dict[tuple[str, Timeframe, int], tuple] = {}
+        self._selected_series: dict[tuple[str, Timeframe, int], tuple] = {}
         self._derived_series: dict[tuple[str, Timeframe], tuple] = {}
         self._twelvedata_persistent: dict[tuple[str, Timeframe], tuple] = {}
         self._commodity_tf: dict[tuple[str, Timeframe], dict[str, object]] = {}
@@ -122,6 +123,7 @@ class HybridMarketDataProvider:
         """Start a scan-scoped immutable commodity snapshot/cache."""
         self._scan_id = scan_id
         self._scan_candles = {}
+        self._selected_series = {}
         self._derived_series = {}
         self._commodity_tf = {}
         self._commodity_reference = {}
@@ -1081,9 +1083,13 @@ class HybridMarketDataProvider:
         self, symbol, timeframe, limit, candles, provider, kwargs,
         *, source_timeframe=None, resampled=False,
     ) -> None:
+        candles = tuple(candles)
+        # Record the exact series returned to the analyzer for every asset.
+        # Provider cache metadata can use a different candle-limit key and is
+        # therefore not authoritative for the selected snapshot.
+        self._selected_series[(symbol, timeframe, limit)] = candles
         if symbol not in IG_COMMODITY_ASSETS:
             return
-        candles = tuple(candles)
         provider_resamples = self._provider_resamples(provider, symbol, timeframe)
         if source_timeframe is None and provider_resamples:
             source_timeframe = Timeframe.H1 if timeframe == Timeframe.H4 else Timeframe.DAILY
@@ -1492,6 +1498,54 @@ class HybridMarketDataProvider:
                 "resampled": True,
                 "refresh_result": "M5_RESAMPLE_SUCCESS",
             })
+        selected_candidates = [
+            (selected_limit, candles)
+            for (selected_symbol, selected_tf, selected_limit), candles
+            in self._selected_series.items()
+            if selected_symbol == symbol and selected_tf == timeframe
+            and selected_limit >= limit and candles
+        ]
+        selected_index_series = (
+            min(selected_candidates, key=lambda item: item[0])[1]
+            if selected_candidates
+            and symbol in IG_INDEX_STREAM_SYMBOLS
+            and timeframe in {Timeframe.M15, Timeframe.H1}
+            else None
+        )
+        if selected_index_series:
+            now = _market_data.datetime.now(UTC)
+            latest = selected_index_series[-1].timestamp
+            expected = _expected_latest_completed_candle(symbol, timeframe, now)
+            status = self.ig.stream.dealing_status(symbol)
+            market_open = (
+                bool(status.get("new_entry_allowed"))
+                if isinstance(status, dict) and status.get("price_connected")
+                else metadata.get("market_open")
+            )
+            evaluation = evaluate_freshness(
+                latest, expected, freshness_limit_seconds, market_open,
+                "SELECTED_SERIES_FRESHNESS", False, now=now,
+                candle_duration_seconds=YFinanceProvider.SECONDS[timeframe],
+            )
+            metadata.update({
+                **evaluation.metadata(),
+                "latest_candle_timestamp": latest,
+                "authoritative_data_fresh": evaluation.data_fresh,
+                "selected_series": True,
+                "refresh_result": "SELECTED_SERIES_FRESHNESS",
+            })
+            LOG.info(
+                "INDEX_SELECTED_SERIES_FRESHNESS | symbol=%s | timeframe=%s | "
+                "effective_provider=%s | latest=%s | expected=%s | "
+                "candle_age_seconds=%s | freshness_limit_seconds=%s | "
+                "result=%s | reason=%s",
+                symbol, timeframe.value, effective, latest.isoformat(),
+                expected.isoformat() if expected is not None else "unknown",
+                evaluation.candle_age_seconds,
+                evaluation.freshness_limit_seconds,
+                "ACCEPTED" if evaluation.data_fresh else "REJECTED",
+                evaluation.reason,
+            )
         record = self._commodity_tf.get((symbol, timeframe), {})
         persisted_ig_m5 = (
             symbol in IG_COMMODITY_ASSETS

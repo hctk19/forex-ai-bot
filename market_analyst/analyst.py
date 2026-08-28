@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import asdict, replace
 from datetime import datetime
 from math import isfinite
-from typing import Sequence
+from typing import Mapping, Sequence
 
 from .assets import get_asset_profile
 from .context import CalendarEvent, MacroFactor, NewsItem, assess_context
@@ -33,6 +33,7 @@ def analyze_market(
     execution: ExecutionQuality,
     news_macro: NewsMacroContext | None = None,
     macro_observations: Sequence[MacroObservation] = (),
+    confirmed_target_breakouts: Sequence[Mapping[str, object]] = (),
 ) -> MarketAnalysis:
     """Create one human-facing analysis; this function never places an order."""
 
@@ -91,6 +92,7 @@ def analyze_market(
         correlation=correlation, session=session, profile=profile,
         entry_zones=entry_zones, planning_zones=planning_zones,
         setup_atr=setup_technical.atr, reference_price_source=reference_source,
+        confirmed_target_breakouts=confirmed_target_breakouts,
     )
     news_notes = tuple(news_macro.data_quality_notes) if news_macro else ()
     review_context = _review_context(
@@ -104,6 +106,10 @@ def analyze_market(
         events=events, reference_price=reference_price,
         reference_source=reference_source,
     )
+    if confirmed_target_breakouts:
+        review_context["confirmed_target_breakouts"] = tuple(
+            confirmed_target_breakouts
+        )
     return replace(
         analysis,
         data_quality_notes=tuple(dict.fromkeys((*analysis.data_quality_notes, *news_notes))),

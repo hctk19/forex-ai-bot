@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import os
 from math import isfinite
-from typing import Sequence
+from typing import Mapping, Sequence
 
 from .assets import AssetClass, get_asset_profile
 from .execution_distance import (
@@ -13,7 +13,10 @@ from .execution_distance import (
     MINIMUM_FX_STOP_PIPS,
     instrument_distance_unit,
 )
-from .models import PriceZone, Timeframe, TradeIdea, TradePlanValidation, TradeTarget
+from .models import (
+    PriceZone, TargetBreakoutWatchPlan, Timeframe, TradeIdea,
+    TradePlanValidation, TradeTarget,
+)
 from .multi_timeframe import TrendDirection
 
 
@@ -44,6 +47,7 @@ def build_trade_plan(
     minimum_rr: float,
     audit_symbol: str = "unknown",
     allow_isolated_m5_bypass: bool = False,
+    confirmed_target_breakouts: Sequence[Mapping[str, object]] = (),
 ) -> tuple[TradeIdea | None, TradePlanValidation]:
     """Build levels from actual zones, then use ATR/RR only as validation."""
     if not _positive(reference_price) or not _positive(setup_atr):
@@ -144,7 +148,29 @@ def build_trade_plan(
     first_rr = abs(first_price - reference_price) / stop_distance
     bypass_note = None
     bypassed_candidates: Sequence[tuple[float, PriceZone]] = ()
-    if first_rr < minimum_rr:
+    confirmed_watch_index = _confirmed_target_breakout_index(
+        direction=direction, candidates=candidates,
+        confirmed_watches=confirmed_target_breakouts,
+    )
+    if confirmed_watch_index is not None:
+        selected_index = confirmed_watch_index
+        bypassed_candidates = candidates[:selected_index]
+        first_price, first_zone = candidates[selected_index]
+        first_rr = abs(first_price - reference_price) / stop_distance
+        bypass_note = (
+            "Yakın karşıt bölge iki kapanış ve ayrı retest ile kırılmış "
+            "olarak doğrulandı; işlem planı sonraki gerçek hedefe taşındı."
+        )
+        LOG.info(
+            "TARGET_BREAKOUT_RETEST_BYPASS | symbol=%s | direction=%s | "
+            "bypassed_timeframe=%s | bypassed_label=%s | "
+            "selected_timeframe=%s | selected_label=%s | selected_rr=%s | "
+            "minimum_rr=%s | result=PASS",
+            audit_symbol, direction.value,
+            candidates[0][1].timeframe.value, candidates[0][1].label,
+            first_zone.timeframe.value, first_zone.label, first_rr, minimum_rr,
+        )
+    if first_rr < minimum_rr and confirmed_watch_index is None:
         bypass_index = _isolated_m5_bypass_index(
             candidates=candidates,
             all_zones=target_zones,
@@ -193,6 +219,11 @@ def build_trade_plan(
         bypassed_candidates=bypassed_candidates,
     )
     if first_rr < minimum_rr:
+        watch = _target_breakout_watch_plan(
+            candidates=candidates[selected_index:], reference_price=reference_price,
+            setup_atr=setup_atr, stop_distance=stop_distance,
+            minimum_rr=minimum_rr,
+        )
         _log_target_summary(
             audit_symbol, direction, reference_price, reference_price_source,
             _raw_target_count(direction, reference_price, target_zones),
@@ -204,6 +235,7 @@ def build_trade_plan(
             reference_price, reference_price_source, setup_atr, minimum_rr, LOW_RR_REASON,
             stop_distance, stop_atr_multiple, stop_percent, (first_rr,),
             (f"En yakın karşıt bölge: {_zone_source(first_zone)}",),
+            target_breakout_watch=watch,
         )
 
     selected_candidates = candidates[selected_index:]
@@ -484,6 +516,77 @@ def _isolated_m5_bypass_index(
     return bypass_count
 
 
+def _confirmed_target_breakout_index(
+    *, direction: TrendDirection, candidates: Sequence[tuple[float, PriceZone]],
+    confirmed_watches: Sequence[Mapping[str, object]],
+) -> int | None:
+    """Retire exactly one watched barrier; later barriers remain authoritative."""
+    if len(candidates) < 2:
+        return None
+    _, first_zone = candidates[0]
+    expected_direction = "BUY" if direction == TrendDirection.BULLISH else "SELL"
+    for watch in confirmed_watches:
+        if not isinstance(watch, Mapping):
+            continue
+        try:
+            lower = float(watch.get("zone_lower"))
+            upper = float(watch.get("zone_upper"))
+        except (TypeError, ValueError):
+            continue
+        if str(watch.get("direction")) != expected_direction:
+            continue
+        if str(watch.get("zone_timeframe")) != first_zone.timeframe.value:
+            continue
+        if str(watch.get("zone_kind")) != first_zone.kind:
+            continue
+        tolerance = max(1e-12, first_zone.upper - first_zone.lower) * 0.25
+        if min(upper, first_zone.upper) - max(lower, first_zone.lower) >= -tolerance:
+            return 1
+    return None
+
+
+def _target_breakout_watch_plan(
+    *, candidates: Sequence[tuple[float, PriceZone]], reference_price: float,
+    setup_atr: float, stop_distance: float, minimum_rr: float,
+) -> TargetBreakoutWatchPlan | None:
+    """Describe a near micro barrier only when a farther valid target exists."""
+    if len(candidates) < 2 or setup_atr <= 0 or stop_distance <= 0:
+        return None
+    first_price, first_zone = candidates[0]
+    if first_zone.timeframe not in {Timeframe.M5, Timeframe.M15}:
+        return None
+    max_strength = max(
+        0, min(100, int(os.getenv("TARGET_BREAKOUT_WATCH_MAX_STRENGTH", "65"))),
+    )
+    role_retest = first_zone.label.startswith("Kırılmış pivot retest")
+    if first_zone.strength > (75 if role_retest else max_strength):
+        return None
+    max_distance_atr = max(
+        0.0, float(os.getenv("TARGET_BREAKOUT_WATCH_MAX_DISTANCE_ATR", "0.65")),
+    )
+    if abs(first_price - reference_price) / setup_atr > max_distance_atr:
+        return None
+    farther = next(
+        (
+            (price, zone, abs(price - reference_price) / stop_distance)
+            for price, zone in candidates[1:]
+            if abs(price - reference_price) / stop_distance >= minimum_rr
+        ),
+        None,
+    )
+    if farther is None:
+        return None
+    farther_price, _, farther_rr = farther
+    buffer = setup_atr * max(
+        0.0, float(os.getenv("TARGET_BREAKOUT_WATCH_BUFFER_ATR", "0.10")),
+    )
+    return TargetBreakoutWatchPlan(
+        first_zone.lower, first_zone.upper, first_zone.timeframe,
+        first_zone.label, first_zone.kind, first_zone.strength, buffer,
+        farther_price, farther_rr,
+    )
+
+
 def _zone_gap(left: PriceZone, right: PriceZone) -> float:
     if left.upper < right.lower:
         return right.lower - left.upper
@@ -617,6 +720,7 @@ def _invalid(
     stop_percent: float = 0.0,
     tp_rr_values: Sequence[float] = (),
     notes: Sequence[str] = (),
+    target_breakout_watch: TargetBreakoutWatchPlan | None = None,
 ) -> TradePlanValidation:
     safe_reference = float(reference_price) if _positive(reference_price) else 0.0
     safe_atr = float(setup_atr) if _positive(setup_atr) else 0.0
@@ -625,4 +729,5 @@ def _invalid(
         max(0.0, stop_distance), max(0.0, stop_atr_multiple),
         max(0.0, stop_percent), max(0.0, minimum_rr),
         tuple(tp_rr_values), (problem,), tuple(notes),
+        target_breakout_watch,
     )

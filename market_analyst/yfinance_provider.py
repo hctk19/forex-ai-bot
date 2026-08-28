@@ -130,6 +130,12 @@ class YFinanceProvider:
         cached = self.cached_candles(symbol, timeframe, limit, allow_stale=False, minimum_refresh_seconds=minimum_refresh_seconds)
         if cached is not None and len(cached) >= minimum_valid:
             self._scan_cache_used[key] = True
+            scan_result = self._scan_refresh.get(key)
+            if scan_result is not None and scan_result != "SUCCESS":
+                LOG.info(
+                    "YF_CACHE_FALLBACK | symbol=%s | timeframe=%s | reason=%s",
+                    symbol, timeframe.value, scan_result,
+                )
             return cached
         scan_result = self._scan_refresh.get(key)
         if scan_result is not None and scan_result != "SUCCESS":

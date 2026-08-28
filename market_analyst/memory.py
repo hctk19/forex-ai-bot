@@ -359,6 +359,148 @@ class AnalysisMemory:
             "desired_entry": row[3], "expires_at": row[4],
         } for row in ready)
 
+    def upsert_target_breakout_watch(
+        self, *, symbol: str, direction: str, confidence: int,
+        current_rr: float, minimum_rr: float, reference_price: float,
+        stop_price: float, farther_target_price: float,
+        zone_lower: float, zone_upper: float, zone_timeframe: str,
+        zone_label: str, zone_kind: str, breakout_buffer: float,
+        now: datetime, ttl_minutes: int = 180,
+    ) -> None:
+        """Persist one real target barrier pending closed-candle confirmation."""
+        expires_at = now + timedelta(minutes=max(15, ttl_minutes))
+        with closing(sqlite3.connect(self.database_path)) as connection, connection:
+            connection.execute(
+                """INSERT INTO target_breakout_watches
+                (symbol,direction,created_at,updated_at,expires_at,confidence,
+                current_rr,minimum_rr,reference_price,stop_price,
+                farther_target_price,zone_lower,zone_upper,zone_timeframe,
+                zone_label,zone_kind,breakout_buffer,status,outside_closes,
+                breakout_confirmed_at,last_candle_at,last_price)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'WATCHING',0,NULL,NULL,?)
+                ON CONFLICT(symbol,direction) DO UPDATE SET
+                updated_at=excluded.updated_at,expires_at=excluded.expires_at,
+                confidence=excluded.confidence,current_rr=excluded.current_rr,
+                minimum_rr=excluded.minimum_rr,reference_price=excluded.reference_price,
+                stop_price=excluded.stop_price,
+                farther_target_price=excluded.farther_target_price,
+                zone_lower=excluded.zone_lower,zone_upper=excluded.zone_upper,
+                zone_timeframe=excluded.zone_timeframe,zone_label=excluded.zone_label,
+                zone_kind=excluded.zone_kind,breakout_buffer=excluded.breakout_buffer,
+                status=CASE WHEN
+                    target_breakout_watches.zone_lower=excluded.zone_lower AND
+                    target_breakout_watches.zone_upper=excluded.zone_upper AND
+                    target_breakout_watches.status='READY'
+                    THEN 'READY' ELSE 'WATCHING' END,
+                outside_closes=CASE WHEN
+                    target_breakout_watches.zone_lower=excluded.zone_lower AND
+                    target_breakout_watches.zone_upper=excluded.zone_upper
+                    THEN target_breakout_watches.outside_closes ELSE 0 END,
+                breakout_confirmed_at=CASE WHEN
+                    target_breakout_watches.zone_lower=excluded.zone_lower AND
+                    target_breakout_watches.zone_upper=excluded.zone_upper
+                    THEN target_breakout_watches.breakout_confirmed_at ELSE NULL END,
+                last_candle_at=CASE WHEN
+                    target_breakout_watches.zone_lower=excluded.zone_lower AND
+                    target_breakout_watches.zone_upper=excluded.zone_upper
+                    THEN target_breakout_watches.last_candle_at ELSE NULL END,
+                last_price=excluded.last_price""",
+                (
+                    symbol, direction, now.isoformat(), now.isoformat(),
+                    expires_at.isoformat(), int(confidence), float(current_rr),
+                    float(minimum_rr), float(reference_price), float(stop_price),
+                    float(farther_target_price), float(zone_lower), float(zone_upper),
+                    zone_timeframe, zone_label, zone_kind, float(breakout_buffer),
+                    float(reference_price),
+                ),
+            )
+
+    def observe_target_breakout_watches(
+        self, symbol: str, *, candle_at: datetime, high: float, low: float,
+        close: float, now: datetime,
+    ) -> tuple[dict[str, object], ...]:
+        """Require two buffered closes and a later, holding retest."""
+        active = ("WATCHING", "BREAKOUT_SEEN", "BREAKOUT_CONFIRMED", "READY")
+        with closing(sqlite3.connect(self.database_path)) as connection, connection:
+            placeholders = ",".join("?" for _ in active)
+            connection.execute(
+                f"UPDATE target_breakout_watches SET status='EXPIRED',updated_at=? "
+                f"WHERE status IN ({placeholders}) AND expires_at<?",
+                (now.isoformat(), *active, now.isoformat()),
+            )
+            rows = connection.execute(
+                f"""SELECT direction,stop_price,farther_target_price,zone_lower,
+                zone_upper,zone_timeframe,zone_kind,breakout_buffer,status,
+                outside_closes,breakout_confirmed_at,last_candle_at
+                FROM target_breakout_watches WHERE symbol=?
+                AND status IN ({placeholders})""",
+                (symbol, *active),
+            ).fetchall()
+            for (
+                direction, stop, farther_target, lower, upper, timeframe, kind,
+                buffer, status, outside_closes, confirmed_at, last_candle_at,
+            ) in rows:
+                if last_candle_at == candle_at.isoformat():
+                    continue
+                invalid = (
+                    close <= stop or close >= farther_target
+                    if direction == "BUY"
+                    else close >= stop or close <= farther_target
+                )
+                wrong_side = (
+                    close < lower if direction == "BUY" else close > upper
+                )
+                outside = (
+                    close > upper + buffer
+                    if direction == "BUY" else close < lower - buffer
+                )
+                next_status = status
+                next_outside = int(outside_closes or 0)
+                next_confirmed_at = confirmed_at
+                if invalid or status in {"BREAKOUT_CONFIRMED", "READY"} and wrong_side:
+                    next_status = "INVALIDATED"
+                elif status == "READY":
+                    next_status = "READY"
+                elif status == "BREAKOUT_CONFIRMED":
+                    retest = (
+                        low <= upper + buffer and close > upper
+                        if direction == "BUY"
+                        else high >= lower - buffer and close < lower
+                    )
+                    next_status = "READY" if retest else "BREAKOUT_CONFIRMED"
+                else:
+                    next_outside = next_outside + 1 if outside else 0
+                    if next_outside >= 2:
+                        next_status = "BREAKOUT_CONFIRMED"
+                        next_confirmed_at = candle_at.isoformat()
+                    elif next_outside == 1:
+                        next_status = "BREAKOUT_SEEN"
+                    else:
+                        next_status = "WATCHING"
+                connection.execute(
+                    """UPDATE target_breakout_watches SET status=?,
+                    outside_closes=?,breakout_confirmed_at=?,last_candle_at=?,
+                    last_price=?,updated_at=? WHERE symbol=? AND direction=?""",
+                    (
+                        next_status, next_outside, next_confirmed_at,
+                        candle_at.isoformat(), float(close), now.isoformat(),
+                        symbol, direction,
+                    ),
+                )
+            ready = connection.execute(
+                """SELECT direction,zone_lower,zone_upper,zone_timeframe,
+                zone_kind,farther_target_price,minimum_rr,expires_at
+                FROM target_breakout_watches
+                WHERE symbol=? AND status='READY' AND expires_at>=?""",
+                (symbol, now.isoformat()),
+            ).fetchall()
+        return tuple({
+            "direction": row[0], "zone_lower": row[1], "zone_upper": row[2],
+            "zone_timeframe": row[3], "zone_kind": row[4],
+            "farther_target_price": row[5], "minimum_rr": row[6],
+            "expires_at": row[7],
+        } for row in ready)
+
     def record_outcome(self, analysis_id: str, outcome: str, r_multiple: float | None = None) -> None:
         if outcome not in {"WIN", "LOSS", "BREAKEVEN", "INVALIDATED", "SKIPPED"}:
             raise ValueError("Unsupported manual outcome.")
@@ -689,6 +831,24 @@ class AnalysisMemory:
             connection.execute(
                 "CREATE INDEX IF NOT EXISTS rr_retest_watches_status_expires "
                 "ON rr_retest_watches(status,expires_at)"
+            )
+            connection.execute(
+                """CREATE TABLE IF NOT EXISTS target_breakout_watches (
+                symbol TEXT NOT NULL,direction TEXT NOT NULL,created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,expires_at TEXT NOT NULL,
+                confidence INTEGER NOT NULL,current_rr REAL NOT NULL,
+                minimum_rr REAL NOT NULL,reference_price REAL NOT NULL,
+                stop_price REAL NOT NULL,farther_target_price REAL NOT NULL,
+                zone_lower REAL NOT NULL,zone_upper REAL NOT NULL,
+                zone_timeframe TEXT NOT NULL,zone_label TEXT NOT NULL,
+                zone_kind TEXT NOT NULL,breakout_buffer REAL NOT NULL,
+                status TEXT NOT NULL,outside_closes INTEGER NOT NULL DEFAULT 0,
+                breakout_confirmed_at TEXT,last_candle_at TEXT,last_price REAL,
+                PRIMARY KEY(symbol,direction))"""
+            )
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS target_breakout_watches_status_expires "
+                "ON target_breakout_watches(status,expires_at)"
             )
             pipeline_columns = {
                 row[1] for row in connection.execute(
