@@ -61,3 +61,17 @@ Telegram varsayılan olarak kapalıdır. Çıktıyı doğruladıktan sonra `V2_T
 
 Bu değişiklikler günlük sinyal kotası zorlamaz; minimum RR, stop mesafesi,
 fiyat-hareketi çelişkisi ve nihai IG yürütme güvenliği değişmemiştir.
+
+## Hedef kırılımı ve retest izleyicisi
+
+Güçlü ve kesin hizalı bir aday yalnız yakın M5/M15 mikro hedef nedeniyle minimum
+RR altında kalırsa, arkasında değişmemiş minimum RR'yi sağlayan gerçek bir hedef
+bulunması koşuluyla `TARGET_BREAKOUT_WATCH` kaydı açılabilir. Bu kayıt sinyal
+üretmez. Yakın bölgenin ATR tamponu ötesinde iki ardışık tamamlanmış M5 kapanışı
+ve bunlardan sonra ayrı bir M5 retestinin yeni tarafı koruması gerekir.
+
+Doğrulama sonrasında yalnız izlenen tek bölge hedef listesinden çıkarılır ve
+plan baştan hesaplanır. Sıradaki bölge de RR'yi engelliyorsa işlem hâlâ WAIT
+kalır ve gerekirse yeni bölge ayrı ayrı izlenir. H4/D1/W1 bölgesi doğrudan mikro
+izleyiciye alınmaz; manipülasyon rejimi, fiyat hareketi/korelasyon çelişkisi,
+minimum RR, stop, kalite, AI ve son IG yürütme kapıları hiçbir aşamada atlanmaz.
