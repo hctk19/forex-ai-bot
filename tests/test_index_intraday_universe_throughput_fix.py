@@ -84,6 +84,30 @@ def test_index_m5_uses_fresh_persisted_stream_before_historical_rest():
     yahoo.get_completed_candles.assert_not_called()
 
 
+def test_index_persistent_m5_uses_ig_freshness_not_yahoo_freshness():
+    twelve, yahoo, ig = Mock(), Mock(), Mock(configured=True)
+    router = HybridMarketDataProvider(twelve, yahoo, ig)
+    router._effective_sources[("NAS100", Timeframe.M5)] = "ig_persistent"
+    ig.freshness_metadata.return_value = {
+        "authoritative_data_fresh": True,
+        "data_fresh": True,
+        "market_open": True,
+        "freshness_reason": "FRESH",
+    }
+
+    metadata = router.freshness_metadata(
+        "NAS100", Timeframe.M5, 260, freshness_limit_seconds=900,
+    )
+
+    assert metadata["authoritative_data_fresh"] is True
+    assert metadata["market_open"] is True
+    assert metadata["effective_provider"] == "ig_persistent"
+    ig.freshness_metadata.assert_called_once_with(
+        "NAS100", Timeframe.M5, 260, freshness_limit_seconds=900,
+    )
+    yahoo.freshness_metadata.assert_not_called()
+
+
 def test_index_m15_uses_resampled_persisted_stream_before_historical_rest():
     twelve, yahoo, ig = Mock(), Mock(), Mock(configured=True)
     expected = _candles(260, Timeframe.M15)
