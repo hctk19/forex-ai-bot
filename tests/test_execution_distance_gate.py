@@ -173,20 +173,21 @@ def test_gbpaud_6_9_pip_0_70_atr_is_wait_before_ai_or_telegram():
     assert pipeline["telegram_attempted"] == 0
 
 
-def test_fx_10_pip_0_90_atr_passes_distance_gate():
+def test_fx_10_pip_0_90_atr_blocks_at_shared_strict_floor():
     idea, validation = _plan(
         "GBP/AUD", reference=1.9150, stop_distance=.0010,
         stop_atr=.90, tp1_atr=1.80,
     )
     assessment = _assess("GBP/AUD", idea, validation)
-    assert assessment.passed is True
+    assert assessment.passed is False
+    assert "1.00 ATR" in assessment.reason
     assert assessment.stop_distance_units == pytest.approx(10.0)
 
 
 def test_jpy_pair_uses_point_zero_one_pip_conversion():
     idea, validation = _plan(
         "USD/JPY", reference=150.0, stop_distance=.10,
-        stop_atr=.90, tp1_atr=1.80,
+        stop_atr=1.00, tp1_atr=1.80,
     )
     assessment = _assess("USD/JPY", idea, validation)
     assert assessment.passed is True
@@ -230,7 +231,7 @@ def test_tp1_above_one_atr_and_valid_rr_passes_distance_gate():
 def test_real_spread_requires_three_times_stop_clearance():
     idea, validation = _plan(
         "GBP/AUD", reference=1.9150, stop_distance=.0010,
-        stop_atr=.90, tp1_atr=1.80,
+        stop_atr=1.00, tp1_atr=1.80,
     )
     assessment = _assess("GBP/AUD", idea, validation, spread=.0004)
     assert assessment.passed is False
@@ -283,7 +284,7 @@ def test_explicitly_closed_market_is_blocked_before_trade_plan():
 def test_quality_block_has_passed_every_prior_real_funnel_gate():
     idea, validation = _plan(
         "GBP/AUD", reference=1.9150, stop_distance=.0010,
-        stop_atr=.90, tp1_atr=1.80,
+        stop_atr=1.00, tp1_atr=1.80,
     )
     with patch("market_analyst.decision.build_trade_plan", return_value=(idea, validation)), \
          patch("market_analyst.decision.classify_setup_quality", return_value=SetupQuality.B):

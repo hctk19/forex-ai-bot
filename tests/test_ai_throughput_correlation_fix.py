@@ -265,9 +265,9 @@ def test_delivery_telemetry_normal_for_no_candidates_or_clean_success(tmp_path):
 def test_1200_randomized_default_trade_plan_outputs_match_authorized_baseline():
     source = Path(__file__).parents[1] / "market_analyst" / "trade_plan.py"
     assert hashlib.sha256(source.read_bytes()).hexdigest() == (
-        # Updated after the separately regression-tested target-breakout
-        # watch plan was added to invalid low-RR validations.
-        "e934be2ec11e5ab629a628280f682854280ff2d52acea037304d51f8471cdee6"
+        # Updated after FX planning and final strict safety were aligned on
+        # the same 1.00 ATR stop floor; RR remains recomputed, never relaxed.
+        "a45d05d2d5c152369a5138fa85b87e7a5a7e2e46bcd9c8dc77b055ada9fdafb9"
     )
     rng = random.Random(20260821)
     digest = hashlib.sha256()

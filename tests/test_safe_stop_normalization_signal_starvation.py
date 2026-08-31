@@ -46,9 +46,9 @@ def test_gbpjpy_log_candidate_widens_stop_and_preserves_real_rr(caplog):
         )
 
     assert idea is not None and validation.is_valid
-    assert validation.stop_distance == pytest.approx(setup_atr * 0.80)
-    assert validation.stop_atr_multiple == pytest.approx(0.80)
-    assert validation.tp_rr_values[0] == pytest.approx(2.3475173942517844, rel=1e-6)
+    assert validation.stop_distance == pytest.approx(setup_atr)
+    assert validation.stop_atr_multiple == pytest.approx(1.00)
+    assert validation.tp_rr_values[0] == pytest.approx(1.8780139154014276, rel=1e-6)
     distance = assess_execution_distance(
         "GBP/JPY", get_asset_profile("GBP/JPY"), idea, validation,
         spread=None,
@@ -82,8 +82,9 @@ def test_gbpcad_log_candidate_stays_blocked_when_widened_stop_breaks_rr(caplog):
     assert idea is None
     assert validation.is_valid is False
     assert validation.problems == (LOW_RR_REASON,)
-    assert validation.stop_distance == pytest.approx(0.0008)
-    assert validation.tp_rr_values[0] == pytest.approx(1.271287245409869, rel=1e-6)
+    assert validation.stop_distance == pytest.approx(setup_atr)
+    assert validation.stop_atr_multiple == pytest.approx(1.0)
+    assert validation.tp_rr_values[0] == pytest.approx(1.162127193561622, rel=1e-6)
     assert "EXECUTION_SAFE_STOP_NORMALIZATION" in caplog.text
 
 
@@ -101,3 +102,34 @@ def test_safe_stop_normalization_never_changes_non_fx_plan():
     assert idea is not None and validation.is_valid
     assert idea.invalidation == pytest.approx(20_030)
     assert validation.stop_distance == pytest.approx(30)
+
+
+def test_eursek_production_candidate_is_normalized_to_strict_safety_floor(caplog):
+    """The 2026-08-31 A+ candidate must not die at the final safety gate."""
+    reference = 11.13634967803955
+    setup_atr = 0.006112044755663292
+    stop_zone = _zone(
+        Timeframe.M15, "support", 11.131469617571149,
+        11.132930864606585, "Kırılmış pivot retest desteği",
+    )
+    target_zone = _zone(
+        Timeframe.H1, "resistance", 11.146402515683855,
+        11.150478206362044, "Pivot direnç",
+    )
+
+    with caplog.at_level(logging.INFO):
+        idea, validation = build_trade_plan(
+            direction=TrendDirection.BULLISH,
+            reference_price=reference,
+            reference_price_source="M5 kapanmış mum",
+            entry_zones=(stop_zone,), target_zones=(target_zone,),
+            setup_atr=setup_atr, minimum_rr=1.5,
+            audit_symbol="EUR/SEK",
+        )
+
+    assert idea is not None and validation.is_valid
+    assert validation.stop_distance == pytest.approx(setup_atr)
+    assert validation.stop_atr_multiple == pytest.approx(1.0)
+    assert validation.tp_rr_values[0] == pytest.approx(1.644758513096512, rel=1e-9)
+    assert validation.tp_rr_values[0] >= validation.minimum_rr
+    assert "EXECUTION_SAFE_STOP_NORMALIZATION" in caplog.text
