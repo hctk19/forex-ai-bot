@@ -25,7 +25,8 @@ from .market_data import (
 from .memory import AnalysisMemory
 from .models import (
     AnalysisReason, Decision, SetupQuality, Timeframe, TradeAIVerdict,
-    TradeWebBias, TradeWebResearchStatus, WaitSeverity,
+    TradeIdea, TradePlanValidation, TradeTarget, TradeWebBias,
+    TradeWebResearchStatus, WaitSeverity,
 )
 from .multi_timeframe import TrendDirection
 from .news_macro import (
@@ -81,6 +82,7 @@ _TELEGRAM_DELIVERY_META: dict[str, object] = {
 
 def main() -> None:
     _configure_logging()
+    _configure_default_state_dir()
     _log_runtime_instance()
     interval = int(os.getenv("SCAN_INTERVAL_SEC", "300"))
     once = os.getenv("RUN_ONCE", "false").lower() == "true"
@@ -115,6 +117,25 @@ def _state_database_path() -> Path:
     if not state_dir.is_absolute():
         state_dir = project_root / state_dir
     return state_dir.resolve() / "market_analyst.db"
+
+
+def _configure_default_state_dir() -> None:
+    """Use Render's conventional persistent mount when it is available."""
+    if os.getenv("V2_STATE_DIR", "").strip():
+        return
+    render_disk = Path("/var/data")
+    if render_disk.is_dir() and os.access(render_disk, os.W_OK):
+        os.environ["V2_STATE_DIR"] = str(render_disk)
+        os.environ.setdefault("V2_PERSISTENT_STORAGE", "true")
+        LOG.info(
+            "PERSISTENT_STATE_AUTO_CONFIGURED | state_dir=%s | source=RENDER_DISK",
+            render_disk,
+        )
+    else:
+        LOG.warning(
+            "PERSISTENT_STATE_UNAVAILABLE | state_dir=%s | action=SET_V2_STATE_DIR_TO_PERSISTENT_DISK",
+            render_disk,
+        )
 
 
 def _log_persistence_status(memory: AnalysisMemory, database_path: Path) -> None:
@@ -525,6 +546,9 @@ def _scan_once_impl(
                     pass
             if analysis_started is not None:
                 analysis_seconds += time.monotonic() - analysis_started
+    _apply_forced_daily_signal_quota(
+        pending_analyses, memory=memory, now=scan_started_at,
+    )
     signal_pipeline = _finalize_pending_analyses(
         pending_analyses, reviewer=reviewer, researcher=researcher,
         ai_required=ai_required, web_required=web_required,
@@ -921,6 +945,225 @@ def _select_ai_review_candidate(candidates):
         return (-quality, soft_risk_count, -analysis.confidence, -actual_rr, analysis.asset)
 
     return sorted(candidates, key=selection_key)[0]
+
+
+def _apply_forced_daily_signal_quota(pending, *, memory, now: datetime) -> int:
+    """Promote one strong low-RR near miss while the daily target is short.
+
+    This path cannot invent a direction, bypass stale/closed execution, use a
+    manipulation/unknown regime, move the structural stop, or lower configured
+    RR.  It may ignore one nearby M5/M15 barrier and use the already-calculated
+    farther real target.  Final AI and live IG checks still run afterwards.
+    """
+    if os.getenv("FORCED_DAILY_SIGNAL_QUOTA_ENABLED", "true").lower() != "true":
+        return 0
+    try:
+        target = max(0, int(os.getenv("FORCED_DAILY_SIGNAL_TARGET", "5")))
+        daily_count = int(memory.daily_signal_count(
+            now,
+            timezone_offset_hours=int(os.getenv("SIGNAL_DAY_TIMEZONE_OFFSET_HOURS", "3")),
+        ))
+        minimum_confidence = max(
+            55, min(100, int(os.getenv("FORCED_QUOTA_MIN_CONFIDENCE", "62"))),
+        )
+        maximum_opposing = max(
+            0, min(100, int(os.getenv("FORCED_QUOTA_MAX_OPPOSING_WEIGHT", "25"))),
+        )
+        per_scan = max(1, int(os.getenv("FORCED_QUOTA_PROMOTIONS_PER_SCAN", "1")))
+        recent_rejections = memory.recent_ai_rejected_symbols(
+            now,
+            lookback_minutes=int(os.getenv("FORCED_QUOTA_AI_REJECT_COOLDOWN_MINUTES", "90")),
+        )
+    except (TypeError, ValueError):
+        LOG.error("FORCED_QUOTA_CONFIG_INVALID | action=DISABLED_FOR_SCAN")
+        return 0
+    deficit = max(0, target - daily_count)
+    if deficit == 0:
+        LOG.info(
+            "FORCED_QUOTA_STATUS | target=%s | daily_signals=%s | deficit=0 | result=SATISFIED",
+            target, daily_count,
+        )
+        return 0
+
+    eligible = []
+    for item in pending:
+        analysis = item["analysis"]
+        diagnostic = item.get("diagnostic") or {}
+        direction = item.get("raw_direction")
+        context = analysis.review_context if isinstance(analysis.review_context, dict) else {}
+        audit = item.get("gate_audit") or context.get("decision_gate_audit") or {}
+        validation = analysis.trade_plan_validation
+        watch = getattr(validation, "target_breakout_watch", None)
+        if analysis.asset in recent_rejections:
+            continue
+        if direction not in {"BUY", "SELL"}:
+            continue
+        if diagnostic.get("blocked_at") != "MIN_RR":
+            continue
+        if diagnostic.get("market_open") is not True or diagnostic.get("data_fresh") is not True:
+            continue
+        if context.get("trend_path") != "STRICT":
+            continue
+        if context.get("confirmation_tier") not in {
+            "NORMAL_CONFIRMATION", "STRONG_CONFIRMATION",
+        }:
+            continue
+        if context.get("regime_gate_actual") in {"manipulation", "unknown", "news_driven"}:
+            continue
+        if context.get("price_action_contradiction") is True:
+            continue
+        try:
+            opposing = int(context.get("trend_opposing_weight", 100))
+            contradictions = int(context.get("confirmation_contradictions", 99))
+            current_rr = float(validation.tp_rr_values[0])
+            farther_rr = float(watch.farther_target_rr)
+        except (AttributeError, IndexError, TypeError, ValueError):
+            continue
+        if analysis.confidence < minimum_confidence or opposing > maximum_opposing:
+            continue
+        if contradictions > 1 or farther_rr < float(validation.minimum_rr):
+            continue
+        required_passes = (
+            "volatility", "execution", "trend", "structure",
+            "price_action", "correlation", "stop", "targets",
+        )
+        if not isinstance(audit, dict) or any(audit.get(gate) != "PASS" for gate in required_passes):
+            continue
+        tier_score = 2 if context.get("confirmation_tier") == "STRONG_CONFIRMATION" else 1
+        eligible.append((
+            -tier_score, -analysis.confidence, opposing, -farther_rr,
+            -current_rr, analysis.asset, item,
+        ))
+
+    promoted = 0
+    for *_, item in sorted(eligible)[:min(deficit, per_scan)]:
+        original = item["analysis"]
+        validation = original.trade_plan_validation
+        watch = validation.target_breakout_watch
+        direction = item["raw_direction"]
+        side = 1.0 if direction == "BUY" else -1.0
+        reference = float(validation.reference_price)
+        stop_distance = float(validation.stop_distance)
+        stop_price = reference - side * stop_distance
+        target_price = float(watch.farther_target_price)
+        farther_rr = abs(target_price - reference) / stop_distance
+        entry_padding = max(0.0, float(validation.setup_atr)) * 0.05
+        target_detail = TradeTarget(
+            target_price=target_price,
+            rr=farther_rr,
+            distance=abs(target_price - reference),
+            atr_multiple=(
+                abs(target_price - reference) / validation.setup_atr
+                if validation.setup_atr > 0 else 0.0
+            ),
+            source_zone=f"Kota uzak hedefi; yakın {watch.zone_timeframe.value} {watch.zone_label} aşılacak",
+            rationale="Günlük minimum sinyal kotası için mevcut uzak gerçek yapısal hedef.",
+        )
+        idea = TradeIdea(
+            entry_low=max(1e-12, reference - entry_padding),
+            entry_high=reference + entry_padding,
+            invalidation=stop_price,
+            targets=(target_price,),
+            risk_note=(
+                "ZORUNLU KOTA SİNYALİ: Yakın karşıt bölge kırılım teyidi beklenmeden "
+                "uzak yapısal hedef kullanıldı; normal sinyalden daha yüksek risklidir."
+            ),
+            target_rationales=(target_detail.rationale,),
+            reference_price=reference,
+            reference_price_source=validation.reference_price_source,
+            setup_atr=validation.setup_atr,
+            target_details=(target_detail,),
+        )
+        quota_validation = TradePlanValidation(
+            is_valid=True,
+            reference_price=reference,
+            reference_price_source=validation.reference_price_source,
+            setup_atr=validation.setup_atr,
+            stop_distance=stop_distance,
+            stop_atr_multiple=validation.stop_atr_multiple,
+            stop_percent=validation.stop_percent,
+            minimum_rr=validation.minimum_rr,
+            tp_rr_values=(farther_rr,),
+            problems=(),
+            notes=tuple(validation.notes) + (
+                "FORCED_DAILY_QUOTA: Yakın karşıt bölge atlanarak mevcut uzak gerçek hedef seçildi.",
+            ),
+            target_breakout_watch=watch,
+        )
+        context = dict(original.review_context)
+        tier = str(context.get("confirmation_tier"))
+        context.update({
+            "forced_daily_quota": True,
+            "forced_quota_target": target,
+            "forced_quota_daily_count_before": daily_count,
+            "forced_quota_bypassed_zone": {
+                "timeframe": watch.zone_timeframe.value,
+                "label": watch.zone_label,
+                "lower": watch.zone_lower,
+                "upper": watch.zone_upper,
+            },
+            "forced_quota_farther_rr": farther_rr,
+        })
+        promoted_analysis = replace(
+            original,
+            decision=Decision.BUY if direction == "BUY" else Decision.SELL,
+            summary=(
+                f"{direction}: günlük minimum sinyal kotası için en güçlü düşük-RR yakın kaçan "
+                "aday, uzak gerçek hedef ve değişmeyen yapısal stop ile yükseltildi."
+            ),
+            trade_idea=idea,
+            trade_plan_validation=quota_validation,
+            setup_quality=(
+                SetupQuality.A_PLUS if tier == "STRONG_CONFIRMATION" else SetupQuality.A
+            ),
+            wait_severity=None,
+            waiting_conditions=(),
+            invalidation_conditions=(
+                "Fiyat yapısal stop seviyesinin ötesinde kapanırsa plan geçersizdir.",
+                "Yakın karşıt bölge reddi güçlenirse manuel giriş yapılmamalıdır.",
+            ),
+            review_context=context,
+        )
+        safety = assess_signal_safety(promoted_analysis)
+        if safety.hard_blockers:
+            LOG.info(
+                "FORCED_QUOTA_PROMOTION | symbol=%s | direction=%s | result=BLOCK | blockers=%s",
+                original.asset, direction,
+                ",".join(value.split(":", 1)[0] for value in safety.hard_blockers),
+            )
+            continue
+        context = dict(promoted_analysis.review_context)
+        context["signal_safety"] = {
+            "passed": safety.passed,
+            "blockers": tuple(safety.blockers),
+            "hard_blockers": tuple(safety.hard_blockers),
+            "soft_flags": tuple(safety.soft_flags),
+            "requires_ai_review": True,
+            "warnings": tuple(safety.warnings),
+            "metrics": dict(safety.metrics),
+        }
+        promoted_analysis = replace(promoted_analysis, review_context=context)
+        item["analysis"] = promoted_analysis
+        item["gate_audit"] = {
+            **dict(item.get("gate_audit") or {}),
+            "min_rr": "QUOTA_FAR_TARGET_PASS",
+            "quality": "PASS",
+        }
+        promoted += 1
+        LOG.warning(
+            "FORCED_QUOTA_PROMOTION | symbol=%s | direction=%s | result=PROMOTED | "
+            "daily_signals=%s | target=%s | confidence=%s | quality=%s | "
+            "farther_rr=%.2f | bypassed_zone=%s:%s | ai_review=REQUIRED | live_execution=REQUIRED",
+            original.asset, direction, daily_count, target,
+            promoted_analysis.confidence, promoted_analysis.setup_quality.value,
+            farther_rr, watch.zone_timeframe.value, watch.zone_label,
+        )
+    LOG.info(
+        "FORCED_QUOTA_STATUS | target=%s | daily_signals=%s | deficit=%s | "
+        "eligible=%s | promoted=%s",
+        target, daily_count, deficit, len(eligible), promoted,
+    )
+    return promoted
 
 
 def _analysis_gate_audit(analysis, first_blocker: str | None) -> dict[str, str]:
@@ -1925,7 +2168,12 @@ def _register_rr_retest_watch(
     context = analysis.review_context if isinstance(analysis.review_context, dict) else {}
     if context.get("trend_path") != "STRICT":
         return False
-    if context.get("confirmation_tier") != "STRONG_CONFIRMATION":
+    allowed_confirmations = {"STRONG_CONFIRMATION"}
+    if os.getenv(
+        "TARGET_BREAKOUT_WATCH_ALLOW_NORMAL_CONFIRMATION", "true",
+    ).lower() == "true":
+        allowed_confirmations.add("NORMAL_CONFIRMATION")
+    if context.get("confirmation_tier") not in allowed_confirmations:
         return False
     try:
         minimum_confidence = int(os.getenv("RR_RETEST_WATCH_MIN_CONFIDENCE", "68"))
@@ -2025,7 +2273,12 @@ def _register_target_breakout_watch(
         return False
     if context.get("trend_path") != "STRICT":
         return False
-    if context.get("confirmation_tier") != "STRONG_CONFIRMATION":
+    allowed_confirmations = {"STRONG_CONFIRMATION"}
+    if os.getenv(
+        "TARGET_BREAKOUT_WATCH_ALLOW_NORMAL_CONFIRMATION", "true",
+    ).lower() == "true":
+        allowed_confirmations.add("NORMAL_CONFIRMATION")
+    if context.get("confirmation_tier") not in allowed_confirmations:
         return False
     if context.get("price_action_contradiction") is True:
         return False
@@ -2038,7 +2291,7 @@ def _register_target_breakout_watch(
             "TARGET_BREAKOUT_WATCH_MIN_CONFIDENCE", "65",
         ))
         maximum_opposing = int(os.getenv(
-            "TARGET_BREAKOUT_WATCH_MAX_OPPOSING_WEIGHT", "5",
+            "TARGET_BREAKOUT_WATCH_MAX_OPPOSING_WEIGHT", "25",
         ))
         opposing_weight = int(context.get("trend_opposing_weight", 100))
         reference = float(validation.reference_price)

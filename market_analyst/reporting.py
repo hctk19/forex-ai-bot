@@ -121,6 +121,12 @@ def _render_actionable_analysis(
         f"{stop_distance / unit_size:.1f} {unit} | {stop_atr:.2f} ATR",
         "",
     ]
+    if context.get("forced_daily_quota") is True:
+        lines[3:3] = [
+            "⚠️ ZORUNLU GÜNLÜK KOTA SİNYALİ",
+            "Yakın karşıt bölge teyidi beklenmeden uzak hedef kullanıldı. Normal A/A+ sinyalden daha yüksek risklidir; lotu düşük tut.",
+            "",
+        ]
     if manual_m5:
         quote_age = live.get("quote_age_seconds")
         lines.extend([

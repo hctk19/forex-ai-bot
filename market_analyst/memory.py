@@ -36,6 +36,36 @@ class AnalysisMemory:
             ).fetchone()[0]
         return {"signals_count": int(signals), "realized_count": int(realized)}
 
+    def daily_signal_count(
+        self, now: datetime, *, timezone_offset_hours: int = 3,
+    ) -> int:
+        """Count BUY/SELL analyses since local midnight for quota pacing."""
+        offset = timedelta(hours=max(-12, min(14, timezone_offset_hours)))
+        local_now = now.astimezone(UTC) + offset
+        local_midnight = local_now.replace(hour=0, minute=0, second=0, microsecond=0)
+        since_utc = local_midnight - offset
+        with closing(sqlite3.connect(self.database_path)) as connection:
+            value = connection.execute(
+                """SELECT COUNT(*) FROM analyses
+                WHERE decision IN ('BUY','SELL') AND created_at>=?
+                AND (telegram_attempted=0 OR telegram_sent=1)""",
+                (since_utc.isoformat(),),
+            ).fetchone()[0]
+        return int(value)
+
+    def recent_ai_rejected_symbols(
+        self, now: datetime, *, lookback_minutes: int = 90,
+    ) -> set[str]:
+        """Avoid selecting the same cached AI rejection every scan."""
+        since = now.astimezone(UTC) - timedelta(minutes=max(5, lookback_minutes))
+        with closing(sqlite3.connect(self.database_path)) as connection:
+            rows = connection.execute(
+                """SELECT DISTINCT symbol FROM trade_ai_reviews
+                WHERE created_at>=? AND ai_verdict='REJECT'""",
+                (since.isoformat(),),
+            ).fetchall()
+        return {str(row[0]) for row in rows}
+
     def record(self, analysis: MarketAnalysis) -> str:
         analysis_id = str(uuid4())
         with closing(sqlite3.connect(self.database_path)) as connection, connection:
