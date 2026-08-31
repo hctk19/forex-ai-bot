@@ -3,18 +3,45 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from math import isfinite
+from math import isclose, isfinite
+import os
 
 from .assets import AssetClass, AssetProfile, get_asset_profile
 from .models import TradeIdea, TradePlanValidation
 
 
 MINIMUM_FX_STOP_PIPS = 8.0
-MINIMUM_FX_STOP_ATR = 0.80
+# Keep the post-plan execution gate aligned with the final strict-safety gate.
+# A lower planning floor can create a valid A/A+ plan that is guaranteed to be
+# rejected a few milliseconds later as STOP_TOO_TIGHT.
+MINIMUM_FX_STOP_ATR = 1.00
 MINIMUM_TP1_ATR = 1.00
 MINIMUM_INDEX_TP1_ATR = 0.90
 MINIMUM_STOP_SPREAD_MULTIPLE = 3.0
 EXECUTION_DISTANCE_CODE = "EXECUTION_DISTANCE"
+
+
+def minimum_fx_stop_atr() -> float:
+    """Return the effective FX stop floor shared by planning and safety.
+
+    The strict-safety environment setting may raise the floor, but it cannot
+    lower the manual-execution baseline defined in this module.
+    """
+    raw = os.getenv("STRICT_MIN_STOP_ATR_FOREX", str(MINIMUM_FX_STOP_ATR))
+    try:
+        configured = float(raw)
+    except (TypeError, ValueError):
+        configured = MINIMUM_FX_STOP_ATR
+    if not isfinite(configured) or configured <= 0:
+        configured = MINIMUM_FX_STOP_ATR
+    return max(MINIMUM_FX_STOP_ATR, configured)
+
+
+def stop_atr_below_floor(actual: float, minimum: float) -> bool:
+    """Compare ATR floors without rejecting an exactly normalized float."""
+    return actual < minimum and not isclose(
+        actual, minimum, rel_tol=1e-9, abs_tol=1e-12,
+    )
 
 
 @dataclass(frozen=True)
@@ -53,15 +80,16 @@ def assess_execution_distance(
     )
     failures: list[str] = []
 
+    minimum_stop_atr = minimum_fx_stop_atr()
     if profile.asset_class == AssetClass.FOREX and (
         stop_units < MINIMUM_FX_STOP_PIPS
-        or validation.stop_atr_multiple < MINIMUM_FX_STOP_ATR
+        or stop_atr_below_floor(validation.stop_atr_multiple, minimum_stop_atr)
     ):
         failures.append(
             f"Yapısal stop yalnızca {stop_units:.1f} pip / "
             f"{validation.stop_atr_multiple:.2f} ATR uzaklıkta; manuel intraday execution "
             f"için gerekli minimum {MINIMUM_FX_STOP_PIPS:.1f} pip / "
-            f"{MINIMUM_FX_STOP_ATR:.2f} ATR hareket payını sağlamıyor."
+            f"{minimum_stop_atr:.2f} ATR hareket payını sağlamıyor."
         )
 
     spread_multiple = None

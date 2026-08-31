@@ -9,9 +9,9 @@ from typing import Mapping, Sequence
 
 from .assets import AssetClass, get_asset_profile
 from .execution_distance import (
-    MINIMUM_FX_STOP_ATR,
     MINIMUM_FX_STOP_PIPS,
     instrument_distance_unit,
+    minimum_fx_stop_atr,
 )
 from .models import (
     PriceZone, TargetBreakoutWatchPlan, Timeframe, TradeIdea,
@@ -316,7 +316,7 @@ def _normalize_safe_fx_stop(
     unit_size, unit = instrument_distance_unit(audit_symbol, profile)
     required_distance = max(
         MINIMUM_FX_STOP_PIPS * unit_size,
-        MINIMUM_FX_STOP_ATR * setup_atr,
+        minimum_fx_stop_atr() * setup_atr,
     )
     original_distance = abs(reference_price - structural_stop)
     if original_distance + max(1e-12, reference_price * 1e-12) >= required_distance:

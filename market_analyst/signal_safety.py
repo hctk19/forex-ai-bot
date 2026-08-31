@@ -15,6 +15,7 @@ from typing import Mapping, Sequence
 
 from .assets import AssetClass, get_asset_profile
 from .decision import ExecutionQuality
+from .execution_distance import minimum_fx_stop_atr, stop_atr_below_floor
 from .models import Decision, MarketAnalysis, MarketRegime, SetupQuality
 
 
@@ -186,7 +187,7 @@ def assess_signal_safety(analysis: MarketAnalysis) -> SignalSafetyAssessment:
         )
     if stop_atr is None:
         hard_blockers.append("STOP_EVIDENCE_UNAVAILABLE: stop/ATR oranı mevcut değil.")
-    elif stop_atr < minimum_stop_atr:
+    elif stop_atr_below_floor(stop_atr, minimum_stop_atr):
         hard_blockers.append(
             f"STOP_TOO_TIGHT: stop {stop_atr:.2f} ATR; {profile.asset_class.value} sıkı mod minimumu {minimum_stop_atr:.2f} ATR."
         )
@@ -421,6 +422,8 @@ def _minimum_stop_atr(asset_class: AssetClass) -> float:
         AssetClass.ENERGY: 1.10,
         AssetClass.CRYPTO: 1.20,
     }
+    if asset_class == AssetClass.FOREX:
+        return minimum_fx_stop_atr()
     name = f"STRICT_MIN_STOP_ATR_{asset_class.value.upper()}"
     return _env_float(name, defaults[asset_class])
 
