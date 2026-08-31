@@ -948,17 +948,26 @@ def _select_ai_review_candidate(candidates):
 
 
 def _apply_forced_daily_signal_quota(pending, *, memory, now: datetime) -> int:
-    """Promote one strong low-RR near miss while the daily target is short.
+    """Promote strong low-RR near misses until the configured daily band target.
 
     This path cannot invent a direction, bypass stale/closed execution, use a
     manipulation/unknown regime, move the structural stop, or lower configured
-    RR.  It may ignore one nearby M5/M15 barrier and use the already-calculated
-    farther real target.  Final AI and live IG checks still run afterwards.
+    RR without explicitly marking the controlled relaxation. It may ignore one
+    nearby barrier and use an already-calculated farther real target. For an
+    otherwise strict setup it may also use the selected real target down to the
+    configured quota RR floor. Final AI and live IG checks still run afterwards.
     """
     if os.getenv("FORCED_DAILY_SIGNAL_QUOTA_ENABLED", "true").lower() != "true":
         return 0
     try:
-        target = max(0, int(os.getenv("FORCED_DAILY_SIGNAL_TARGET", "5")))
+        daily_minimum = max(0, int(os.getenv("FORCED_DAILY_SIGNAL_MINIMUM", "5")))
+        daily_maximum = max(
+            daily_minimum, int(os.getenv("FORCED_DAILY_SIGNAL_MAXIMUM", "10")),
+        )
+        # The old release documented TARGET=5, which must not silently keep a
+        # newly upgraded deployment capped at five. The band maximum is now the
+        # pacing target; FORCED_DAILY_SIGNAL_TARGET is intentionally deprecated.
+        target = daily_maximum
         daily_count = int(memory.daily_signal_count(
             now,
             timezone_offset_hours=int(os.getenv("SIGNAL_DAY_TIMEZONE_OFFSET_HOURS", "3")),
@@ -970,6 +979,9 @@ def _apply_forced_daily_signal_quota(pending, *, memory, now: datetime) -> int:
             0, min(100, int(os.getenv("FORCED_QUOTA_MAX_OPPOSING_WEIGHT", "25"))),
         )
         per_scan = max(1, int(os.getenv("FORCED_QUOTA_PROMOTIONS_PER_SCAN", "1")))
+        quota_rr_floor = max(
+            1.0, float(os.getenv("FORCED_QUOTA_MIN_REAL_RR", "1.25")),
+        )
         recent_rejections = memory.recent_ai_rejected_symbols(
             now,
             lookback_minutes=int(os.getenv("FORCED_QUOTA_AI_REJECT_COOLDOWN_MINUTES", "90")),
@@ -978,14 +990,23 @@ def _apply_forced_daily_signal_quota(pending, *, memory, now: datetime) -> int:
         LOG.error("FORCED_QUOTA_CONFIG_INVALID | action=DISABLED_FOR_SCAN")
         return 0
     deficit = max(0, target - daily_count)
+    if daily_count >= daily_maximum:
+        LOG.info(
+            "FORCED_QUOTA_STATUS | band=%s-%s | target=%s | daily_signals=%s | "
+            "deficit=0 | result=DAILY_MAXIMUM_REACHED",
+            daily_minimum, daily_maximum, target, daily_count,
+        )
+        return 0
     if deficit == 0:
         LOG.info(
-            "FORCED_QUOTA_STATUS | target=%s | daily_signals=%s | deficit=0 | result=SATISFIED",
-            target, daily_count,
+            "FORCED_QUOTA_STATUS | band=%s-%s | target=%s | daily_signals=%s | "
+            "deficit=0 | result=TARGET_REACHED",
+            daily_minimum, daily_maximum, target, daily_count,
         )
         return 0
 
     eligible = []
+    rejected = Counter()
     for item in pending:
         analysis = item["analysis"]
         diagnostic = item.get("diagnostic") or {}
@@ -995,48 +1016,76 @@ def _apply_forced_daily_signal_quota(pending, *, memory, now: datetime) -> int:
         validation = analysis.trade_plan_validation
         watch = getattr(validation, "target_breakout_watch", None)
         if analysis.asset in recent_rejections:
+            rejected["RECENT_AI_REJECTION"] += 1
             continue
         if direction not in {"BUY", "SELL"}:
+            rejected["NO_DIRECTION"] += 1
             continue
         if diagnostic.get("blocked_at") != "MIN_RR":
+            rejected["NOT_MIN_RR"] += 1
             continue
-        if diagnostic.get("market_open") is not True or diagnostic.get("data_fresh") is not True:
+        if not _quota_truthy(diagnostic.get("market_open")):
+            rejected["MARKET_CLOSED"] += 1
+            continue
+        if not _quota_truthy(diagnostic.get("data_fresh")):
+            rejected["STALE_DATA"] += 1
             continue
         if context.get("trend_path") != "STRICT":
+            rejected["TREND_NOT_STRICT"] += 1
             continue
         if context.get("confirmation_tier") not in {
             "NORMAL_CONFIRMATION", "STRONG_CONFIRMATION",
         }:
+            rejected["CONFIRMATION_WEAK"] += 1
             continue
         if context.get("regime_gate_actual") in {"manipulation", "unknown", "news_driven"}:
+            rejected["UNSAFE_REGIME"] += 1
             continue
         if context.get("price_action_contradiction") is True:
+            rejected["PRICE_ACTION_CONTRADICTION"] += 1
             continue
         try:
             opposing = int(context.get("trend_opposing_weight", 100))
             contradictions = int(context.get("confirmation_contradictions", 99))
             current_rr = float(validation.tp_rr_values[0])
-            farther_rr = float(watch.farther_target_rr)
         except (AttributeError, IndexError, TypeError, ValueError):
+            rejected["INVALID_PLAN_METRICS"] += 1
+            continue
+        farther_rr = None
+        if watch is not None:
+            try:
+                farther_rr = float(watch.farther_target_rr)
+            except (AttributeError, TypeError, ValueError):
+                farther_rr = None
+        use_farther_target = (
+            farther_rr is not None and farther_rr >= float(validation.minimum_rr)
+        )
+        use_relaxed_real_target = current_rr >= quota_rr_floor
+        if not use_farther_target and not use_relaxed_real_target:
+            rejected["NO_REAL_TARGET_ABOVE_QUOTA_RR"] += 1
             continue
         if analysis.confidence < minimum_confidence or opposing > maximum_opposing:
+            rejected["CONFIDENCE_OR_OPPOSITION"] += 1
             continue
-        if contradictions > 1 or farther_rr < float(validation.minimum_rr):
+        if contradictions > 1:
+            rejected["TOO_MANY_CONTRADICTIONS"] += 1
             continue
         required_passes = (
             "volatility", "execution", "trend", "structure",
             "price_action", "correlation", "stop", "targets",
         )
         if not isinstance(audit, dict) or any(audit.get(gate) != "PASS" for gate in required_passes):
+            rejected["PRIOR_GATE_NOT_PASS"] += 1
             continue
         tier_score = 2 if context.get("confirmation_tier") == "STRONG_CONFIRMATION" else 1
         eligible.append((
-            -tier_score, -analysis.confidence, opposing, -farther_rr,
-            -current_rr, analysis.asset, item,
+            -tier_score, -analysis.confidence, opposing,
+            -(farther_rr if use_farther_target else current_rr),
+            -current_rr, analysis.asset, use_farther_target, item,
         ))
 
     promoted = 0
-    for *_, item in sorted(eligible)[:min(deficit, per_scan)]:
+    for *_, use_farther_target, item in sorted(eligible)[:min(deficit, per_scan)]:
         original = item["analysis"]
         validation = original.trade_plan_validation
         watch = validation.target_breakout_watch
@@ -1045,7 +1094,12 @@ def _apply_forced_daily_signal_quota(pending, *, memory, now: datetime) -> int:
         reference = float(validation.reference_price)
         stop_distance = float(validation.stop_distance)
         stop_price = reference - side * stop_distance
-        target_price = float(watch.farther_target_price)
+        current_rr = float(validation.tp_rr_values[0])
+        target_price = (
+            float(watch.farther_target_price)
+            if use_farther_target
+            else reference + side * current_rr * stop_distance
+        )
         farther_rr = abs(target_price - reference) / stop_distance
         entry_padding = max(0.0, float(validation.setup_atr)) * 0.05
         target_detail = TradeTarget(
@@ -1056,8 +1110,16 @@ def _apply_forced_daily_signal_quota(pending, *, memory, now: datetime) -> int:
                 abs(target_price - reference) / validation.setup_atr
                 if validation.setup_atr > 0 else 0.0
             ),
-            source_zone=f"Kota uzak hedefi; yakın {watch.zone_timeframe.value} {watch.zone_label} aşılacak",
-            rationale="Günlük minimum sinyal kotası için mevcut uzak gerçek yapısal hedef.",
+            source_zone=(
+                f"Kota uzak hedefi; yakın {watch.zone_timeframe.value} {watch.zone_label} aşılacak"
+                if use_farther_target
+                else "Kota kontrollü RR; seçilmiş gerçek karşıt yapısal bölge"
+            ),
+            rationale=(
+                "Günlük sinyal bandı için mevcut uzak gerçek yapısal hedef."
+                if use_farther_target
+                else "Günlük sinyal bandı için kontrollü düşük-RR gerçek yapısal hedef."
+            ),
         )
         idea = TradeIdea(
             entry_low=max(1e-12, reference - entry_padding),
@@ -1065,8 +1127,13 @@ def _apply_forced_daily_signal_quota(pending, *, memory, now: datetime) -> int:
             invalidation=stop_price,
             targets=(target_price,),
             risk_note=(
-                "ZORUNLU KOTA SİNYALİ: Yakın karşıt bölge kırılım teyidi beklenmeden "
-                "uzak yapısal hedef kullanıldı; normal sinyalden daha yüksek risklidir."
+                (
+                    "ZORUNLU KOTA SİNYALİ: Yakın karşıt bölge kırılım teyidi beklenmeden "
+                    "uzak yapısal hedef kullanıldı; normal sinyalden daha yüksek risklidir."
+                    if use_farther_target
+                    else "ZORUNLU KOTA SİNYALİ: Profil minimumunun altında fakat gerçek "
+                    "yapısal hedefe dayalı kontrollü RR kullanıldı; daha yüksek risklidir."
+                )
             ),
             target_rationales=(target_detail.rationale,),
             reference_price=reference,
@@ -1082,11 +1149,15 @@ def _apply_forced_daily_signal_quota(pending, *, memory, now: datetime) -> int:
             stop_distance=stop_distance,
             stop_atr_multiple=validation.stop_atr_multiple,
             stop_percent=validation.stop_percent,
-            minimum_rr=validation.minimum_rr,
+            minimum_rr=(validation.minimum_rr if use_farther_target else quota_rr_floor),
             tp_rr_values=(farther_rr,),
             problems=(),
             notes=tuple(validation.notes) + (
-                "FORCED_DAILY_QUOTA: Yakın karşıt bölge atlanarak mevcut uzak gerçek hedef seçildi.",
+                (
+                    "FORCED_DAILY_QUOTA: Yakın karşıt bölge atlanarak mevcut uzak gerçek hedef seçildi."
+                    if use_farther_target
+                    else f"FORCED_DAILY_QUOTA: Gerçek yapısal hedef için kontrollü RR tabanı {quota_rr_floor:.2f} uygulandı."
+                ),
             ),
             target_breakout_watch=watch,
         )
@@ -1094,22 +1165,27 @@ def _apply_forced_daily_signal_quota(pending, *, memory, now: datetime) -> int:
         tier = str(context.get("confirmation_tier"))
         context.update({
             "forced_daily_quota": True,
+            "forced_quota_daily_minimum": daily_minimum,
+            "forced_quota_daily_maximum": daily_maximum,
             "forced_quota_target": target,
             "forced_quota_daily_count_before": daily_count,
-            "forced_quota_bypassed_zone": {
+            "forced_quota_mode": "FAR_TARGET" if use_farther_target else "CONTROLLED_RR",
+            "forced_quota_original_minimum_rr": validation.minimum_rr,
+            "forced_quota_effective_minimum_rr": quota_validation.minimum_rr,
+            "forced_quota_bypassed_zone": ({
                 "timeframe": watch.zone_timeframe.value,
                 "label": watch.zone_label,
                 "lower": watch.zone_lower,
                 "upper": watch.zone_upper,
-            },
+            } if use_farther_target else None),
             "forced_quota_farther_rr": farther_rr,
         })
         promoted_analysis = replace(
             original,
             decision=Decision.BUY if direction == "BUY" else Decision.SELL,
             summary=(
-                f"{direction}: günlük minimum sinyal kotası için en güçlü düşük-RR yakın kaçan "
-                "aday, uzak gerçek hedef ve değişmeyen yapısal stop ile yükseltildi."
+                f"{direction}: günlük 5-10 sinyal bandı için en güçlü düşük-RR yakın kaçan "
+                "aday, gerçek yapısal hedef ve değişmeyen yapısal stop ile yükseltildi."
             ),
             trade_idea=idea,
             trade_plan_validation=quota_validation,
@@ -1146,24 +1222,36 @@ def _apply_forced_daily_signal_quota(pending, *, memory, now: datetime) -> int:
         item["analysis"] = promoted_analysis
         item["gate_audit"] = {
             **dict(item.get("gate_audit") or {}),
-            "min_rr": "QUOTA_FAR_TARGET_PASS",
+            "min_rr": "PASS",
             "quality": "PASS",
         }
         promoted += 1
         LOG.warning(
             "FORCED_QUOTA_PROMOTION | symbol=%s | direction=%s | result=PROMOTED | "
-            "daily_signals=%s | target=%s | confidence=%s | quality=%s | "
-            "farther_rr=%.2f | bypassed_zone=%s:%s | ai_review=REQUIRED | live_execution=REQUIRED",
-            original.asset, direction, daily_count, target,
+            "daily_signals=%s | band=%s-%s | target=%s | confidence=%s | quality=%s | "
+            "mode=%s | selected_rr=%.2f | bypassed_zone=%s | ai_review=REQUIRED | live_execution=REQUIRED",
+            original.asset, direction, daily_count, daily_minimum, daily_maximum, target,
             promoted_analysis.confidence, promoted_analysis.setup_quality.value,
-            farther_rr, watch.zone_timeframe.value, watch.zone_label,
+            "FAR_TARGET" if use_farther_target else "CONTROLLED_RR", farther_rr,
+            f"{watch.zone_timeframe.value}:{watch.zone_label}" if use_farther_target else "none",
         )
     LOG.info(
-        "FORCED_QUOTA_STATUS | target=%s | daily_signals=%s | deficit=%s | "
-        "eligible=%s | promoted=%s",
-        target, daily_count, deficit, len(eligible), promoted,
+        "FORCED_QUOTA_STATUS | band=%s-%s | target=%s | daily_signals=%s | deficit=%s | "
+        "eligible=%s | promoted=%s | rejected=%s",
+        daily_minimum, daily_maximum, target, daily_count, deficit,
+        len(eligible), promoted,
+        ",".join(f"{key}:{value}" for key, value in rejected.most_common()) or "none",
     )
     return promoted
+
+
+def _quota_truthy(value: object) -> bool:
+    """Accept the production diagnostic's serialized booleans safely."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() in {"true", "1", "yes", "open", "fresh"}
+    return value == 1
 
 
 def _analysis_gate_audit(analysis, first_blocker: str | None) -> dict[str, str]:
