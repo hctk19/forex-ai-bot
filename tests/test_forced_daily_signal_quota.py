@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, datetime
+
+import pytest
 
 from market_analyst.app import _apply_forced_daily_signal_quota
 from market_analyst.models import (
@@ -126,8 +129,8 @@ def test_quota_promotes_best_low_rr_candidate(monkeypatch):
     assert analysis.review_context["signal_safety"]["requires_ai_review"] is True
 
 
-def test_quota_stops_after_daily_target(monkeypatch):
-    monkeypatch.setenv("FORCED_DAILY_SIGNAL_TARGET", "5")
+def test_quota_stops_after_explicit_daily_maximum(monkeypatch):
+    monkeypatch.setenv("FORCED_DAILY_SIGNAL_MAXIMUM", "5")
     pending = _pending()
     promoted = _apply_forced_daily_signal_quota(
         pending, memory=_Memory(count=5), now=datetime(2026, 8, 31, 14, tzinfo=UTC),
@@ -157,3 +160,82 @@ def test_stale_candidate_is_never_forced(monkeypatch):
     )
     assert promoted == 0
     assert pending[0]["analysis"].decision == Decision.WAIT
+
+
+def test_production_serialized_truth_values_are_accepted(monkeypatch):
+    monkeypatch.setenv("FORCED_DAILY_SIGNAL_TARGET", "10")
+    pending = _pending()
+    pending[0]["diagnostic"]["market_open"] = "true"
+    pending[0]["diagnostic"]["data_fresh"] = "true"
+
+    promoted = _apply_forced_daily_signal_quota(
+        pending, memory=_Memory(count=0), now=datetime(2026, 8, 31, 14, tzinfo=UTC),
+    )
+
+    assert promoted == 1
+    assert pending[0]["analysis"].decision == Decision.BUY
+
+
+def test_default_band_keeps_promoting_after_daily_minimum(monkeypatch):
+    monkeypatch.delenv("FORCED_DAILY_SIGNAL_TARGET", raising=False)
+    monkeypatch.delenv("FORCED_DAILY_SIGNAL_MINIMUM", raising=False)
+    monkeypatch.delenv("FORCED_DAILY_SIGNAL_MAXIMUM", raising=False)
+
+    pending = _pending()
+    promoted = _apply_forced_daily_signal_quota(
+        pending, memory=_Memory(count=5), now=datetime(2026, 8, 31, 14, tzinfo=UTC),
+    )
+
+    assert promoted == 1
+    assert pending[0]["analysis"].review_context["forced_quota_daily_minimum"] == 5
+    assert pending[0]["analysis"].review_context["forced_quota_daily_maximum"] == 10
+
+
+def test_legacy_target_five_does_not_cap_new_band(monkeypatch):
+    monkeypatch.setenv("FORCED_DAILY_SIGNAL_TARGET", "5")
+    monkeypatch.delenv("FORCED_DAILY_SIGNAL_MAXIMUM", raising=False)
+
+    pending = _pending()
+    promoted = _apply_forced_daily_signal_quota(
+        pending, memory=_Memory(count=5), now=datetime(2026, 8, 31, 14, tzinfo=UTC),
+    )
+
+    assert promoted == 1
+    assert pending[0]["analysis"].review_context["forced_quota_target"] == 10
+
+
+def test_default_band_stops_at_daily_maximum(monkeypatch):
+    monkeypatch.delenv("FORCED_DAILY_SIGNAL_TARGET", raising=False)
+    monkeypatch.delenv("FORCED_DAILY_SIGNAL_MINIMUM", raising=False)
+    monkeypatch.delenv("FORCED_DAILY_SIGNAL_MAXIMUM", raising=False)
+
+    pending = _pending()
+    promoted = _apply_forced_daily_signal_quota(
+        pending, memory=_Memory(count=10), now=datetime(2026, 8, 31, 14, tzinfo=UTC),
+    )
+
+    assert promoted == 0
+    assert pending[0]["analysis"].decision == Decision.WAIT
+
+
+def test_controlled_real_rr_can_fill_band_without_synthetic_target(monkeypatch):
+    monkeypatch.setenv("FORCED_DAILY_SIGNAL_TARGET", "10")
+    monkeypatch.setenv("FORCED_QUOTA_MIN_REAL_RR", "1.25")
+    pending = _pending()
+    analysis = pending[0]["analysis"]
+    validation = replace(
+        analysis.trade_plan_validation,
+        tp_rr_values=(1.40,),
+        target_breakout_watch=None,
+    )
+    pending[0]["analysis"] = replace(analysis, trade_plan_validation=validation)
+
+    promoted = _apply_forced_daily_signal_quota(
+        pending, memory=_Memory(count=5), now=datetime(2026, 8, 31, 14, tzinfo=UTC),
+    )
+
+    assert promoted == 1
+    result = pending[0]["analysis"]
+    assert result.review_context["forced_quota_mode"] == "CONTROLLED_RR"
+    assert result.trade_plan_validation.minimum_rr == 1.25
+    assert result.trade_plan_validation.tp_rr_values == pytest.approx((1.4,))
