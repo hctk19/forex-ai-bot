@@ -54,6 +54,35 @@ def test_low_rr_near_micro_zone_produces_breakout_watch_plan():
     assert watch.farther_target_rr >= validation.minimum_rr
 
 
+def test_strong_66_confidence_candidate_can_register_watch_without_becoming_signal():
+    _, validation = _blocked_plan()
+    analysis = SimpleNamespace(
+        asset="EUR/SEK", confidence=66, trade_plan_validation=validation,
+        review_context={
+            "decision_gate_audit": {
+                gate: "PASS" for gate in (
+                    "volatility", "execution", "trend", "structure",
+                    "price_action", "correlation", "stop", "targets",
+                )
+            },
+            "trend_path": "STRICT",
+            "trend_opposing_weight": 0,
+            "confirmation_tier": "STRONG_CONFIRMATION",
+            "price_action_contradiction": False,
+            "regime_gate_actual": "strong_trend",
+        },
+    )
+    memory = _CaptureMemory()
+
+    registered = _register_target_breakout_watch(
+        memory, analysis, "BUY", {"blocked_at": "MIN_RR"},
+        ExecutionQuality(70, True, True, market_open=True), NOW,
+    )
+
+    assert registered is True
+    assert memory.values["confidence"] == 66
+
+
 def test_confirmed_watch_retires_exactly_one_zone_then_recomputes_rr():
     confirmed = ({
         "direction": "BUY",

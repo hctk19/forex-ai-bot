@@ -25,7 +25,9 @@ from market_analyst.models import Decision, MarketRegime, Timeframe, TradePlanVa
 from market_analyst.multi_timeframe import (
     AlignmentState, MultiTimeframeTrend, TimeframeTrend, TrendDirection,
 )
-from market_analyst.news_macro import OpenAISemanticInterpreter, SourceArticle
+from market_analyst.news_macro import (
+    EconomicEvent, NewsMacroContext, OpenAISemanticInterpreter, SourceArticle,
+)
 from market_analyst.openai_usage import OpenAIUsageStore
 from market_analyst.semantic_news_cache import (
     PersistentSemanticNewsCache, SemanticNewsMetrics, article_id,
@@ -141,6 +143,42 @@ def test_existing_strict_path_and_downstream_decision_are_preserved():
     assert assessment.path == TrendPath.STRICT
     assert result.decision == Decision.WAIT
     assert result.trade_plan_validation == validation
+
+
+def test_intraday_match_cannot_be_strict_when_higher_timeframes_oppose():
+    directions = {
+        Timeframe.M5: TrendDirection.BULLISH,
+        Timeframe.M15: TrendDirection.NEUTRAL,
+        Timeframe.H1: TrendDirection.BULLISH,
+        Timeframe.H4: TrendDirection.BEARISH,
+        Timeframe.DAILY: TrendDirection.BEARISH,
+        Timeframe.WEEKLY: TrendDirection.NEUTRAL,
+    }
+
+    assessment = assess_trend_path(
+        _trend("EUR/CAD", directions), TrendDirection.BULLISH,
+    )
+
+    assert assessment.path == TrendPath.BLOCK
+    assert assessment.dominant_weight < assessment.opposing_weight
+
+
+def test_related_high_impact_event_outside_risk_window_is_not_a_hard_block():
+    event = EconomicEvent(
+        "US CPI", datetime(2026, 8, 18, 12, tzinfo=UTC), "high", ("USD",),
+        "fixture", "https://example.com/calendar",
+    )
+    news_macro = NewsMacroContext(
+        "NAS100", True, (), (), (event,), (), None,
+        "Takvim olayı daha sonra.", (),
+    )
+
+    result = _decide_with_trend(
+        _trend("NAS100", BUY_CONTINUATION), news_macro=news_macro,
+    )
+
+    assert result.decision != Decision.NO_TRADE
+    assert not any("Yüksek etkili veri" in item for item in result.waiting_conditions)
 
 
 def test_trend_path_telemetry_contains_exact_continuation_evidence():
@@ -342,13 +380,16 @@ def _trend(symbol: str, directions) -> MultiTimeframeTrend:
     )
 
 
-def _decide_with_trend(trend: MultiTimeframeTrend):
+def _decide_with_trend(
+    trend: MultiTimeframeTrend, *, news_macro: NewsMacroContext | None = None,
+):
     return decide(
         symbol=trend.symbol, created_at=datetime(2026, 8, 18, 10, tzinfo=UTC),
         price=100, trend=trend, structure=_structure(StructureBias.BULLISH),
         regime=RegimeAssessment(MarketRegime.STRONG_TREND, 90, ()),
         context=ContextAssessment(50, 50, (), (), (), ()),
         execution=ExecutionQuality(90, True, True),
+        news_macro=news_macro,
     )
 
 
