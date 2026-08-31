@@ -562,7 +562,7 @@ def _target_breakout_watch_plan(
     if first_zone.strength > (75 if role_retest else max_strength):
         return None
     max_distance_atr = max(
-        0.0, float(os.getenv("TARGET_BREAKOUT_WATCH_MAX_DISTANCE_ATR", "0.65")),
+        0.0, float(os.getenv("TARGET_BREAKOUT_WATCH_MAX_DISTANCE_ATR", "0.80")),
     )
     if abs(first_price - reference_price) / setup_atr > max_distance_atr:
         return None

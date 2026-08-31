@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
+import os
 from typing import Sequence
 
 
@@ -74,7 +75,9 @@ def assess_context(
     macro_factors: Sequence[MacroFactor] = (),
     *,
     now: datetime | None = None,
-    event_window_minutes: int = 45,
+    event_window_minutes: int | None = None,
+    event_window_before_minutes: int | None = None,
+    event_window_after_minutes: int | None = None,
 ) -> ContextAssessment:
     """Produce transparent news/macro evidence from already-normalized inputs.
 
@@ -85,11 +88,20 @@ def assess_context(
     if now is None:
         now = datetime.now().astimezone()
     symbol_assets = _asset_tokens(symbol)
+    if event_window_minutes is not None:
+        # Preserve the public API for callers/tests that deliberately request a
+        # symmetric window.
+        before_minutes = after_minutes = max(0, event_window_minutes)
+    else:
+        before_minutes = max(0, event_window_before_minutes if event_window_before_minutes is not None else _env_minutes("NEWS_BLOCK_BEFORE_MIN", 20))
+        after_minutes = max(0, event_window_after_minutes if event_window_after_minutes is not None else _env_minutes("NEWS_BLOCK_AFTER_MIN", 15))
     blocking = tuple(
         event for event in events
         if event.is_high_impact
         and _is_relevant(event.affected_assets, symbol_assets)
-        and abs((event.scheduled_at - now).total_seconds()) <= event_window_minutes * 60
+        and -after_minutes * 60
+        <= (event.scheduled_at - now).total_seconds()
+        <= before_minutes * 60
     )
     relevant_news = tuple(item for item in news if _is_relevant(item.affected_assets, symbol_assets))
     weighted_sentiment = sum(_sentiment_value(item.sentiment) * item.relevance for item in relevant_news)
@@ -105,6 +117,13 @@ def assess_context(
     if not rationale:
         rationale.append("Normalize edilmiş haber, takvim veya makro bağlam sağlanmadı; güven değerlendirmesi temkinli tutuluyor.")
     return ContextAssessment(news_score, macro_score, blocking, relevant_news, tuple(macro_factors), tuple(rationale))
+
+
+def _env_minutes(name: str, default: int) -> int:
+    try:
+        return int(os.getenv(name, str(default)))
+    except (TypeError, ValueError):
+        return default
 
 
 def _asset_tokens(symbol: str) -> set[str]:

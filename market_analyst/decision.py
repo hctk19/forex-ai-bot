@@ -224,7 +224,12 @@ def decide(
         trend, structure, regime, context, execution, technical, price_action,
         volatility, correlation, session, adx, setup_direction=direction,
     )
-    if context.has_high_impact_event or (news_macro and any(item.is_high_impact for item in news_macro.related_calendar_events)):
+    # ``NewsMacroContext.related_calendar_events`` contains every symbol-related
+    # calendar item supplied by the feed, including events well outside the
+    # configured execution-risk window.  Only ``assess_context`` is allowed to
+    # turn an event into a hard block because it evaluates the event timestamp
+    # against the current scan time.
+    if context.has_high_impact_event:
         return finish(_no_trade(symbol, created_at, breakdown, regime, negative, "Yüksek etkili veri riski tanımlanan zaman aralığında.", profile))
     if volatility and volatility.data_anomaly:
         gate_audit["volatility"] = "BLOCK"
@@ -763,7 +768,14 @@ def assess_trend_path_directions(
     strict_intraday = (
         primary == direction and matching >= 1 and intraday_opposing <= 1
     )
-    if opposing_weight == 0 or strict_intraday:
+    # An H1 + lower-timeframe match is not STRICT when H4/D1/W1 carries the
+    # greater combined weight.  One weekly background disagreement may remain
+    # a soft conflict, but the old ``or strict_intraday`` shortcut could label
+    # dominant=30/opposing=50 evidence as STRICT, contradicting its own audit.
+    if opposing_weight == 0 or (
+        strict_intraday
+        and dominant_weight > opposing_weight
+    ):
         return TrendPathAssessment(
             TrendPath.STRICT, alignment_score, dominant_weight,
             opposing_weight, "EXISTING_STRICT_ALIGNMENT",

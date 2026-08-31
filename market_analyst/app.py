@@ -2035,7 +2035,7 @@ def _register_target_breakout_watch(
         return False
     try:
         minimum_confidence = int(os.getenv(
-            "TARGET_BREAKOUT_WATCH_MIN_CONFIDENCE", "68",
+            "TARGET_BREAKOUT_WATCH_MIN_CONFIDENCE", "65",
         ))
         maximum_opposing = int(os.getenv(
             "TARGET_BREAKOUT_WATCH_MAX_OPPOSING_WEIGHT", "5",
