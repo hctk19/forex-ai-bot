@@ -14,10 +14,12 @@ from .models import (
 def render_telegram_analysis(analysis: MarketAnalysis) -> str:
     precision = _precision(analysis.asset)
     confidence = analysis.confidence_breakdown.as_dict()
+    context = analysis.review_context if isinstance(analysis.review_context, dict) else {}
+    quota_advisory_override = context.get("forced_quota_ai_advisory_override") is True
     rejected = bool(
         analysis.ai_review and analysis.ai_review.verdict in {
             TradeAIVerdict.REJECT, TradeAIVerdict.NO_OPINION,
-        }
+        } and not quota_advisory_override
     )
     headline = (
         f"⛔ {analysis.asset} — {analysis.decision.value} ADAYI (AKSİYON ALMA)"
@@ -103,11 +105,15 @@ def _render_actionable_analysis(
     )
     ai_verdict = review.verdict.value if review is not None else "KULLANILAMADI"
     ai_confidence = review.confidence if review is not None else 0
-    ai_icon = "✅" if review and review.verdict == TradeAIVerdict.APPROVE else "⚪"
-    ai_line = (
-        f"AI: {ai_icon} {ai_verdict} | %{ai_confidence}"
-        if review is not None else "AI: KAPALI | Deterministik sıkı mod"
-    )
+    quota_advisory_override = context.get("forced_quota_ai_advisory_override") is True
+    if quota_advisory_override and review is not None:
+        ai_line = f"AI: ⚠️ {ai_verdict} | %{ai_confidence} | KOTA İÇİN DANIŞMAN, VETO DEĞİL"
+    else:
+        ai_icon = "✅" if review and review.verdict == TradeAIVerdict.APPROVE else "⚪"
+        ai_line = (
+            f"AI: {ai_icon} {ai_verdict} | %{ai_confidence}"
+            if review is not None else "AI: KAPALI | Deterministik sıkı mod"
+        )
     lines = [
         headline,
         f"Güven: %{analysis.confidence} | Kalite: {analysis.setup_quality.value} | "
@@ -122,9 +128,15 @@ def _render_actionable_analysis(
         "",
     ]
     if context.get("forced_daily_quota") is True:
+        quota_mode = context.get("forced_quota_mode")
+        quota_warning = (
+            "Yakın karşıt bölge teyidi beklenmeden uzak hedef kullanıldı."
+            if quota_mode == "FAR_TARGET"
+            else "Profil minimumunun altında kontrollü gerçek yapısal hedef kullanıldı."
+        )
         lines[3:3] = [
             "⚠️ ZORUNLU GÜNLÜK KOTA SİNYALİ",
-            "Yakın karşıt bölge teyidi beklenmeden uzak hedef kullanıldı. Normal A/A+ sinyalden daha yüksek risklidir; lotu düşük tut.",
+            f"{quota_warning} Normal A/A+ sinyalden daha yüksek risklidir; lotu düşük tut.",
             "",
         ]
     if manual_m5:

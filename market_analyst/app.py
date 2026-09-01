@@ -686,6 +686,7 @@ def _finalize_pending_analyses(
         "deterministic_actionable": len(candidates), "ai_selected": int(selected is not None),
         "deterministic_strict": 0,
         "web_passed": 0, "trade_ai_approved": 0,
+        "forced_quota_ai_advisory_passed": 0,
         "telegram_attempted": 0, "telegram_sent": 0, "telegram_failed": 0,
         "cooldown_pre_ai_skips": len(cooldown_blocked),
         "web_budget_blocks": 0, "trade_ai_budget_blocks": 0,
@@ -766,12 +767,39 @@ def _finalize_pending_analyses(
                     )
                     block_code = _ai_block_code(review, required=ai_required)
                     if block_code:
-                        counts[block_code] += 1
-                        memory.record_ai_review(
-                            reviewed_candidate, review, final_decision="WAIT",
+                        context = (
+                            analysis.review_context
+                            if isinstance(analysis.review_context, dict) else {}
                         )
-                        review_persisted = True
-                        analysis = _ai_review_wait(analysis, block_code)
+                        quota_advisory = (
+                            context.get("forced_daily_quota") is True
+                            and os.getenv(
+                                "FORCED_QUOTA_AI_VETO_ENABLED", "false",
+                            ).lower() != "true"
+                        )
+                        if quota_advisory:
+                            context = dict(context)
+                            context.update({
+                                "forced_quota_ai_advisory_override": True,
+                                "forced_quota_ai_original_block_code": block_code,
+                                "forced_quota_ai_verdict": review.verdict.value,
+                            })
+                            analysis = replace(analysis, review_context=context)
+                            pipeline["forced_quota_ai_advisory_passed"] += 1
+                            LOG.warning(
+                                "FORCED_QUOTA_AI_ADVISORY | symbol=%s | direction=%s | "
+                                "verdict=%s | original_block=%s | action=KEEP_ACTIONABLE | "
+                                "live_execution=REQUIRED",
+                                profile.symbol, analysis.decision.value,
+                                review.verdict.value, block_code,
+                            )
+                        else:
+                            counts[block_code] += 1
+                            memory.record_ai_review(
+                                reviewed_candidate, review, final_decision="WAIT",
+                            )
+                            review_persisted = True
+                            analysis = _ai_review_wait(analysis, block_code)
             elif not ai_enabled and item in candidates:
                 pipeline["deterministic_strict"] += 1
                 context = dict(analysis.review_context)
@@ -834,7 +862,8 @@ def _finalize_pending_analyses(
                         reviewed_candidate, review, final_decision="WAIT",
                     )
                 continue
-            pipeline["trade_ai_approved"] += 1
+            if review is not None and review.verdict == TradeAIVerdict.APPROVE:
+                pipeline["trade_ai_approved"] += 1
             cooldown_status = cooldown.status(profile.symbol, now=now)
             if not cooldown_status.allowed:
                 counts["COOLDOWN"] += 1
@@ -903,7 +932,8 @@ def _finalize_pending_analyses(
     LOG.info(
         "SIGNAL_PIPELINE | mode=%s | deterministic_actionable=%s | "
         "deterministic_strict=%s | ai_selected=%s | "
-        "web_passed=%s | trade_ai_approved=%s | telegram_attempted=%s | "
+        "web_passed=%s | trade_ai_approved=%s | forced_quota_ai_advisory_passed=%s | "
+        "telegram_attempted=%s | "
         "telegram_sent=%s | telegram_failed=%s | cooldown_pre_ai_skips=%s | "
         "web_budget_blocks=%s | trade_ai_budget_blocks=%s | "
         "live_execution_blocks=%s | loss_streak_blocks=%s",
@@ -911,6 +941,7 @@ def _finalize_pending_analyses(
         pipeline["deterministic_actionable"], pipeline["deterministic_strict"],
         pipeline["ai_selected"],
         pipeline["web_passed"], pipeline["trade_ai_approved"],
+        pipeline["forced_quota_ai_advisory_passed"],
         pipeline["telegram_attempted"], pipeline["telegram_sent"],
         pipeline["telegram_failed"], pipeline["cooldown_pre_ai_skips"],
         pipeline["web_budget_blocks"], pipeline["trade_ai_budget_blocks"],
@@ -982,9 +1013,17 @@ def _apply_forced_daily_signal_quota(pending, *, memory, now: datetime) -> int:
         quota_rr_floor = max(
             1.0, float(os.getenv("FORCED_QUOTA_MIN_REAL_RR", "1.25")),
         )
-        recent_rejections = memory.recent_ai_rejected_symbols(
-            now,
-            lookback_minutes=int(os.getenv("FORCED_QUOTA_AI_REJECT_COOLDOWN_MINUTES", "90")),
+        quota_ai_veto_enabled = os.getenv(
+            "FORCED_QUOTA_AI_VETO_ENABLED", "false",
+        ).lower() == "true"
+        recent_rejections = (
+            memory.recent_ai_rejected_symbols(
+                now,
+                lookback_minutes=int(os.getenv(
+                    "FORCED_QUOTA_AI_REJECT_COOLDOWN_MINUTES", "90",
+                )),
+            )
+            if quota_ai_veto_enabled else set()
         )
     except (TypeError, ValueError):
         LOG.error("FORCED_QUOTA_CONFIG_INVALID | action=DISABLED_FOR_SCAN")
