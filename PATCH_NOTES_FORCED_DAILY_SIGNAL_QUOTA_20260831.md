@@ -31,7 +31,9 @@ doğru okur.
 - Mevcut yetkili M5/M15 hedef kırılım izleme davranışı değiştirilmez; H1/H4 bariyerleri
   otomatik olarak atlanmaz.
 - Nihai OpenAI incelemesi, canlı IG yürütme kontrolü, kayıp serisi koruması ve sembol
-  cooldown'u aynen korunur.
+  cooldown'u çalışmaya devam eder. Kota adayında OpenAI değerlendirmesi varsayılan olarak
+  danışmandır; `REJECT/NO_OPINION` deterministik ve canlı kontrolleri geçmiş kota sinyalini
+  tek başına WAIT'e çeviremez.
 
 ## Ortam değişkenleri
 
@@ -43,6 +45,7 @@ FORCED_QUOTA_MIN_CONFIDENCE=62
 FORCED_QUOTA_MAX_OPPOSING_WEIGHT=25
 FORCED_QUOTA_MIN_REAL_RR=1.25
 FORCED_QUOTA_PROMOTIONS_PER_SCAN=1
+FORCED_QUOTA_AI_VETO_ENABLED=false
 FORCED_QUOTA_AI_REJECT_COOLDOWN_MINUTES=90
 SIGNAL_DAY_TIMEZONE_OFFSET_HOURS=3
 ```
@@ -50,3 +53,7 @@ SIGNAL_DAY_TIMEZONE_OFFSET_HOURS=3
 Eski sürümde kullanılan `FORCED_DAILY_SIGNAL_TARGET=5` artık bilinçli olarak etkisizdir;
 böylece eski Render ortam değişkeni yükseltilen sistemi yeniden 5'te durdurmaz. Yeni üst
 hedef yalnızca `FORCED_DAILY_SIGNAL_MAXIMUM` ile belirlenir.
+
+Yeni loglarda `FORCED_QUOTA_AI_ADVISORY ... action=KEEP_ACTIONABLE` ve
+`forced_quota_ai_advisory_passed=1` görülmesi, AI veto yerine danışman modunun çalıştığını
+gösterir. Eski davranış istenirse `FORCED_QUOTA_AI_VETO_ENABLED=true` yapılabilir.
