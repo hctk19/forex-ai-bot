@@ -57,3 +57,21 @@ hedef yalnızca `FORCED_DAILY_SIGNAL_MAXIMUM` ile belirlenir.
 Yeni loglarda `FORCED_QUOTA_AI_ADVISORY ... action=KEEP_ACTIONABLE` ve
 `forced_quota_ai_advisory_passed=1` görülmesi, AI veto yerine danışman modunun çalıştığını
 gösterir. Eski davranış istenirse `FORCED_QUOTA_AI_VETO_ENABLED=true` yapılabilir.
+
+## 2026-09-01 FX final yürütme düzeltmesi
+
+Üretim loglarında EUR/JPY kotadan A+ olarak geçirildiği ve AI advisory yolunda
+actionable kaldığı halde son IG REST kotasyonunun `IGUnavailable` ile her
+taramada SETUP_WATCH'a çevrildiği görüldü. FX son kotasyon hatasında sistem artık:
+
+- yalnızca taze tamamlanmış M5 FX kapanışını manuel referans olarak kullanır,
+- giriş bandını ve gerçek RR'ı bu referansla yeniden doğrular,
+- spreadi doğrulanmış saymaz ve Telegram'da manuel fiyat/spread kontrolü ister,
+- eski/stale, piyasa kapalı, giriş bandı kaçmış veya RR düşmüş planı yine bloklar.
+
+Yapılandırma:
+
+```env
+FX_MANUAL_M5_FALLBACK_ENABLED=true
+FX_MANUAL_M5_MAX_AGE_SEC=900
+```
