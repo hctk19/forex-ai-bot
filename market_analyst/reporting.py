@@ -93,7 +93,11 @@ def _render_actionable_analysis(
     context = dict(analysis.review_context) if isinstance(analysis.review_context, dict) else {}
     live = context.get("live_execution")
     live = live if isinstance(live, dict) else {}
-    manual_m5 = live.get("execution_mode") == "IG_CLOSED_M5_MANUAL_VERIFY"
+    execution_mode = live.get("execution_mode")
+    manual_m5 = execution_mode in {
+        "IG_CLOSED_M5_MANUAL_VERIFY", "FX_CLOSED_M5_MANUAL_VERIFY",
+    }
+    fx_manual_m5 = execution_mode == "FX_CLOSED_M5_MANUAL_VERIFY"
     profile = get_asset_profile(analysis.asset)
     unit_size, unit = instrument_distance_unit(analysis.asset, profile)
     reference = live.get("fill_price") if live.get("fill_price") is not None else idea.reference_price if idea.reference_price is not None else (
@@ -122,7 +126,7 @@ def _render_actionable_analysis(
         "",
         f"Giriş: {_price(idea.entry_low, precision)} – {_price(idea.entry_high, precision)}",
         f"Referans: {_price(float(reference), precision)} | "
-        f"{'IG tamamlanmış M5 kapanışı' if manual_m5 else 'IG canlı işlem fiyatı' if live else idea.reference_price_source}",
+        f"{'FX tamamlanmış M5 kapanışı' if fx_manual_m5 else 'IG tamamlanmış M5 kapanışı' if manual_m5 else 'IG canlı işlem fiyatı' if live else idea.reference_price_source}",
         f"SL: {_price(idea.invalidation, precision)} | "
         f"{stop_distance / unit_size:.1f} {unit} | {stop_atr:.2f} ATR",
         "",

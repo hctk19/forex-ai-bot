@@ -261,9 +261,9 @@ def assess_live_execution(
 ) -> LiveExecutionAssessment:
     """Validate an IG reference against the unchanged plan before alerting.
 
-    Live bid/ask remains the primary path.  The only alternate path is the
-    explicitly tagged completed-M5 commodity reference, which is never treated
-    as a spread-verified or automatically executable quote.
+    Live bid/ask remains the primary path.  Explicitly tagged completed-M5
+    references are manual-only and are never treated as spread-verified or
+    automatically executable quotes.
     """
     now = (now or datetime.now(UTC)).astimezone(UTC)
     idea = analysis.trade_idea
@@ -274,9 +274,22 @@ def assess_live_execution(
     provider = str(execution.provider or "")
     source = str(execution.reference_price_source or "")
     manual_m5 = execution.proxy_type == "closed_m5_manual_verification"
-    if "ig" not in provider.casefold() and "ig" not in source.casefold():
+    fx_manual_m5 = execution.proxy_type == "fx_closed_m5_manual_verification"
+    manual_reference = manual_m5 or fx_manual_m5
+    if (
+        not fx_manual_m5
+        and "ig" not in provider.casefold()
+        and "ig" not in source.casefold()
+    ):
         blockers.append("IG_QUOTE_REQUIRED: son fiyat IG kaynağından gelmedi.")
-    if manual_m5:
+    if fx_manual_m5:
+        if get_asset_profile(analysis.asset).asset_class != AssetClass.FOREX:
+            blockers.append(
+                "FX_M5_FALLBACK_SCOPE: manuel FX M5 fallback yalnız döviz çiftlerinde kullanılabilir."
+            )
+        if not _env_bool("FX_MANUAL_M5_FALLBACK_ENABLED", True):
+            blockers.append("FX_M5_FALLBACK_DISABLED: manuel FX M5 fallback kapalı.")
+    elif manual_m5:
         manual_index = analysis.asset in _DELAYED_INDEX_M5_FALLBACK_ASSETS
         if analysis.asset not in _DELAYED_M5_FALLBACK_ASSETS | _DELAYED_INDEX_M5_FALLBACK_ASSETS:
             blockers.append("IG_M5_FALLBACK_SCOPE: M5 fallback yalnız denetlenmiş emtia ve endekslerde kullanılabilir.")
@@ -308,7 +321,7 @@ def assess_live_execution(
                 blockers.append("IG_DELAYED_INDEX_TREND: yalnız sıkı MTF trend yolu kullanılabilir.")
             if context.get("confirmation_tier") != "STRONG_CONFIRMATION":
                 blockers.append("IG_DELAYED_INDEX_CONFIRMATION: güçlü teyit zorunludur.")
-    else:
+    elif not fx_manual_m5:
         if execution.delayed_price is None:
             blockers.append("IG_DELAY_STATUS_UNKNOWN: IG fiyatının gecikmesiz olduğu doğrulanamadı.")
         elif execution.delayed_price is True:
@@ -317,15 +330,15 @@ def assess_live_execution(
         blockers.append("IG_MARKET_NOT_EXECUTABLE: IG yeni giriş durumunu açık olarak doğrulamadı.")
     if not execution.data_is_fresh:
         blockers.append("IG_QUOTE_STALE: IG yürütme verisi güncel değil.")
-    if not manual_m5 and execution.spread_is_acceptable is not True:
+    if not manual_reference and execution.spread_is_acceptable is not True:
         blockers.append("IG_SPREAD_UNACCEPTABLE: güncel IG spreadi sınırı geçiyor veya doğrulanamadı.")
 
     bid = _number(execution.bid)
     ask = _number(execution.ask)
-    if manual_m5:
+    if manual_reference:
         fill = _number(execution.reference_price)
         if fill is None or fill <= 0:
-            blockers.append("IG_M5_REFERENCE_UNAVAILABLE: geçerli tamamlanmış M5 kapanışı yok.")
+            blockers.append("M5_REFERENCE_UNAVAILABLE: geçerli tamamlanmış M5 kapanışı yok.")
     else:
         if bid is None or ask is None or bid <= 0 or ask < bid:
             blockers.append("IG_BID_ASK_UNAVAILABLE: geçerli bid/ask çifti yok.")
@@ -340,7 +353,9 @@ def assess_live_execution(
         quote_age = max(0.0, raw_quote_age)
         if raw_quote_age < -5.0:
             blockers.append("IG_QUOTE_TIME_INVALID: fiyat zamanı gelecekte görünüyor.")
-        if manual_m5:
+        if fx_manual_m5:
+            maximum_age = _env_float("FX_MANUAL_M5_MAX_AGE_SEC", 900.0)
+        elif manual_m5:
             maximum_age = _env_float(
                 "IG_DELAYED_INDEX_M5_MAX_AGE_SEC"
                 if analysis.asset in _DELAYED_INDEX_M5_FALLBACK_ASSETS
@@ -380,7 +395,7 @@ def assess_live_execution(
             if actual_rr < minimum_rr:
                 blockers.append(f"LIVE_RR_TOO_LOW: IG fiyatıyla RR {actual_rr:.2f}; minimum {minimum_rr:.2f}.")
             spread = _number(execution.spread)
-            if not manual_m5 and spread is not None and stop_distance > 0:
+            if not manual_reference and spread is not None and stop_distance > 0:
                 spread_to_stop = spread / stop_distance
                 maximum_ratio = _env_float("IG_MAX_SPREAD_TO_STOP_RATIO", 0.12)
                 if spread_to_stop > maximum_ratio:
@@ -403,11 +418,13 @@ def assess_live_execution(
         "dealing_flag": execution.dealing_flag,
         "delayed_price": execution.delayed_price,
         "execution_mode": (
-            "IG_CLOSED_M5_MANUAL_VERIFY" if manual_m5 else "IG_LIVE_BID_ASK"
+            "FX_CLOSED_M5_MANUAL_VERIFY" if fx_manual_m5
+            else "IG_CLOSED_M5_MANUAL_VERIFY" if manual_m5
+            else "IG_LIVE_BID_ASK"
         ),
-        "live_price_verified": not manual_m5,
-        "spread_verified": not manual_m5 and execution.spread_is_acceptable is True,
-        "manual_price_verification_required": manual_m5,
+        "live_price_verified": not manual_reference,
+        "spread_verified": not manual_reference and execution.spread_is_acceptable is True,
+        "manual_price_verification_required": manual_reference,
     }
     return LiveExecutionAssessment(
         not blockers, tuple(blockers), fill, actual_rr, quote_age, spread_to_stop, details,

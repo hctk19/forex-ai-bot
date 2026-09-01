@@ -14,6 +14,7 @@ from .commodity_store import (
     CommodityCandleStore, IG_CANONICAL_SOURCES, aggregate_complete_candles,
 )
 from .data_integrity import infer_ig_commodity_price_scale
+from .decision import ExecutionQuality
 from .ig_provider import (
     IG_MT5_SYMBOLS, IGMarketDataProvider, IGRateLimited, IGUnavailable,
 )
@@ -1628,12 +1629,27 @@ class HybridMarketDataProvider:
         """Fetch the final IG execution reference for an actionable candidate.
 
         A delayed PRICE/REST quote remains delayed and is never relabelled as
-        live.  For the five audited commodities only, a fresh completed IG M5
-        candle may instead provide a manual-verification reference.  The final
-        safety gate and Telegram renderer keep that mode visibly distinct from
-        an executable bid/ask quote.
+        live.  Audited commodities/indices can use their completed IG M5
+        reference.  FX can use a fresh analytical M5 close only when IG REST
+        itself is unavailable.  Both fallbacks remain visibly manual-only;
+        neither is represented as an executable bid/ask quote.
         """
-        quality = self.ig.execution_quality(snapshot, allow_http=True)
+        try:
+            quality = self.ig.execution_quality(snapshot, allow_http=True)
+        except IGUnavailable as exc:
+            fx_manual = self._fx_closed_m5_execution(snapshot)
+            if fx_manual is None:
+                raise
+            LOG.warning(
+                "FX_FINAL_EXECUTION_FALLBACK | symbol=%s | result=MANUAL_M5 | "
+                "ig_error=%s | reference=%s | quote_timestamp=%s | "
+                "manual_verification_required=true",
+                snapshot.symbol, type(exc).__name__, fx_manual.reference_price,
+                fx_manual.quote_timestamp.isoformat()
+                if fx_manual.quote_timestamp is not None else "unknown",
+            )
+            self._record_reference(snapshot.symbol, fx_manual)
+            return fx_manual
         quality = self._normalize_commodity_execution_quality(snapshot, quality)
         if quality.delayed_price is True:
             closed_m5 = self._delayed_commodity_m5_execution(snapshot, quality)
@@ -1643,6 +1659,49 @@ class HybridMarketDataProvider:
                 quality = closed_m5
         self._record_reference(snapshot.symbol, quality)
         return quality
+
+    def _fx_closed_m5_execution(
+        self, snapshot, *, now: datetime | None = None,
+    ):
+        """Return a fresh closed-M5 FX reference when IG REST is unavailable.
+
+        This is a manual-verification path, not a synthetic live bid/ask.  It
+        keeps the final entry-zone and RR checks active while making an IG
+        discovery/REST outage non-fatal for FX pairs whose analysis already
+        passed the authoritative freshness and market-session gates.
+        """
+        if not _environment_flag(os.getenv("FX_MANUAL_M5_FALLBACK_ENABLED", "true")):
+            return None
+        if snapshot.symbol not in IG_MT5_SYMBOLS or "/" not in snapshot.symbol:
+            return None
+        if snapshot.symbol in IG_COMMODITY_ASSETS:
+            return None
+        if Timeframe.M5 not in snapshot.series:
+            return None
+        now = (now or datetime.now(UTC)).astimezone(UTC)
+        candle = snapshot.get(Timeframe.M5).latest
+        completed_at = candle.timestamp.astimezone(UTC) + timedelta(minutes=5)
+        age_seconds = max(0.0, (now - completed_at).total_seconds())
+        maximum_age = float(os.getenv("FX_MANUAL_M5_MAX_AGE_SEC", "900"))
+        market_open = _yahoo_market_is_open(snapshot.symbol, now)
+        if age_seconds > maximum_age or not market_open:
+            return None
+        return ExecutionQuality(
+            70,
+            None,
+            True,
+            (
+                "IG son kotasyonu alınamadı; tamamlanmış M5 FX referansı kullanıldı. "
+                "Girişten önce güncel fiyat ve spread manuel doğrulanmalıdır.",
+            ),
+            float(candle.close),
+            "M5 kapanmış FX referansı (manuel doğrulama gerekli)",
+            provider="yfinance_closed_m5",
+            quote_timestamp=completed_at,
+            proxy_type="fx_closed_m5_manual_verification",
+            market_open=True,
+            delayed_price=None,
+        )
 
     def _apply_index_stream_market_truth(self, snapshot, quality):
         """Use IG dealing state for tradability without pretending delay is live."""
