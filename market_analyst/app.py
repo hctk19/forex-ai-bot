@@ -700,6 +700,8 @@ def _finalize_pending_analyses(
         reviewed_candidate = None
         review = None
         review_persisted = False
+        cooldown_claimed_at = None
+        delivered = False
         try:
             if item in candidates and streak_blocked:
                 counts["LOSS_STREAK_BLOCKED"] += 1
@@ -878,6 +880,33 @@ def _finalize_pending_analyses(
                     cooldown_status.last_direction, cooldown_status.remaining_seconds,
                 )
                 continue
+            context = (
+                analysis.review_context
+                if isinstance(analysis.review_context, dict) else {}
+            )
+            quota_repeat_minutes = (
+                max(1, int(os.getenv(
+                    "FORCED_QUOTA_REPEAT_SUPPRESSION_MINUTES", "180",
+                )))
+                if context.get("forced_daily_quota") is True else 0
+            )
+            if hasattr(cooldown, "claim"):
+                claim_status = cooldown.claim(
+                    profile.symbol, analysis.decision.value, now=now,
+                    minimum_minutes=quota_repeat_minutes,
+                )
+                if not claim_status.allowed:
+                    counts["COOLDOWN"] += 1
+                    LOG.warning(
+                        "SIGNAL_DUPLICATE_SUPPRESSED | symbol=%s | candidate=%s | "
+                        "forced_quota=%s | remaining_seconds=%s | "
+                        "action=BLOCK_TELEGRAM_BEFORE_SEND",
+                        profile.symbol, analysis.decision.value,
+                        str(context.get("forced_daily_quota") is True).lower(),
+                        claim_status.remaining_seconds,
+                    )
+                    continue
+                cooldown_claimed_at = now
             analysis_id = memory.record(analysis)
             if reviewed_candidate is not None and review is not None and not review_persisted:
                 memory.record_ai_review(
@@ -911,9 +940,18 @@ def _finalize_pending_analyses(
                 )
             if delivered:
                 pipeline["telegram_sent"] += 1
-                cooldown.mark_sent(profile.symbol, analysis.decision.value, now=now)
+                if cooldown_claimed_at is None:
+                    cooldown.mark_sent(profile.symbol, analysis.decision.value, now=now)
             elif telegram_enabled:
                 pipeline["telegram_failed"] += 1
+            if not delivered and cooldown_claimed_at is not None:
+                try:
+                    cooldown.release_claim(
+                        profile.symbol, analysis.decision.value,
+                        claimed_at=cooldown_claimed_at,
+                    )
+                finally:
+                    cooldown_claimed_at = None
             if telegram_enabled:
                 LOG.info(
                     "TELEGRAM_SEND_RESULT | symbol=%s | signal_id=%s | success=%s | "
@@ -927,6 +965,17 @@ def _finalize_pending_analyses(
                     str(bool(_TELEGRAM_DELIVERY_META.get("partial_delivery"))).lower(),
                 )
         except Exception as exc:
+            if cooldown_claimed_at is not None and hasattr(cooldown, "release_claim"):
+                try:
+                    cooldown.release_claim(
+                        profile.symbol, analysis.decision.value,
+                        claimed_at=cooldown_claimed_at,
+                    )
+                except Exception:
+                    LOG.exception(
+                        "SIGNAL_COOLDOWN_CLAIM_RELEASE_FAILED | symbol=%s",
+                        profile.symbol,
+                    )
             counts["ERROR"] += 1
             LOG.exception("scan_finalize_error symbol=%s error=%s", profile.symbol, exc)
     LOG.info(

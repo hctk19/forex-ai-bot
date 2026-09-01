@@ -46,7 +46,7 @@ class AnalysisMemory:
         since_utc = local_midnight - offset
         with closing(sqlite3.connect(self.database_path)) as connection:
             value = connection.execute(
-                """SELECT COUNT(*) FROM analyses
+                """SELECT COUNT(DISTINCT symbol || '|' || decision) FROM analyses
                 WHERE decision IN ('BUY','SELL') AND created_at>=?
                 AND (telegram_attempted=0 OR telegram_sent=1)""",
                 (since_utc.isoformat(),),

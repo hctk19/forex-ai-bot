@@ -146,7 +146,10 @@ def _render_actionable_analysis(
     if manual_m5:
         quote_age = live.get("quote_age_seconds")
         lines.extend([
-            "⚠️ IG CANLI FİYATI GECİKMELİ",
+            (
+                "⚠️ IG CANLI KOTASYONU ALINAMADI"
+                if fx_manual_m5 else "⚠️ IG CANLI FİYATI GECİKMELİ"
+            ),
             "Bu referans yalnız tamamlanmış M5 kapanışıdır; canlı bid/ask veya spread teyidi değildir.",
             "İşlem açmadan önce IG ekranında güncel fiyatın giriş bandında olduğunu ve spreadi mutlaka doğrula.",
             f"M5 kapanış yaşı: {float(quote_age):.1f} sn",
