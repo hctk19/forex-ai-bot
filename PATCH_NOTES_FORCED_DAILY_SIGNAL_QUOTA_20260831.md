@@ -75,3 +75,22 @@ Yapılandırma:
 FX_MANUAL_M5_FALLBACK_ENABLED=true
 FX_MANUAL_M5_MAX_AGE_SEC=900
 ```
+
+## 2026-09-01 atomik tekrar-sinyal engeli
+
+EUR/SEK kota planının art arda üç taramada Telegram'a gönderilebildiği üretimde
+görüldü. Eski akış cooldown kaydını Telegram gönderiminden sonra yazdığı için
+kontrol/gönderim arasında yarış ve gönderim sonrası kayıt hatası penceresi vardı.
+
+Yeni akış:
+
+- Telegram çağrısından önce SQLite üzerinde atomik sembol rezervasyonu alır,
+- aynı anda veya sonraki taramada gelen aynı sembolü göndermeden bloklar,
+- kota sinyallerinde en az 180 dakika tekrar baskılama uygular,
+- Telegram gönderimi başarısızsa yalnız kendi rezervasyonunu geri bırakır,
+- aynı günkü aynı `sembol+yön` kayıtlarını kota hesabında yalnız bir kez sayar,
+- logda `SIGNAL_DUPLICATE_SUPPRESSED` üretir.
+
+```env
+FORCED_QUOTA_REPEAT_SUPPRESSION_MINUTES=180
+```
