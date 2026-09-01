@@ -193,6 +193,51 @@ def test_symbol_cooldown_blocks_both_directions_and_expires(first, second):
         assert recreated.allows("XAU/USD", second, now=start + timedelta(minutes=60))
 
 
+def test_atomic_claim_blocks_duplicate_before_send_and_enforces_quota_window():
+    start = datetime(2026, 9, 1, 1, tzinfo=UTC)
+    with TemporaryDirectory(dir=Path.cwd()) as directory:
+        path = Path(directory) / "state.db"
+        cooldown = PersistentCooldown(path, 60)
+
+        first = cooldown.claim(
+            "EUR/SEK", "BUY", now=start, minimum_minutes=180,
+        )
+        duplicate = PersistentCooldown(path, 60).claim(
+            "EUR/SEK", "BUY", now=start + timedelta(minutes=5),
+            minimum_minutes=180,
+        )
+
+        assert first.allowed
+        assert not duplicate.allowed
+        assert duplicate.remaining_seconds == 175 * 60
+        assert not cooldown.status(
+            "EUR/SEK", now=start + timedelta(minutes=179),
+        ).allowed
+        assert cooldown.status(
+            "EUR/SEK", now=start + timedelta(minutes=180),
+        ).allowed
+
+
+def test_failed_delivery_can_release_exact_atomic_claim():
+    start = datetime(2026, 9, 1, 1, tzinfo=UTC)
+    with TemporaryDirectory(dir=Path.cwd()) as directory:
+        cooldown = PersistentCooldown(Path(directory) / "state.db", 60)
+        assert cooldown.claim("EUR/SEK", "BUY", now=start).allowed
+
+        assert not cooldown.release_claim(
+            "EUR/SEK", "SELL", claimed_at=start,
+        )
+        assert not cooldown.status(
+            "EUR/SEK", now=start + timedelta(minutes=1),
+        ).allowed
+        assert cooldown.release_claim(
+            "EUR/SEK", "BUY", claimed_at=start,
+        )
+        assert cooldown.status(
+            "EUR/SEK", now=start + timedelta(minutes=1),
+        ).allowed
+
+
 def test_scanner_reanalyzes_during_cooldown_but_persists_and_alerts_once(caplog):
     now = datetime.now(UTC).replace(second=0, microsecond=0)
     analysis = MarketAnalysis(

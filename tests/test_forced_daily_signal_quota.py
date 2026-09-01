@@ -2,10 +2,13 @@ from __future__ import annotations
 
 from dataclasses import replace
 from datetime import UTC, datetime
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
 
 from market_analyst.app import _apply_forced_daily_signal_quota
+from market_analyst.memory import AnalysisMemory
 from market_analyst.models import (
     ConfidenceBreakdown,
     Decision,
@@ -137,6 +140,28 @@ def test_quota_stops_after_explicit_daily_maximum(monkeypatch):
     )
     assert promoted == 0
     assert pending[0]["analysis"].decision == Decision.WAIT
+
+
+def test_daily_quota_counts_duplicate_symbol_direction_only_once():
+    now = datetime(2026, 9, 1, 2, tzinfo=UTC)
+    with TemporaryDirectory(dir=Path.cwd()) as directory:
+        memory = AnalysisMemory(Path(directory) / "memory.db")
+        pending = _pending("EUR/SEK")
+        assert _apply_forced_daily_signal_quota(
+            pending, memory=_Memory(count=0), now=now,
+        ) == 1
+        base = replace(pending[0]["analysis"], created_at=now)
+        for _ in range(3):
+            analysis_id = memory.record(base)
+            memory.record_delivery(
+                analysis_id, attempted=True, sent=True, sent_at=now,
+            )
+        sell_id = memory.record(replace(base, decision=Decision.SELL))
+        memory.record_delivery(
+            sell_id, attempted=True, sent=True, sent_at=now,
+        )
+
+        assert memory.daily_signal_count(now) == 2
 
 
 def test_recent_ai_rejection_rotates_candidate(monkeypatch):

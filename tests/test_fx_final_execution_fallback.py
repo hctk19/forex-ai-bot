@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 from market_analyst.decision import ExecutionQuality
 from market_analyst.market_data import CandleSeries, MultiTimeframeData
 from market_analyst.models import Candle, Timeframe
 from market_analyst.provider_router import HybridMarketDataProvider
+from market_analyst.reporting import render_telegram_analysis
 from market_analyst.signal_safety import assess_live_execution
 
 from test_strict_safety_ig_outcomes import _analysis, _codes
@@ -90,3 +92,27 @@ def test_fx_manual_reference_never_applies_to_non_fx(monkeypatch):
     assert "FX_M5_FALLBACK_SCOPE" in _codes(
         assess_live_execution(analysis, quality, now=NOW)
     )
+
+
+def test_fx_manual_telegram_says_quote_unavailable_not_delayed(monkeypatch):
+    monkeypatch.setenv("FX_MANUAL_M5_FALLBACK_ENABLED", "true")
+    analysis = _analysis(
+        "EUR/JPY", entry_low=185.61, entry_high=185.63,
+        stop=185.54, target=185.77, stop_atr=1.3,
+    )
+    quality = ExecutionQuality(
+        70, None, True, (), 185.62, "manual",
+        provider="yfinance_closed_m5",
+        quote_timestamp=NOW - timedelta(minutes=4),
+        proxy_type="fx_closed_m5_manual_verification",
+        market_open=True,
+    )
+    assessment = assess_live_execution(analysis, quality, now=NOW)
+    context = dict(analysis.review_context)
+    context["live_execution"] = dict(assessment.details)
+
+    message = render_telegram_analysis(replace(analysis, review_context=context))
+
+    assert "IG CANLI KOTASYONU ALINAMADI" in message
+    assert "IG CANLI FİYATI GECİKMELİ" not in message
+    assert "FX tamamlanmış M5 kapanışı" in message
