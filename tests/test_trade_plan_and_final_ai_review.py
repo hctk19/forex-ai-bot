@@ -7,6 +7,7 @@ import math
 import os
 import sqlite3
 from contextlib import closing
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -231,6 +232,47 @@ def test_required_ai_non_approval_blocks_actionable_telegram(verdict, required, 
     assert counts["WAIT"] == 1 and counts[expected_code] == 1
     notify.assert_not_called()
     assert persisted == (verdict, "WAIT")
+
+
+def test_forced_quota_ai_reject_is_advisory_and_signal_stays_actionable():
+    candidate = _candidate(Decision.BUY)
+    candidate = replace(
+        candidate,
+        review_context={
+            **candidate.review_context,
+            "forced_daily_quota": True,
+            "forced_quota_mode": "FAR_TARGET",
+        },
+    )
+    with TemporaryDirectory(dir=Path.cwd()) as directory, patch.dict(os.environ, {
+        "V2_STATE_DIR": directory,
+        "V2_TELEGRAM_ENABLED": "true",
+        "AI_TRADE_REVIEW_ENABLED": "true",
+        "AI_TRADE_REVIEW_REQUIRED": "true",
+        "FORCED_QUOTA_AI_VETO_ENABLED": "false",
+        "OPENAI_API_KEY": "secret-key",
+    }), _single_asset_runtime(candidate), \
+         patch("market_analyst.app._notify", return_value=True) as notify:
+        reviewer = OpenAITradeReviewer(
+            Path(directory) / "market_analyst.db", api_key="secret-key",
+            client=_client("REJECT", "Kota adayı normal sinyal standardını karşılamıyor."),
+        )
+        counts = scan_once(
+            provider=_Provider(), articles=(), calendar=(), observations=(),
+            trade_reviewer=reviewer,
+        )
+        message = notify.call_args.args[0]
+        with closing(sqlite3.connect(Path(directory) / "market_analyst.db")) as connection:
+            persisted = connection.execute(
+                "SELECT ai_verdict,final_decision FROM trade_ai_reviews"
+            ).fetchone()
+
+    assert counts["BUY"] == 1
+    assert counts["AI_REJECTED"] == 0
+    assert "ZORUNLU GÜNLÜK KOTA SİNYALİ" in message
+    assert "KOTA İÇİN DANIŞMAN, VETO DEĞİL" in message
+    assert "AKSİYON ALMA" not in message
+    assert persisted == ("REJECT", "BUY")
 
 
 def test_required_ai_unavailable_blocks_and_never_logs_api_key(caplog):

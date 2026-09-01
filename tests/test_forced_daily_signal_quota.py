@@ -141,6 +141,7 @@ def test_quota_stops_after_explicit_daily_maximum(monkeypatch):
 
 def test_recent_ai_rejection_rotates_candidate(monkeypatch):
     monkeypatch.setenv("FORCED_DAILY_SIGNAL_TARGET", "5")
+    monkeypatch.setenv("FORCED_QUOTA_AI_VETO_ENABLED", "true")
     pending = _pending("EUR/SEK")
     promoted = _apply_forced_daily_signal_quota(
         pending,
@@ -149,6 +150,20 @@ def test_recent_ai_rejection_rotates_candidate(monkeypatch):
     )
     assert promoted == 0
     assert pending[0]["analysis"].decision == Decision.WAIT
+
+
+def test_default_advisory_mode_retries_previous_ai_rejection(monkeypatch):
+    monkeypatch.delenv("FORCED_QUOTA_AI_VETO_ENABLED", raising=False)
+    pending = _pending("EUR/SEK")
+
+    promoted = _apply_forced_daily_signal_quota(
+        pending,
+        memory=_Memory(count=0, rejected={"EUR/SEK"}),
+        now=datetime(2026, 8, 31, 14, tzinfo=UTC),
+    )
+
+    assert promoted == 1
+    assert pending[0]["analysis"].decision == Decision.BUY
 
 
 def test_stale_candidate_is_never_forced(monkeypatch):
