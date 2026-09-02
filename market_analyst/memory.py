@@ -1199,6 +1199,7 @@ def _aggregate_no_signal_payloads(
     priorities: dict[str, object] = {}
     unavailable: dict[str, object] = {}
     near_misses: list[object] = []
+    ai_reviews: dict[tuple[str, ...], dict[str, object]] = {}
     for payload in payloads:
         current_priorities = payload.get("priority_symbols")
         if isinstance(current_priorities, dict):
@@ -1209,6 +1210,18 @@ def _aggregate_no_signal_payloads(
         current_near_misses = payload.get("near_misses")
         if isinstance(current_near_misses, list) and current_near_misses:
             near_misses = current_near_misses
+        current_ai_reviews = payload.get("ai_reviews")
+        if isinstance(current_ai_reviews, list):
+            for raw in current_ai_reviews:
+                if not isinstance(raw, dict):
+                    continue
+                key = tuple(str(raw.get(name, "")) for name in (
+                    "symbol", "direction", "web_status", "web_bias",
+                    "ai_verdict", "final_blocker", "ai_reason",
+                ))
+                existing = ai_reviews.get(key)
+                occurrences = int(existing.get("occurrences", 0)) + 1 if existing else 1
+                ai_reviews[key] = {**raw, "occurrences": occurrences}
     return {
         "window_started_at": window_started.isoformat(),
         "window_ended_at": window_ended.isoformat(),
@@ -1221,6 +1234,7 @@ def _aggregate_no_signal_payloads(
         "priority_symbols": priorities,
         "unavailable": unavailable,
         "near_misses": near_misses,
+        "ai_reviews": list(ai_reviews.values())[-8:],
     }
 
 

@@ -811,6 +811,19 @@ def _finalize_pending_analyses(
             if selected is not None:
                 selected_candidates = [selected]
     selected_candidate_ids = {id(item) for item in selected_candidates}
+    for item in selected_candidates:
+        candidate_analysis = item["analysis"]
+        item["ai_review_audit"] = {
+            "symbol": item["profile"].symbol,
+            "direction": candidate_analysis.decision.value,
+            "candidate_confidence": candidate_analysis.confidence,
+            "quality": candidate_analysis.setup_quality.value,
+            "web_status": "NOT_RUN", "web_bias": "UNKNOWN",
+            "web_confidence": 0, "web_summary": "Web araştırması henüz çalışmadı.",
+            "ai_verdict": "NOT_RUN", "ai_confidence": 0,
+            "ai_reason": "Nihai AI incelemesi henüz çalışmadı.",
+            "final_blocker": "PENDING",
+        }
     pipeline = {
         "deterministic_actionable": len(candidates), "ai_selected": len(selected_candidates),
         "deterministic_strict": 0,
@@ -858,6 +871,7 @@ def _finalize_pending_analyses(
                 counts["AI_REVIEW_BUDGET_NOT_SELECTED"] += 1
                 analysis = _ai_review_wait(analysis, "AI_REVIEW_BUDGET_NOT_SELECTED")
             elif id(item) in selected_candidate_ids:
+                ai_audit = item["ai_review_audit"]
                 web_research = None
                 if researcher is not None and (
                     web_required or researcher.should_research(analysis)
@@ -872,6 +886,13 @@ def _finalize_pending_analyses(
                     )
                     web_research = web_result.research
                     analysis = replace(analysis, web_research=web_research)
+                    if web_research is not None:
+                        ai_audit.update({
+                            "web_status": web_research.status.value,
+                            "web_bias": web_research.overall_web_bias.value,
+                            "web_confidence": web_research.confidence,
+                            "web_summary": web_research.summary,
+                        })
                 required_web_unavailable = web_required and (
                     (capital_protection and web_research is None)
                     or (
@@ -886,6 +907,10 @@ def _finalize_pending_analyses(
                     analysis = _ai_review_wait(
                         analysis, "WEB_RESEARCH_UNAVAILABLE",
                     )
+                    ai_audit.update({
+                        "ai_reason": "Zorunlu güncel web doğrulaması kullanılamadığı için AI son kontrolü çalıştırılmadı.",
+                        "final_blocker": "WEB_RESEARCH_UNAVAILABLE",
+                    })
                 else:
                     if web_research is None or web_research.status != TradeWebResearchStatus.UNAVAILABLE:
                         pipeline["web_passed"] += 1
@@ -900,6 +925,12 @@ def _finalize_pending_analyses(
                     )
                     review = review_result.review
                     analysis = replace(analysis, ai_review=review)
+                    ai_audit.update({
+                        "ai_verdict": review.verdict.value,
+                        "ai_confidence": review.confidence,
+                        "ai_reason": _trade_review_log_reason(review, web_research),
+                        "final_blocker": "PASS",
+                    })
                     LOG.info(
                         "AI_TRADE_REVIEW | symbol=%s | candidate=%s | quality=%s | "
                         "verdict=%s | confidence=%s | timing=%s | evidence_balance=%s | "
@@ -944,6 +975,7 @@ def _finalize_pending_analyses(
                                 review.verdict.value, block_code,
                             )
                         else:
+                            ai_audit["final_blocker"] = block_code
                             counts[block_code] += 1
                             memory.record_ai_review(
                                 reviewed_candidate, review, final_decision="WAIT",
@@ -987,6 +1019,14 @@ def _finalize_pending_analyses(
                         counts["LIVE_EXECUTION_BLOCKED"] += 1
                         counts["SETUP_WATCH"] += 1
                         pipeline["live_execution_blocks"] += 1
+                        if id(item) in selected_candidate_ids:
+                            item["ai_review_audit"].update({
+                                "final_blocker": "LIVE_EXECUTION_BLOCKED",
+                                "ai_reason": (
+                                    str(item["ai_review_audit"].get("ai_reason", ""))
+                                    + f" Son yürütme kontrolü: {live_error}"
+                                ).strip(),
+                            })
                         analysis = _live_execution_watch(analysis, (live_error,))
                     if live is not None:
                         LOG.info(
@@ -1030,13 +1070,22 @@ def _finalize_pending_analyses(
                             )
                         )
                         if not live.passed or manual_reference_block:
-                            counts["LIVE_EXECUTION_BLOCKED"] += 1
-                            counts["SETUP_WATCH"] += 1
-                            pipeline["live_execution_blocks"] += 1
                             blockers = tuple(live.blockers) + (
                                 ("CAPITAL_PROTECTION_REQUIRES_LIVE_BID_ASK",)
                                 if manual_reference_block else ()
                             )
+                            if id(item) in selected_candidate_ids:
+                                item["ai_review_audit"].update({
+                                    "final_blocker": "LIVE_EXECUTION_BLOCKED",
+                                    "ai_reason": (
+                                        str(item["ai_review_audit"].get("ai_reason", ""))
+                                        + " Son yürütme kontrolü: "
+                                        + "; ".join(blockers)
+                                    ).strip(),
+                                })
+                            counts["LIVE_EXECUTION_BLOCKED"] += 1
+                            counts["SETUP_WATCH"] += 1
+                            pipeline["live_execution_blocks"] += 1
                             analysis = _live_execution_watch(analysis, blockers)
                         else:
                             context = dict(analysis.review_context)
@@ -1049,6 +1098,8 @@ def _finalize_pending_analyses(
                 "confidence": analysis.confidence,
                 "news_macro": news_macro.narrative,
             }))
+            if id(item) in selected_candidate_ids:
+                item["ai_review_audit"]["final_decision"] = analysis.decision.value
             if analysis.decision.value not in {"BUY", "SELL"}:
                 if reviewed_candidate is not None and review is not None and not review_persisted:
                     memory.record_ai_review(
@@ -1060,6 +1111,11 @@ def _finalize_pending_analyses(
             cooldown_status = cooldown.status(profile.symbol, now=now)
             if not cooldown_status.allowed:
                 counts["COOLDOWN"] += 1
+                if id(item) in selected_candidate_ids:
+                    item["ai_review_audit"].update({
+                        "final_blocker": "COOLDOWN",
+                        "final_decision": "COOLDOWN",
+                    })
                 if reviewed_candidate is not None and review is not None and not review_persisted:
                     memory.record_ai_review(
                         reviewed_candidate, review, final_decision="COOLDOWN",
@@ -1088,6 +1144,11 @@ def _finalize_pending_analyses(
                 )
                 if not claim_status.allowed:
                     counts["COOLDOWN"] += 1
+                    if id(item) in selected_candidate_ids:
+                        item["ai_review_audit"].update({
+                            "final_blocker": "COOLDOWN",
+                            "final_decision": "COOLDOWN",
+                        })
                     LOG.warning(
                         "SIGNAL_DUPLICATE_SUPPRESSED | symbol=%s | candidate=%s | "
                         "forced_quota=%s | remaining_seconds=%s | "
@@ -1136,6 +1197,16 @@ def _finalize_pending_analyses(
                     cooldown.mark_sent(profile.symbol, analysis.decision.value, now=now)
             elif telegram_enabled:
                 pipeline["telegram_failed"] += 1
+                if id(item) in selected_candidate_ids:
+                    item["ai_review_audit"].update({
+                        "final_blocker": "TELEGRAM_DELIVERY_FAILED",
+                        "final_decision": "DELIVERY_FAILED",
+                    })
+            elif id(item) in selected_candidate_ids:
+                item["ai_review_audit"].update({
+                    "final_blocker": "TELEGRAM_DISABLED",
+                    "final_decision": "DELIVERY_DISABLED",
+                })
             if not delivered and cooldown_claimed_at is not None:
                 try:
                     cooldown.release_claim(
@@ -1817,6 +1888,10 @@ def _no_signal_scan_payload(
         "decisions": {name: int(counts.get(name, 0)) for name in decision_keys},
         "priority_symbols": priority_status,
         "near_misses": _near_miss_snapshot(pending),
+        "ai_reviews": [
+            dict(item["ai_review_audit"])
+            for item in pending if isinstance(item.get("ai_review_audit"), dict)
+        ],
         "unavailable": dict(unavailable_causes),
     }
 
@@ -1898,12 +1973,40 @@ def _render_no_signal_report(summary: dict[str, object]) -> str:
                 f"• {miss.get('symbol')} {miss.get('direction')} %{miss.get('confidence')} "
                 f"({miss.get('quality')}) — {miss.get('blocker')} | RR {rr}/{required}"
             )
+    ai_reviews = summary.get("ai_reviews", [])
+    if isinstance(ai_reviews, list) and ai_reviews:
+        lines.extend(["", "AI/WEB İNCELEME DETAYI"])
+        for audit in ai_reviews[:8]:
+            if not isinstance(audit, dict):
+                continue
+            occurrence = int(audit.get("occurrences", 1))
+            repeated = f" ×{occurrence}" if occurrence > 1 else ""
+            lines.append(
+                f"• {audit.get('symbol')} {audit.get('direction')} "
+                f"%{audit.get('candidate_confidence')} ({audit.get('quality')}){repeated}"
+            )
+            lines.append(
+                f"  Web: {audit.get('web_status', 'NOT_RUN')} / "
+                f"{audit.get('web_bias', 'UNKNOWN')} %{audit.get('web_confidence', 0)} — "
+                f"{_report_text(audit.get('web_summary'), 140)}"
+            )
+            lines.append(
+                f"  AI: {audit.get('ai_verdict', 'NOT_RUN')} "
+                f"%{audit.get('ai_confidence', 0)} | Son kapı: "
+                f"{audit.get('final_blocker', 'UNKNOWN')} — "
+                f"{_report_text(audit.get('ai_reason'), 220)}"
+            )
     lines.extend([
         "",
         "SONUÇ",
         "Bot kota doldurmak için rastgele işlem üretmedi. Bir sonraki sinyal ancak bütün zorunlu teknik, RR, AI/web ve yürütme kontrolleri birlikte geçerse gönderilecek.",
     ])
     return "\n".join(lines)
+
+
+def _report_text(value: object, limit: int) -> str:
+    normalized = " ".join(str(value or "Bilgi yok.").split())
+    return normalized if len(normalized) <= limit else normalized[:limit - 1].rstrip() + "…"
 
 
 def _maybe_send_no_signal_report(memory, now: datetime) -> bool:
