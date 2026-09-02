@@ -131,6 +131,22 @@ def _render_actionable_analysis(
         f"{stop_distance / unit_size:.1f} {unit} | {stop_atr:.2f} ATR",
         "",
     ]
+    if context.get("capital_protection_mode") is True:
+        risk_percent = float(context.get("recommended_risk_percent") or 0.0)
+        risk_tier = str(context.get("risk_tier") or "TEMKİNLİ")
+        strategy_version = str(context.get("strategy_version") or "strict")
+        protection_lines = [
+            "🛡️ SERMAYE KORUMA MODU",
+            f"Strateji: {strategy_version} | Risk kademesi: {risk_tier} | Önerilen özsermaye riski: %{risk_percent:.2f}",
+            "Lotu sabit seçme; IG'deki güncel giriş-SL mesafesine göre hesapla.",
+        ]
+        if context.get("paper_only") is True:
+            protection_lines.extend([
+                "🧪 SADECE DEMO / KAĞIT TAKİP",
+                "Bu sinyalle gerçek para işlemi açma; performans doğrulama örneklemine kaydediliyor.",
+            ])
+        protection_lines.append("")
+        lines[3:3] = protection_lines
     if context.get("forced_daily_quota") is True:
         quota_mode = context.get("forced_quota_mode")
         quota_warning = (

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import csv
 import json
+import os
 import sqlite3
 from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
@@ -23,7 +25,121 @@ class AnalysisMemory:
         path = path.resolve()
         path.parent.mkdir(parents=True, exist_ok=True)
         self.database_path = str(path)
+        configured_journal = os.getenv("SENT_TRADE_JOURNAL_PATH", "").strip()
+        journal_path = Path(configured_journal).expanduser() if configured_journal else path.parent / "sent_trade_journal.csv"
+        if not journal_path.is_absolute():
+            journal_path = path.parent / journal_path
+        self.trade_journal_path = str(journal_path.resolve())
         self._initialize()
+
+    def export_sent_trade_journal(self) -> Path:
+        """Export only confirmed Telegram signals to one human-editable CSV.
+
+        The automatic columns are rebuilt from SQLite. Manually entered execution
+        fields are preserved by signal id, because a Telegram signal is not proof
+        that the user actually opened a broker position.
+        """
+        destination = Path(self.trade_journal_path)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        manual_columns = (
+            "gercek_islem_acildi", "gercek_lot", "gercek_giris",
+            "gercek_cikis", "gercek_pnl_usd", "bakiye_usd", "kullanici_notu",
+        )
+        preserved: dict[str, dict[str, str]] = {}
+        if destination.is_file():
+            with destination.open("r", newline="", encoding="utf-8-sig") as handle:
+                reader = csv.DictReader(handle)
+                if reader.fieldnames and "sinyal_id" in reader.fieldnames:
+                    for row in reader:
+                        signal_id = str(row.get("sinyal_id") or "").strip()
+                        if signal_id:
+                            preserved[signal_id] = {
+                                name: str(row.get(name) or "") for name in manual_columns
+                            }
+
+        with closing(sqlite3.connect(self.database_path)) as connection:
+            rows = connection.execute(
+                """SELECT a.id,a.created_at,a.telegram_sent_at,a.symbol,a.decision,
+                a.confidence,a.regime,a.setup_quality,a.ai_verdict,a.payload,
+                a.outcome,a.r_multiple,p.entry,p.entry_low,p.entry_high,
+                p.entry_source,p.invalidation,p.tp1,p.tp2,p.activated_at
+                FROM analyses a JOIN pending_signals p ON p.analysis_id=a.id
+                WHERE a.telegram_sent=1
+                ORDER BY COALESCE(a.telegram_sent_at,a.created_at),a.id"""
+            ).fetchall()
+            snapshots = connection.execute(
+                """SELECT s.analysis_id,s.horizon,s.outcome
+                FROM signal_snapshots s JOIN analyses a ON a.id=s.analysis_id
+                WHERE a.telegram_sent=1"""
+            ).fetchall()
+        horizon_outcomes = {
+            (str(analysis_id), str(horizon)): str(outcome)
+            for analysis_id, horizon, outcome in snapshots
+        }
+        headers = (
+            "sinyal_id", "telegram_gonderim_zamani", "sinyal_zamani", "sembol",
+            "yon", "kalite", "guven", "rejim", "zorunlu_kota_sinyali",
+            "ai_karari", "giris_alt", "giris_ust", "takip_girisi",
+            "giris_kaynagi", "stop", "tp1", "tp2", "rr_tp1", "tetiklendi",
+            "sonuc_15dk", "sonuc_1s", "sonuc_4s", "nihai_sonuc",
+            "r_katsayisi", *manual_columns,
+        )
+        export_rows: list[dict[str, object]] = []
+        for row in rows:
+            (
+                signal_id, created_at, sent_at, symbol, decision, confidence,
+                regime, quality, ai_verdict, payload_json, outcome, r_multiple,
+                entry, entry_low, entry_high, entry_source, stop, tp1, tp2,
+                activated_at,
+            ) = row
+            try:
+                payload = json.loads(payload_json)
+            except (TypeError, ValueError, json.JSONDecodeError):
+                payload = {}
+            context = payload.get("review_context", {}) if isinstance(payload, dict) else {}
+            context = context if isinstance(context, dict) else {}
+            risk = abs(float(entry) - float(stop))
+            rr_tp1 = abs(float(tp1) - float(entry)) / risk if risk else None
+            item: dict[str, object] = {
+                "sinyal_id": signal_id,
+                "telegram_gonderim_zamani": sent_at or "",
+                "sinyal_zamani": created_at,
+                "sembol": symbol,
+                "yon": decision,
+                "kalite": quality,
+                "guven": confidence,
+                "rejim": regime,
+                "zorunlu_kota_sinyali": "EVET" if context.get("forced_daily_quota") is True else "HAYIR",
+                "ai_karari": ai_verdict or "YOK",
+                "giris_alt": entry_low,
+                "giris_ust": entry_high,
+                "takip_girisi": entry,
+                "giris_kaynagi": entry_source,
+                "stop": stop,
+                "tp1": tp1,
+                "tp2": "" if tp2 is None else tp2,
+                "rr_tp1": "" if rr_tp1 is None else round(rr_tp1, 4),
+                "tetiklendi": "EVET" if activated_at else "HAYIR",
+                "sonuc_15dk": horizon_outcomes.get((str(signal_id), "15m"), "BEKLIYOR"),
+                "sonuc_1s": horizon_outcomes.get((str(signal_id), "1h"), "BEKLIYOR"),
+                "sonuc_4s": horizon_outcomes.get((str(signal_id), "4h"), "BEKLIYOR"),
+                "nihai_sonuc": outcome or "BEKLIYOR",
+                "r_katsayisi": "" if r_multiple is None else r_multiple,
+            }
+            item.update(preserved.get(str(signal_id), {name: "" for name in manual_columns}))
+            export_rows.append(item)
+
+        temporary = destination.with_name(f".{destination.name}.{uuid4().hex}.tmp")
+        try:
+            with temporary.open("w", newline="", encoding="utf-8-sig") as handle:
+                writer = csv.DictWriter(handle, fieldnames=headers)
+                writer.writeheader()
+                writer.writerows(export_rows)
+            os.replace(temporary, destination)
+        finally:
+            if temporary.exists():
+                temporary.unlink()
+        return destination
 
     def persistence_counts(self) -> dict[str, int]:
         with closing(sqlite3.connect(self.database_path)) as connection:
@@ -169,6 +285,101 @@ class AnalysisMemory:
                     pipeline.get("web_budget_blocks", 0),
                     pipeline.get("trade_ai_budget_blocks", 0),
                 ),
+            )
+
+    def record_no_signal_scan(
+        self, created_at: datetime, *, assets: int, telegram_sent: int,
+        payload: dict[str, object],
+    ) -> None:
+        """Persist one scan's diagnostic evidence for the four-hour report."""
+        with closing(sqlite3.connect(self.database_path)) as connection, connection:
+            connection.execute(
+                """INSERT INTO no_signal_scan_diagnostics
+                (created_at,assets,telegram_sent,payload) VALUES(?,?,?,?)""",
+                (
+                    created_at.astimezone(UTC).isoformat(), int(assets),
+                    int(telegram_sent), json.dumps(payload, default=str),
+                ),
+            )
+
+    def prepare_no_signal_report(
+        self, now: datetime, *, interval_hours: float = 4.0,
+    ) -> dict[str, object] | None:
+        """Return an aggregate only after a complete signal-free window.
+
+        A successfully delivered BUY/SELL starts a fresh window immediately.
+        Report delivery is acknowledged separately so a failed Telegram call
+        cannot silently consume the report.
+        """
+        now = now.astimezone(UTC)
+        interval = timedelta(hours=max(0.25, float(interval_hours)))
+        with closing(sqlite3.connect(self.database_path)) as connection, connection:
+            state = connection.execute(
+                """SELECT window_started_at FROM no_signal_report_state
+                WHERE report_type='FOUR_HOUR'"""
+            ).fetchone()
+            if state is None:
+                first = connection.execute(
+                    "SELECT MIN(created_at) FROM no_signal_scan_diagnostics"
+                ).fetchone()[0]
+                if first is None:
+                    return None
+                window_started = _parse_utc_datetime(first)
+                connection.execute(
+                    """INSERT INTO no_signal_report_state
+                    (report_type,window_started_at,last_sent_at)
+                    VALUES('FOUR_HOUR',?,NULL)""",
+                    (window_started.isoformat(),),
+                )
+            else:
+                window_started = _parse_utc_datetime(state[0])
+
+            rows = connection.execute(
+                """SELECT created_at,assets,telegram_sent,payload
+                FROM no_signal_scan_diagnostics
+                WHERE created_at>=? AND created_at<=? ORDER BY created_at""",
+                (window_started.isoformat(), now.isoformat()),
+            ).fetchall()
+            if not rows:
+                return None
+            last_real_signal = next(
+                (row for row in reversed(rows) if int(row[2]) > 0), None,
+            )
+            if last_real_signal is not None:
+                # The next no-signal period starts after this scan. Moving the
+                # boundary to now avoids reporting a partial four-hour window.
+                connection.execute(
+                    """UPDATE no_signal_report_state SET window_started_at=?
+                    WHERE report_type='FOUR_HOUR'""",
+                    (now.isoformat(),),
+                )
+                return None
+            if now - window_started < interval:
+                return None
+
+            payloads: list[dict[str, object]] = []
+            for row in rows:
+                try:
+                    decoded = json.loads(row[3])
+                except (TypeError, ValueError, json.JSONDecodeError):
+                    decoded = {}
+                payloads.append(decoded if isinstance(decoded, dict) else {})
+            return _aggregate_no_signal_payloads(
+                payloads, window_started=window_started, window_ended=now,
+                scan_count=len(rows), assets=int(rows[-1][1]),
+            )
+
+    def mark_no_signal_report_sent(self, sent_at: datetime) -> None:
+        sent_at = sent_at.astimezone(UTC)
+        with closing(sqlite3.connect(self.database_path)) as connection, connection:
+            connection.execute(
+                """INSERT INTO no_signal_report_state
+                (report_type,window_started_at,last_sent_at)
+                VALUES('FOUR_HOUR',?,?)
+                ON CONFLICT(report_type) DO UPDATE SET
+                window_started_at=excluded.window_started_at,
+                last_sent_at=excluded.last_sent_at""",
+                (sent_at.isoformat(), sent_at.isoformat()),
             )
 
     def signal_delivery_status(self, now: datetime) -> dict[str, int | str]:
@@ -749,6 +960,35 @@ class AnalysisMemory:
             })
         return tuple(reports)
 
+    def strategy_performance(self, strategy_version: str, *, limit: int = 8) -> dict[str, float | int]:
+        """Return resolved 4h outcomes for one explicitly versioned strategy."""
+        wanted = max(1, int(limit))
+        with closing(sqlite3.connect(self.database_path)) as connection:
+            rows = connection.execute(
+                """SELECT s.outcome,a.payload
+                FROM signal_snapshots s JOIN analyses a ON a.id=s.analysis_id
+                WHERE s.horizon='4h' AND s.outcome IN ('WIN','LOSS','BREAKEVEN')
+                ORDER BY a.created_at DESC,s.rowid DESC"""
+            ).fetchall()
+        outcomes: list[str] = []
+        for outcome, payload_json in rows:
+            try:
+                payload = json.loads(payload_json)
+            except (TypeError, ValueError, json.JSONDecodeError):
+                continue
+            context = payload.get("review_context", {}) if isinstance(payload, dict) else {}
+            if not isinstance(context, dict) or context.get("strategy_version") != strategy_version:
+                continue
+            outcomes.append(str(outcome))
+            if len(outcomes) >= wanted:
+                break
+        wins = sum(value == "WIN" for value in outcomes)
+        losses = sum(value == "LOSS" for value in outcomes)
+        return {
+            "sample_size": len(outcomes), "wins": wins, "losses": losses,
+            "win_rate": round(wins / len(outcomes) * 100, 2) if outcomes else 0.0,
+        }
+
     def _initialize(self) -> None:
         with closing(sqlite3.connect(self.database_path)) as connection, connection:
             connection.execute(
@@ -833,6 +1073,21 @@ class AnalysisMemory:
                 "ON signal_pipeline_scans(created_at)"
             )
             connection.execute(
+                """CREATE TABLE IF NOT EXISTS no_signal_scan_diagnostics (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,created_at TEXT NOT NULL,
+                assets INTEGER NOT NULL,telegram_sent INTEGER NOT NULL,
+                payload TEXT NOT NULL)"""
+            )
+            connection.execute(
+                """CREATE INDEX IF NOT EXISTS no_signal_scan_created_at
+                ON no_signal_scan_diagnostics(created_at)"""
+            )
+            connection.execute(
+                """CREATE TABLE IF NOT EXISTS no_signal_report_state (
+                report_type TEXT PRIMARY KEY,window_started_at TEXT NOT NULL,
+                last_sent_at TEXT)"""
+            )
+            connection.execute(
                 """CREATE TABLE IF NOT EXISTS setup_watches (
                 symbol TEXT NOT NULL,direction TEXT NOT NULL,created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL,expires_at TEXT NOT NULL,
@@ -911,6 +1166,61 @@ def _realized_segment(rows) -> dict[str, float | int | None]:
         "sample_size": count,
         "wins": wins,
         "win_rate": round(wins / count * 100, 2) if count else None,
+    }
+
+
+def _parse_utc_datetime(value: str) -> datetime:
+    parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
+
+
+def _sum_numeric_maps(
+    payloads: list[dict[str, object]], field: str,
+) -> dict[str, int]:
+    result: dict[str, int] = {}
+    for payload in payloads:
+        values = payload.get(field)
+        if not isinstance(values, dict):
+            continue
+        for name, value in values.items():
+            try:
+                result[str(name)] = result.get(str(name), 0) + int(value)
+            except (TypeError, ValueError):
+                continue
+    return result
+
+
+def _aggregate_no_signal_payloads(
+    payloads: list[dict[str, object]], *, window_started: datetime,
+    window_ended: datetime, scan_count: int, assets: int,
+) -> dict[str, object]:
+    priorities: dict[str, object] = {}
+    unavailable: dict[str, object] = {}
+    near_misses: list[object] = []
+    for payload in payloads:
+        current_priorities = payload.get("priority_symbols")
+        if isinstance(current_priorities, dict):
+            priorities.update(current_priorities)
+        current_unavailable = payload.get("unavailable")
+        if isinstance(current_unavailable, dict):
+            unavailable.update(current_unavailable)
+        current_near_misses = payload.get("near_misses")
+        if isinstance(current_near_misses, list) and current_near_misses:
+            near_misses = current_near_misses
+    return {
+        "window_started_at": window_started.isoformat(),
+        "window_ended_at": window_ended.isoformat(),
+        "scan_count": int(scan_count), "assets": int(assets),
+        "instrument_evaluations": int(scan_count) * int(assets),
+        "blockers": _sum_numeric_maps(payloads, "blockers"),
+        "funnel": _sum_numeric_maps(payloads, "funnel"),
+        "pipeline": _sum_numeric_maps(payloads, "pipeline"),
+        "decisions": _sum_numeric_maps(payloads, "decisions"),
+        "priority_symbols": priorities,
+        "unavailable": unavailable,
+        "near_misses": near_misses,
     }
 
 
