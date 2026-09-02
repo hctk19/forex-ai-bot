@@ -37,6 +37,28 @@ def minimum_fx_stop_atr() -> float:
     return max(MINIMUM_FX_STOP_ATR, configured)
 
 
+def minimum_stop_atr(asset_class: AssetClass) -> float:
+    """Return the strict stop floor shared by planning and final safety."""
+    defaults = {
+        AssetClass.FOREX: MINIMUM_FX_STOP_ATR,
+        AssetClass.INDEX: 1.00,
+        AssetClass.METAL: 1.10,
+        AssetClass.ENERGY: 1.10,
+        AssetClass.CRYPTO: 1.20,
+    }
+    if asset_class == AssetClass.FOREX:
+        return minimum_fx_stop_atr()
+    default = defaults[asset_class]
+    raw = os.getenv(f"STRICT_MIN_STOP_ATR_{asset_class.value.upper()}", str(default))
+    try:
+        configured = float(raw)
+    except (TypeError, ValueError):
+        configured = default
+    if not isfinite(configured) or configured <= 0:
+        configured = default
+    return configured
+
+
 def stop_atr_below_floor(actual: float, minimum: float) -> bool:
     """Compare ATR floors without rejecting an exactly normalized float."""
     return actual < minimum and not isclose(

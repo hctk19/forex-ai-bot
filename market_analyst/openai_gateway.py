@@ -51,9 +51,13 @@ class OpenAIGateway:
     def __init__(self, database_path: str | Path) -> None:
         self.database_path = str(database_path)
         Path(self.database_path).parent.mkdir(parents=True, exist_ok=True)
-        self.max_calls_per_scan = _limit("OPENAI_MAX_CALLS_PER_SCAN", 3)
+        # Legacy deployments commonly carry 2/0 here.  That combination makes
+        # NEWS_AI permanently unreachable and leaves too little room for the
+        # later web + trade review.  Keep the daily hard cap unchanged, while
+        # migrating the per-scan floors required by the three-stage pipeline.
+        self.max_calls_per_scan = max(3, _limit("OPENAI_MAX_CALLS_PER_SCAN", 3))
         self.stage_limits = {
-            OpenAIStage.NEWS_AI: _limit("NEWS_AI_MAX_CALLS_PER_SCAN", 1),
+            OpenAIStage.NEWS_AI: max(1, _limit("NEWS_AI_MAX_CALLS_PER_SCAN", 1)),
             OpenAIStage.TRADE_AI: _limit("TRADE_AI_MAX_CALLS_PER_SCAN", 1),
             OpenAIStage.WEB_RESEARCH: _limit("WEB_RESEARCH_MAX_CALLS_PER_SCAN", 1),
             OpenAIStage.LEGACY: _limit("LEGACY_MAX_CALLS_PER_SCAN", 1),

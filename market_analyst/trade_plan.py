@@ -11,7 +11,7 @@ from .assets import AssetClass, get_asset_profile
 from .execution_distance import (
     MINIMUM_FX_STOP_PIPS,
     instrument_distance_unit,
-    minimum_fx_stop_atr,
+    minimum_stop_atr,
 )
 from .models import (
     PriceZone, TargetBreakoutWatchPlan, Timeframe, TradeIdea,
@@ -92,7 +92,7 @@ def build_trade_plan(
             "Yapısal stop girişin doğru tarafında sonlu ve pozitif bir fiyat üretmiyor.",
         )
 
-    stop, safe_stop_note = _normalize_safe_fx_stop(
+    stop, safe_stop_note = _normalize_safe_stop(
         audit_symbol=audit_symbol,
         direction=direction,
         reference_price=reference_price,
@@ -293,11 +293,11 @@ def build_trade_plan(
     return idea, validation
 
 
-def _normalize_safe_fx_stop(
+def _normalize_safe_stop(
     *, audit_symbol: str, direction: TrendDirection, reference_price: float,
     structural_stop: float, setup_atr: float, stop_zone: PriceZone,
 ) -> tuple[float, str | None]:
-    """Widen a real FX structural stop to the manual-execution safety floor.
+    """Widen a real structural stop to the final strict-safety floor.
 
     The stop is only moved farther beyond the already validated invalidation
     zone.  Targets are not moved; the caller recomputes every RR value from
@@ -305,19 +305,20 @@ def _normalize_safe_fx_stop(
     holds.  This removes the starvation bug without allowing a tight stop to
     bypass the execution-distance gate.
     """
-    if os.getenv("SAFE_FX_STOP_NORMALIZATION_ENABLED", "true").strip().lower() != "true":
+    enabled = os.getenv(
+        "SAFE_STOP_NORMALIZATION_ENABLED",
+        os.getenv("SAFE_FX_STOP_NORMALIZATION_ENABLED", "true"),
+    )
+    if enabled.strip().lower() != "true":
         return structural_stop, None
     try:
         profile = get_asset_profile(audit_symbol)
     except (KeyError, ValueError):
         return structural_stop, None
-    if profile.asset_class != AssetClass.FOREX:
-        return structural_stop, None
     unit_size, unit = instrument_distance_unit(audit_symbol, profile)
-    required_distance = max(
-        MINIMUM_FX_STOP_PIPS * unit_size,
-        minimum_fx_stop_atr() * setup_atr,
-    )
+    required_distance = minimum_stop_atr(profile.asset_class) * setup_atr
+    if profile.asset_class == AssetClass.FOREX:
+        required_distance = max(MINIMUM_FX_STOP_PIPS * unit_size, required_distance)
     original_distance = abs(reference_price - structural_stop)
     if original_distance + max(1e-12, reference_price * 1e-12) >= required_distance:
         return structural_stop, None

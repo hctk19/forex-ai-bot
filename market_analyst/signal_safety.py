@@ -15,7 +15,7 @@ from typing import Mapping, Sequence
 
 from .assets import AssetClass, get_asset_profile
 from .decision import ExecutionQuality
-from .execution_distance import minimum_fx_stop_atr, stop_atr_below_floor
+from .execution_distance import minimum_stop_atr, stop_atr_below_floor
 from .models import Decision, MarketAnalysis, MarketRegime, SetupQuality
 
 
@@ -432,17 +432,7 @@ def assess_live_execution(
 
 
 def _minimum_stop_atr(asset_class: AssetClass) -> float:
-    defaults = {
-        AssetClass.FOREX: 1.00,
-        AssetClass.INDEX: 1.00,
-        AssetClass.METAL: 1.10,
-        AssetClass.ENERGY: 1.10,
-        AssetClass.CRYPTO: 1.20,
-    }
-    if asset_class == AssetClass.FOREX:
-        return minimum_fx_stop_atr()
-    name = f"STRICT_MIN_STOP_ATR_{asset_class.value.upper()}"
-    return _env_float(name, defaults[asset_class])
+    return minimum_stop_atr(asset_class)
 
 
 def _opposing_zone(analysis: MarketAnalysis) -> str | None:
