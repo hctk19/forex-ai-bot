@@ -11,6 +11,7 @@ import logging
 import os
 import sqlite3
 import threading
+import time
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -59,9 +60,15 @@ class CommodityCandleStore:
 
     def status(self) -> PersistenceStatus:
         self._ensure_initialized()
+        sqlite_persistent = (
+            self.backend == "sqlite"
+            and os.getenv("V2_PERSISTENT_STORAGE", "false").lower() == "true"
+            and self.sqlite_path.parent.resolve()
+            == Path(os.getenv("V2_STATE_DIR", ".")).expanduser().resolve()
+        )
         return PersistenceStatus(
-            self.backend, self.backend == "postgres",
-            "OK" if self.backend == "postgres" else self._fallback_reason,
+            self.backend, self.backend == "postgres" or sqlite_persistent,
+            "OK" if self.backend == "postgres" or sqlite_persistent else self._fallback_reason,
             self.count(),
         )
 
@@ -215,18 +222,34 @@ class CommodityCandleStore:
             if self._backend is not None:
                 return
             if self.database_url:
-                try:
-                    with self._postgres_connection() as connection:
-                        self._create_schema(connection, postgres=True)
-                        connection.commit()
-                    self._backend = "postgres"
-                    return
-                except Exception as exc:
-                    self._fallback_reason = "POSTGRES_UNAVAILABLE"
-                    LOG.warning(
-                        "PERSISTENCE_POSTGRES_UNAVAILABLE | error_type=%s | action=SQLITE_FALLBACK",
-                        type(exc).__name__,
-                    )
+                attempts = max(1, int(os.getenv("DATABASE_CONNECT_RETRIES", "3")))
+                last_error: Exception | None = None
+                for attempt in range(1, attempts + 1):
+                    try:
+                        with self._postgres_connection() as connection:
+                            self._create_schema(connection, postgres=True)
+                            connection.commit()
+                        self._backend = "postgres"
+                        if attempt > 1:
+                            LOG.info(
+                                "PERSISTENCE_POSTGRES_RECOVERED | attempt=%s/%s",
+                                attempt, attempts,
+                            )
+                        return
+                    except Exception as exc:
+                        last_error = exc
+                        if attempt < attempts:
+                            LOG.warning(
+                                "PERSISTENCE_POSTGRES_RETRY | attempt=%s/%s | error_type=%s",
+                                attempt, attempts, type(exc).__name__,
+                            )
+                            time.sleep(min(1.0, 0.25 * attempt))
+                self._fallback_reason = "POSTGRES_UNAVAILABLE"
+                LOG.warning(
+                    "PERSISTENCE_POSTGRES_UNAVAILABLE | attempts=%s | error_type=%s | "
+                    "action=SQLITE_PERSISTENT_FALLBACK",
+                    attempts, type(last_error).__name__ if last_error else "Unknown",
+                )
             self._backend = "sqlite"
             with closing(sqlite3.connect(self.sqlite_path, timeout=30)) as connection:
                 self._create_schema(connection, postgres=False)

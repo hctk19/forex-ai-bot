@@ -6,6 +6,7 @@ import json
 import itertools
 import logging
 import os
+import shutil
 import threading
 import time
 import uuid
@@ -80,6 +81,12 @@ _TELEGRAM_DELIVERY_META: dict[str, object] = {
     "http_status": None, "error_type": "UNAVAILABLE",
     "chunks_total": 0, "chunks_sent": 0, "partial_delivery": False,
 }
+_PERSISTENT_STATE_FILES = (
+    "market_analyst.db", "market_analyst.db-wal", "market_analyst.db-shm",
+    "sent_trade_journal.csv", "commodity_candles.sqlite3",
+    "ig_market_data.sqlite3", "yfinance_cache.sqlite3",
+    "twelvedata_cache.sqlite3",
+)
 
 
 def main() -> None:
@@ -123,21 +130,68 @@ def _state_database_path() -> Path:
 
 def _configure_default_state_dir() -> None:
     """Use Render's conventional persistent mount when it is available."""
-    if os.getenv("V2_STATE_DIR", "").strip():
+    project_root = Path(__file__).resolve().parent.parent
+    configured = os.getenv("V2_STATE_DIR", "").strip()
+    if configured:
+        configured_path = Path(configured).expanduser()
+        if not configured_path.is_absolute():
+            configured_path = project_root / configured_path
+        persistent_requested = (
+            os.getenv("V2_PERSISTENT_STORAGE", "false").lower() == "true"
+        )
+        if persistent_requested and not configured_path.exists():
+            os.environ["V2_STATE_DIR"] = str(project_root)
+            os.environ["V2_PERSISTENT_STORAGE"] = "false"
+            LOG.warning(
+                "PERSISTENT_STATE_MOUNT_MISSING | configured=%s | "
+                "fallback=%s | action=ATTACH_RENDER_DISK",
+                configured_path, project_root,
+            )
+            return
+        configured_path.mkdir(parents=True, exist_ok=True)
+        os.environ["V2_STATE_DIR"] = str(configured_path.resolve())
+        if persistent_requested:
+            LOG.info(
+                "PERSISTENT_STATE_CONFIGURED | state_dir=%s | source=ENVIRONMENT",
+                configured_path.resolve(),
+            )
         return
     render_disk = Path("/var/data")
     if render_disk.is_dir() and os.access(render_disk, os.W_OK):
+        migrated = _migrate_existing_state(project_root, render_disk)
         os.environ["V2_STATE_DIR"] = str(render_disk)
-        os.environ.setdefault("V2_PERSISTENT_STORAGE", "true")
+        os.environ["V2_PERSISTENT_STORAGE"] = "true"
         LOG.info(
-            "PERSISTENT_STATE_AUTO_CONFIGURED | state_dir=%s | source=RENDER_DISK",
-            render_disk,
+            "PERSISTENT_STATE_AUTO_CONFIGURED | state_dir=%s | source=RENDER_DISK | "
+            "migrated_files=%s",
+            render_disk, migrated,
         )
     else:
+        os.environ["V2_PERSISTENT_STORAGE"] = "false"
         LOG.warning(
             "PERSISTENT_STATE_UNAVAILABLE | state_dir=%s | action=SET_V2_STATE_DIR_TO_PERSISTENT_DISK",
             render_disk,
         )
+
+
+def _migrate_existing_state(source_dir: Path, destination_dir: Path) -> int:
+    """Copy pre-mount state once, without overwriting newer disk history."""
+    destination_dir.mkdir(parents=True, exist_ok=True)
+    migrated = 0
+    for name in _PERSISTENT_STATE_FILES:
+        source = source_dir / name
+        destination = destination_dir / name
+        if not source.is_file() or destination.exists():
+            continue
+        try:
+            shutil.copy2(source, destination)
+            migrated += 1
+        except OSError as exc:
+            LOG.warning(
+                "PERSISTENT_STATE_MIGRATION_FAILED | file=%s | error_type=%s",
+                name, type(exc).__name__,
+            )
+    return migrated
 
 
 def _log_persistence_status(memory: AnalysisMemory, database_path: Path) -> None:
