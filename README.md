@@ -20,6 +20,14 @@ için persistent disk bağlayın, `V2_STATE_DIR` değerini diskin mutlak mount y
 disk olmadan Render'ın yerel dosya sistemi geçicidir; kod mevcut olmayan geçmiş
 kayıtları yeniden üretmez.
 
+Telegram tarafından başarıyla teslim edildiği doğrulanan BUY/SELL sinyalleri aynı
+kalıcı dizindeki `sent_trade_journal.csv` dosyasına otomatik aktarılır. Dosya; giriş
+bandı, SL/TP, kalite, güven, kota işareti ve 15 dakika/1 saat/4 saat sonuçlarını
+içerir. `gercek_*`, `bakiye_usd` ve `kullanici_notu` sütunları manuel broker
+kayıtları içindir ve dosya yenilenirken korunur. Bot Telegram sinyalinin gerçekten
+açıldığını varsaymaz ve gerçek P&L üretmez. Farklı yol gerekiyorsa
+`SENT_TRADE_JOURNAL_PATH` kullanılabilir.
+
 ## Piyasa verisi ve son fiyat
 
 `XAU/USD`, `XAG/USD`, `WTI`, `BRENT` ve `NATGAS` tarihsel mumlarında IG kalıcı CHART/REST ailesi, ardından açıkça `proxy_type=futures` olarak işaretlenen Yahoo kontratları kullanılır. TwelveData emtia rotası varsayılan olarak kapalıdır. Yahoo'nun native M15 serisi güncel değilse yalnız tam ve bitişik üç M5 mumundan güvenli M15 üretilir; M5 de güncel değilse sistem toleransı genişletmez ve sinyali engeller.
@@ -45,6 +53,53 @@ Aktif günlerde daha yüksek sinyal kapasitesi için Render'da `OPENAI_MAX_CALLS
 Üretilen BUY/SELL planları SQLite içinde giriş bandı, son yürütme referansı, SL ve TP seviyeleriyle tutulur. Normal modda bu referans gerçek IG bid/ask işlem fiyatıdır; açıkça uyarılan gecikmeli emtia modunda tamamlanmış IG M5 kapanışıdır. İşlem giriş bandına değmeden sonuçlandırılmaz; girişten sonra TP1/SL sırası kapanmış mumlarla değerlendirilir. Aynı mum içinde hem TP1 hem SL görülürse sıra bilinmediği için sonuç `AMBIGUOUS`, tetiklenmediyse `NOT_TRIGGERED`, dört saat içinde ikisi de olmadıysa `UNRESOLVED` kalır. Yalnız kesin WIN/LOSS sonuçları realized winrate ve art arda kayıp korumasına girer. Art arda üç gerçek 4h kayıpta yeni sinyaller varsayılan olarak 12 saat `SETUP_WATCH` durumuna alınır; süre dolunca koruma otomatik açılır.
 
 Telegram varsayılan olarak kapalıdır. Çıktıyı doğruladıktan sonra `V2_TELEGRAM_ENABLED=true` kullanın. Reddedilmiş adaylar actionable BUY/SELL olarak gönderilmez.
+
+## Dört saatlik sinyal-yok Telegram raporu
+
+`NO_SIGNAL_REPORT_ENABLED=true` iken dört saat boyunca Telegram'a doğrulanmış
+bir BUY/SELL gönderilmezse bot tek bir ayrıntılı durum raporu yollar. Rapor her
+beş dakikalık taramada tekrar edilmez. Başarıyla gönderildikten sonra yeni dört
+saatlik pencere başlar; arada gerçek bir sinyal gönderilirse sinyal-yok sayacı
+da o anda sıfırlanır.
+
+Rapor SQLite üzerinde kalıcı biriken gerçek tarama kanıtlarından üretilir:
+tarama ve enstrüman sayısı, en sık hard-block nedenleri, ham BUY/SELL yönlerinden
+RR ve kaliteye kadar sinyal hunisi, AI/web inceleme sayıları, XAU/USD, XAG/USD,
+BRENT, WTI, NATGAS ve NAS100 için son durum ile en yakın üç aday gösterilir.
+Rapor için OpenAI çağrısı yapılmaz ve işlem kotası zorlanmaz. Varsayılan süre
+`NO_SIGNAL_REPORT_INTERVAL_HOURS=4`; öncelikli liste
+`NO_SIGNAL_REPORT_PRIORITY_SYMBOLS` ile değiştirilebilir. Render yeniden
+başlasa bile pencerenin korunması için `V2_STATE_DIR` persistent diske bağlı
+olmalıdır.
+
+## Sermaye koruma modu
+
+`CAPITAL_PROTECTION_MODE=true` iken zorunlu günlük sinyal kotası, ortamda eski
+ayarlarla açık görünse bile çalışmaz. Aktif 48 enstrümanın tamamı her taramada
+değerlendirilir. Yalnız A+, en az `%68` güvenli, zorunlu
+güncel web araştırması ile nihai AI onayı alan ve gerçek IG bid/ask kontrolünden
+geçen adaylar gönderilebilir. XAU/USD, XAG/USD, WTI, BRENT ve NATGAS için IG
+fiyatı gecikmeli olduğunda en fazla 15 dakikalık tamamlanmış IG M5 referansı;
+piyasa açıklığı, giriş bandı ve RR yeniden doğrulanarak kullanılabilir. Bu yol
+spreadi doğrulanmış canlı fiyat sayılmaz ve Telegram mesajı işlem öncesi güncel
+IG fiyatı/spread kontrolünü zorunlu tutar. NAS100, SPX500, US30, GER40 ve UK100
+için de yalnız `STRICT` trend, güçlü teyit, A+, en az `%70` güven ve AI `APPROVE`
+koşuluyla aynı denetlenmiş tamamlanmış-IG-M5 yolu kullanılabilir. FX'te manuel
+M5 referansı sermaye koruma modunda yeterli sayılmaz. Günlük sinyal hedefi veya üst sınırı yoktur; aynı taramada geçen bütün
+adaylar ayrı ayrı AI/web kontrolü alır. Yeni stratejinin son sekiz kesin 4h
+sonucundaki başarı `%40` altına düşerse yeni sinyaller manuel incelemeye kadar
+kapanır. İki art arda kayıpta 48 saat koruma uygulanır.
+
+AI/web bütçesi aynı anda oluşan bütün adaylara yetmezse inceleme sırası
+XAU/XAG, Brent/WTI/NATGAS, NAS100 ve diğer endeksler, ardından Forex olacak
+şekilde fırsat kapasitesi yüksek gruplara öncelik verir. Bu öncelik hiçbir
+geçersiz kurulumu BUY/SELL'e yükseltmez.
+
+Risk sabit dolar tutarıyla verilmez. Sinyal güveni, AI güveni, teyit seviyesi ve
+rejime göre `%0.50` temkinli, `%0.75` standart veya `%1.00` seçkin özsermaye
+riski önerilir. Lot, IG'deki güncel giriş ile SL mesafesine göre ayrıca
+hesaplanmalıdır. Demo etiketi istenirse `CAPITAL_PROTECTION_PAPER_ONLY=true`
+olarak yeniden açılabilir.
 
 ## 26 Ağustos sinyal darboğazı düzeltmesi
 
