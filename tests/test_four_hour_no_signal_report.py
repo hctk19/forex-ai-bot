@@ -25,6 +25,15 @@ def _payload(*, trend=2, rr=1, symbol="XAU/USD"):
             "quality": "A+", "blocker": "MIN_RR", "actual_rr": 1.3,
             "minimum_rr": 1.7,
         }],
+        "ai_reviews": [{
+            "symbol": symbol, "direction": "BUY",
+            "candidate_confidence": 69, "quality": "A+",
+            "web_status": "COMPLETED", "web_bias": "MIXED",
+            "web_confidence": 62, "web_summary": "Güncel kaynaklar karışık.",
+            "ai_verdict": "REJECT", "ai_confidence": 74,
+            "ai_reason": "Giriş zamanlaması geç ve yakın direnç riski yüksek.",
+            "final_blocker": "AI_REJECTED", "final_decision": "WAIT",
+        }],
         "unavailable": {},
     }
 
@@ -53,6 +62,8 @@ def test_report_waits_for_complete_four_hour_window_and_persists(tmp_path):
     assert summary["blockers"]["TREND_ALIGNMENT"] == 5
     assert summary["blockers"]["MIN_RR"] == 2
     assert summary["priority_symbols"]["XAU/USD"]["blocker"] == "MIN_RR"
+    assert summary["ai_reviews"][0]["ai_verdict"] == "REJECT"
+    assert summary["ai_reviews"][0]["occurrences"] == 2
 
     memory.mark_no_signal_report_sent(end)
     assert memory.prepare_no_signal_report(end + timedelta(minutes=5)) is None
@@ -91,6 +102,7 @@ def test_report_text_explains_blockers_funnel_priorities_and_near_misses():
         "pipeline": {"ai_selected": 0, "trade_ai_approved": 0},
         "priority_symbols": _payload()["priority_symbols"],
         "near_misses": _payload()["near_misses"],
+        "ai_reviews": _payload()["ai_reviews"],
     }
     text = app._render_no_signal_report(summary)
     assert "4 SAATLİK SİNYAL YOK RAPORU" in text
@@ -99,6 +111,10 @@ def test_report_text_explains_blockers_funnel_priorities_and_near_misses():
     assert "SİNYAL HUNİSİ" in text
     assert "XAU/USD" in text
     assert "EN YAKIN ADAYLAR" in text
+    assert "AI/WEB İNCELEME DETAYI" in text
+    assert "Web: COMPLETED / MIXED %62" in text
+    assert "AI: REJECT %74 | Son kapı: AI_REJECTED" in text
+    assert "Giriş zamanlaması geç" in text
     assert "rastgele işlem üretmedi" in text
 
 
