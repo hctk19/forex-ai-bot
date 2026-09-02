@@ -103,6 +103,28 @@ def test_stage_limit_blocks_second_news_request_before_http(tmp_path):
     assert create.call_count == 1
 
 
+def test_news_stage_is_enabled_once_by_default(tmp_path, monkeypatch):
+    monkeypatch.delenv("NEWS_AI_MAX_CALLS_PER_SCAN", raising=False)
+    gateway = OpenAIGateway(tmp_path / "state.db")
+    gateway.begin_scan("instance", "news-default")
+    client, create = _client()
+    _gateway_request(gateway, OpenAIStage.NEWS_AI, "gpt-5-mini", client)
+    assert gateway.stage_calls(OpenAIStage.NEWS_AI) == 1
+    assert create.call_count == 1
+
+
+def test_legacy_two_zero_scan_config_is_migrated_without_raising_daily_cap(
+    tmp_path, monkeypatch,
+):
+    monkeypatch.setenv("OPENAI_MAX_CALLS_PER_SCAN", "2")
+    monkeypatch.setenv("NEWS_AI_MAX_CALLS_PER_SCAN", "0")
+    monkeypatch.setenv("OPENAI_MAX_CALLS_PER_DAY", "10")
+    gateway = OpenAIGateway(tmp_path / "state.db")
+    assert gateway.max_calls_per_scan == 3
+    assert gateway.stage_limits[OpenAIStage.NEWS_AI] == 1
+    assert gateway.max_calls_per_day == 10
+
+
 def test_daily_call_limit_is_transactionally_shared(tmp_path, monkeypatch):
     monkeypatch.setenv("OPENAI_MAX_CALLS_PER_DAY", "1")
     database = tmp_path / "state.db"

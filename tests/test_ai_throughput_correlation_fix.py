@@ -265,9 +265,9 @@ def test_delivery_telemetry_normal_for_no_candidates_or_clean_success(tmp_path):
 def test_1200_randomized_default_trade_plan_outputs_match_authorized_baseline():
     source = Path(__file__).parents[1] / "market_analyst" / "trade_plan.py"
     assert hashlib.sha256(source.read_bytes()).hexdigest() == (
-        # Updated after FX planning and final strict safety were aligned on
-        # the same 1.00 ATR stop floor; RR remains recomputed, never relaxed.
-        "a696a278ac6ff0a1549e50b9a74428dac2c620958914d8bfa818a2ec8eca0f5b"
+            # Updated after every asset class planning/final-safety stop floor
+            # was aligned; targets stay fixed and RR is always recomputed.
+            "73befa645ad7171c399bf74d105c77c56d530ef4186d8aed68e3d30757f49215"
     )
     rng = random.Random(20260821)
     digest = hashlib.sha256()
