@@ -159,7 +159,7 @@ class PostSignalRuntimeTests(unittest.TestCase):
             _update_pending_signals(memory, "XAU/USD", snapshot, created + timedelta(hours=4))
             self.assertEqual(["15m", "1h", "4h"], [row[0] for row in _snapshots(memory.database_path)])
 
-    def test_actionable_memory_is_independent_of_disabled_telegram(self):
+    def test_disabled_telegram_analyses_are_not_registered_as_sent_trades(self):
         now = datetime.now(UTC).replace(second=0, microsecond=0)
         analysis = _actionable_analysis(now)
         candle = Candle(now - timedelta(minutes=10), 100, 101, 99, 100.5)
@@ -190,7 +190,7 @@ class PostSignalRuntimeTests(unittest.TestCase):
                 analyses = connection.execute("SELECT COUNT(*) FROM analyses").fetchone()[0]
                 pending = connection.execute("SELECT COUNT(*) FROM pending_signals").fetchone()[0]
         self.assertEqual(2, analyses)
-        self.assertEqual(2, pending)
+        self.assertEqual(0, pending)
         self.assertEqual(2, provider.live_quote_calls)
 
 

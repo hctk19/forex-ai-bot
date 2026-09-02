@@ -22,6 +22,13 @@ from market_analyst.models import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _explicitly_enable_legacy_quota_tests(monkeypatch):
+    """Quota behavior remains testable, although production defaults disable it."""
+    monkeypatch.setenv("CAPITAL_PROTECTION_MODE", "false")
+    monkeypatch.setenv("FORCED_DAILY_SIGNAL_QUOTA_ENABLED", "true")
+
+
 class _Memory:
     def __init__(self, count=0, rejected=()):
         self.count = count
