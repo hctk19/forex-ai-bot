@@ -20,6 +20,12 @@ için persistent disk bağlayın, `V2_STATE_DIR` değerini diskin mutlak mount y
 disk olmadan Render'ın yerel dosya sistemi geçicidir; kod mevcut olmayan geçmiş
 kayıtları yeniden üretmez.
 
+Kod `/var/data` diskini açılışta otomatik algılar ve proje dizinindeki mevcut
+durum dosyalarını, diskte aynı adlı daha yeni bir dosya yoksa bir kez taşır.
+PostgreSQL bağlantısı üç kez denenir; başarısız olursa emtia mumları da aynı
+kalıcı diskteki SQLite deposuna düşer. Render panelindeki tek seferlik kurulum
+adımları `RENDER_PERSISTENT_DISK_SETUP.md` dosyasındadır.
+
 Telegram tarafından başarıyla teslim edildiği doğrulanan BUY/SELL sinyalleri aynı
 kalıcı dizindeki `sent_trade_journal.csv` dosyasına otomatik aktarılır. Dosya; giriş
 bandı, SL/TP, kalite, güven, kota işareti ve 15 dakika/1 saat/4 saat sonuçlarını
