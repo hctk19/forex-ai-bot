@@ -447,3 +447,42 @@ def test_m15_micro_barrier_never_skips_to_another_m15_target():
     )
     assert idea is None
     assert validation.problems == (LOW_RR_REASON,)
+
+
+def test_intraday_hierarchy_can_authorize_micro_target_bypass_only_with_strong_confirmation():
+    trend_path = TrendPathAssessment(
+        TrendPath.PULLBACK_CONTINUATION, 50, 50, 50,
+        "INTRADAY_H1_M15_HIERARCHY",
+    )
+    confirmation = ConfirmationAssessment(
+        ConfirmationTier.STRONG_CONFIRMATION, 6, 0, ("fixture",),
+    )
+    technical = TechnicalAssessment(
+        (), 80, 5, 80, 1.0, 1.0, 31.0, 27.0, 4 / 3,
+        AdxState.STRONG_RISING, ("fixture",),
+    )
+    price_action = PriceActionAssessment(
+        (), 70, 5, 70, "discount", ("fixture",),
+    )
+    eligible = _m5_bypass_eligibility(
+        trend_path=trend_path, confirmation=confirmation,
+        regime=RegimeAssessment(MarketRegime.STRONG_TREND, 80, ("fixture",)),
+        technical=technical, price_action=price_action,
+        direction=TrendDirection.BULLISH,
+        adx=RegimeAdxAssessment(12, True, False, "fixture"),
+    )
+    assert eligible == (
+        True, "INTRADAY_HIERARCHY_STRONG_CONFIRMATION_AND_MOMENTUM",
+    )
+
+    weak_confirmation = ConfirmationAssessment(
+        ConfirmationTier.NORMAL_CONFIRMATION, 5, 0, ("fixture",),
+    )
+    blocked = _m5_bypass_eligibility(
+        trend_path=trend_path, confirmation=weak_confirmation,
+        regime=RegimeAssessment(MarketRegime.STRONG_TREND, 80, ("fixture",)),
+        technical=technical, price_action=price_action,
+        direction=TrendDirection.BULLISH,
+        adx=RegimeAdxAssessment(12, True, False, "fixture"),
+    )
+    assert blocked == (False, "STRONG_CONFIRMATION_REQUIRED")
