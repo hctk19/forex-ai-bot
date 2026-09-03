@@ -171,7 +171,7 @@ def build_trade_plan(
             first_zone.timeframe.value, first_zone.label, first_rr, minimum_rr,
         )
     if first_rr < minimum_rr and confirmed_watch_index is None:
-        bypass_index = _isolated_m5_bypass_index(
+        bypass_index = _isolated_micro_target_bypass_index(
             candidates=candidates,
             all_zones=target_zones,
             reference_price=reference_price,
@@ -189,7 +189,7 @@ def build_trade_plan(
                 _zone_source(zone) for _, zone in bypassed_candidates
             )
             bypass_note = (
-                "Zayıf M5 mikro-bölgesi/kümesi, yalnızca güçlü trend/teyit "
+                "Zayıf M5 mikro-bölgesi/kümesi veya M15 mikro-bölgesi, yalnızca güçlü trend/teyit "
                 f"yetkisiyle aşıldı: {bypassed_sources}; "
                 f"doğrulanan ilk üst-zaman hedefi: {_zone_source(selected_zone)}."
             )
@@ -435,18 +435,17 @@ def _confirmed_role_reversal_invalidates(
     )
 
 
-def _isolated_m5_bypass_index(
+def _isolated_micro_target_bypass_index(
     *, candidates: Sequence[tuple[float, PriceZone]],
     all_zones: Sequence[PriceZone], reference_price: float, setup_atr: float,
     stop_distance: float, minimum_rr: float, enabled: bool,
 ) -> int | None:
-    """Authorize one weak M5 barrier or one compact two-zone M5 cluster.
+    """Authorize a weak, very-near micro barrier when the next structural target is valid.
 
-    The caller decides whether trend/confirmation evidence is strong enough.
-    This function applies the structural half of the contract.  It never skips
-    more than two M5 zones, never skips M15-or-higher structure, and requires
-    the immediately following HTF target to satisfy the unchanged configured
-    RR before any bypass is authorized.
+    This is deliberately conservative: at most two M5 barriers may be bypassed,
+    or exactly one M15 barrier.  H1/H4/D1/W1 barriers are never skipped.  The
+    immediately following higher-timeframe target must satisfy the unchanged
+    configured minimum RR, and nearby same-side confluence cancels the bypass.
     """
 
     if (
@@ -455,7 +454,7 @@ def _isolated_m5_bypass_index(
     ):
         return None
     first_price, first_zone = candidates[0]
-    if first_zone.timeframe != Timeframe.M5:
+    if first_zone.timeframe not in {Timeframe.M5, Timeframe.M15}:
         return None
     maximum_strength = max(
         0, min(100, int(os.getenv("TARGET_M5_BYPASS_MAX_STRENGTH", "65"))),
@@ -469,7 +468,7 @@ def _isolated_m5_bypass_index(
         return None
 
     bypass_count = 1
-    if candidates[1][1].timeframe == Timeframe.M5:
+    if first_zone.timeframe == Timeframe.M5 and candidates[1][1].timeframe == Timeframe.M5:
         bypass_count = 2
         second_price, second_zone = candidates[1]
         if second_zone.strength > maximum_strength:
@@ -489,13 +488,16 @@ def _isolated_m5_bypass_index(
     if len(candidates) <= bypass_count:
         return None
     next_price, next_zone = candidates[bypass_count]
-    if next_zone.timeframe == Timeframe.M5:
-        # A third M5 barrier is real congestion, not a micro cluster.
-        return None
-    if next_zone.timeframe not in {
-        Timeframe.M15, Timeframe.H1, Timeframe.H4,
-        Timeframe.DAILY, Timeframe.WEEKLY,
-    }:
+    if first_zone.timeframe == Timeframe.M5:
+        if next_zone.timeframe == Timeframe.M5:
+            # A third M5 barrier is real congestion, not a micro cluster.
+            return None
+        allowed_next = {Timeframe.M15, Timeframe.H1, Timeframe.H4, Timeframe.DAILY, Timeframe.WEEKLY}
+    else:
+        # A weak M15 micro barrier may only promote to H1 or higher; never skip
+        # one M15 pivot merely to choose another M15 pivot farther away.
+        allowed_next = {Timeframe.H1, Timeframe.H4, Timeframe.DAILY, Timeframe.WEEKLY}
+    if next_zone.timeframe not in allowed_next:
         return None
     next_rr = abs(next_price - reference_price) / stop_distance
     if next_rr < minimum_rr:

@@ -3789,10 +3789,11 @@ def _log_ai_status() -> None:
         os.getenv("OPENAI_WEB_SEARCH_CONTEXT_SIZE", "low"),
         news_model, web_model, trade_model,
     )
-    persistent = os.getenv("V2_PERSISTENT_STORAGE", "false").lower() == "true"
+    usage_store = OpenAIUsageStore(_state_database_path())
+    persistent = usage_store.persistent
     LOG.info(
-        "OPENAI_BUDGET_PERSISTENCE | persistent=%s | warning=%s",
-        str(persistent).lower(),
+        "OPENAI_BUDGET_PERSISTENCE | persistent=%s | backend=%s | warning=%s",
+        str(persistent).lower(), usage_store.backend,
         "none" if persistent else "DAILY_LIMIT_RESETS_ON_PROCESS_RESTART",
     )
 
