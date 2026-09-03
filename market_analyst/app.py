@@ -724,6 +724,10 @@ def _finalize_pending_analyses(
 ) -> dict[str, int]:
     """Finalize strict candidates; OpenAI is optional, IG execution is not."""
     capital_protection = os.getenv("CAPITAL_PROTECTION_MODE", "false").lower() == "true"
+    # Controlled throughput bridge: near-threshold RR and strong intraday-trend
+    # setups may be promoted to AI review, but never directly to Telegram.
+    # The original hard threshold is retained in review_context for auditability.
+    pending = _promote_quality_aware_ai_candidates(pending)
     if (
         capital_protection
         and os.getenv(
@@ -812,6 +816,35 @@ def _finalize_pending_analyses(
             item["profile"].symbol, item["analysis"].decision.value,
             getattr(status, "remaining_seconds", 0),
         )
+    # Avoid paying repeatedly for essentially the same AI rejection.  The
+    # suppression is setup-aware (symbol + direction + nearby reference price),
+    # not a blanket symbol ban, and expires quickly.
+    if os.getenv("AI_REJECTION_DEDUP_ENABLED", "true").lower() == "true":
+        deduped_candidates = []
+        for item in eligible_candidates:
+            analysis = item["analysis"]
+            try:
+                is_recent_repeat = memory.recent_ai_rejection_matches(
+                    analysis,
+                    now=item["now"],
+                    lookback_minutes=int(os.getenv("AI_REJECTION_DEDUP_MINUTES", "90")),
+                    atr_tolerance=float(os.getenv("AI_REJECTION_DEDUP_ATR", "0.75")),
+                )
+            except Exception:
+                LOG.exception("AI_REJECTION_DEDUP_CHECK_FAILED | symbol=%s", analysis.asset)
+                is_recent_repeat = False
+            if is_recent_repeat:
+                cooldown_blocked[id(item)] = type("AIRejectCooldown", (), {"remaining_seconds": 0})()
+                LOG.info(
+                    "AI_REJECTION_DEDUP_SKIP | symbol=%s | direction=%s | "
+                    "lookback_minutes=%s | action=SKIP_WEB_AND_TRADE_AI",
+                    analysis.asset, analysis.decision.value,
+                    os.getenv("AI_REJECTION_DEDUP_MINUTES", "90"),
+                )
+                continue
+            deduped_candidates.append(item)
+        eligible_candidates = deduped_candidates
+
     selected_candidates = []
     if ai_enabled and not any((streak_blocked, performance_blocked)):
         if capital_protection:
@@ -1325,6 +1358,147 @@ def _near_miss_ai_bridge_candidate(analysis) -> bool:
     except ValueError:
         min_rr, min_conf = 2.0, 54
     return analysis.confidence >= min_conf and float(validation.tp_rr_values[0]) + 1e-9 >= min_rr
+
+
+def _promote_quality_aware_ai_candidates(pending):
+    """Promote only narrow near-miss setups into mandatory AI review.
+
+    This does not create quota signals and does not weaken the normal profile
+    RR floor globally.  Promotions are AI-only and remain subject to web, final
+    Trade AI, execution, cooldown and delivery gates.
+    """
+    if os.getenv("QUALITY_AWARE_AI_BRIDGE_ENABLED", "true").lower() != "true":
+        return pending
+    try:
+        rr_ratio = max(0.90, min(0.99, float(os.getenv("AI_RR_NEAR_MISS_RATIO", "0.95"))))
+        absolute_rr_floor = max(1.0, float(os.getenv("AI_RR_NEAR_MISS_ABSOLUTE_FLOOR", "1.50")))
+        min_conf = max(55, min(100, int(os.getenv("AI_RR_NEAR_MISS_MIN_CONFIDENCE", "72"))))
+        trend_min_conf = max(55, min(100, int(os.getenv("AI_INTRADAY_TREND_BRIDGE_MIN_CONFIDENCE", "70"))))
+    except ValueError:
+        rr_ratio, absolute_rr_floor, min_conf, trend_min_conf = 0.95, 1.50, 72, 70
+
+    result = []
+    for item in pending:
+        analysis = item["analysis"]
+        diagnostic = item.get("diagnostic") or {}
+        raw_direction = item.get("raw_direction")
+        context = analysis.review_context if isinstance(analysis.review_context, dict) else {}
+        validation = analysis.trade_plan_validation
+        promoted = None
+
+        # RR near-miss bridge.  Example: 1.56 vs 1.60 may be reviewed;
+        # 0.10 vs 1.80 remains blocked. Standard 1.50 forex RR is never lowered.
+        if (
+            raw_direction in {"BUY", "SELL"}
+            and diagnostic.get("blocked_at") == "MIN_RR"
+            and validation is not None
+            and validation.tp_rr_values
+            and analysis.confidence >= min_conf
+            and context.get("trend_path") in {"STRICT", "PULLBACK_CONTINUATION"}
+            and context.get("confirmation_tier") == "STRONG_CONFIRMATION"
+            and context.get("price_action_contradiction") is not True
+            and context.get("regime_gate_actual") not in {"manipulation", "unknown", "news_driven"}
+        ):
+            try:
+                actual_rr = float(validation.tp_rr_values[0])
+                original_min_rr = float(validation.minimum_rr)
+            except (TypeError, ValueError, IndexError):
+                actual_rr = original_min_rr = 0.0
+            tolerance_floor = max(absolute_rr_floor, original_min_rr * rr_ratio)
+            if tolerance_floor <= actual_rr < original_min_rr:
+                new_validation = replace(
+                    validation,
+                    is_valid=True,
+                    minimum_rr=tolerance_floor,
+                    problems=tuple(
+                        problem for problem in validation.problems
+                        if "RR" not in str(problem).upper() and "RISK" not in str(problem).upper()
+                    ),
+                    notes=tuple(validation.notes) + (
+                        f"AI_RR_NEAR_MISS: profil minimum RR {original_min_rr:.2f}; "
+                        f"AI-only tolerans tabanı {tolerance_floor:.2f}; gerçek RR {actual_rr:.2f}.",
+                    ),
+                )
+                new_context = dict(context)
+                new_context.update({
+                    "quality_aware_ai_bridge": True,
+                    "ai_bridge_type": "RR_NEAR_MISS",
+                    "original_minimum_rr": original_min_rr,
+                    "effective_ai_review_rr_floor": tolerance_floor,
+                    "actual_rr": actual_rr,
+                    "ai_review_required": True,
+                })
+                promoted = replace(
+                    analysis,
+                    decision=Decision.BUY if raw_direction == "BUY" else Decision.SELL,
+                    setup_quality=SetupQuality.A_PLUS,
+                    trade_plan_validation=new_validation,
+                    review_context=new_context,
+                    summary=(
+                        f"{raw_direction}: güçlü A+ setup profil RR eşiğinin çok az altında; "
+                        "yalnız zorunlu web + AI incelemesine yükseltildi."
+                    ),
+                )
+                LOG.info(
+                    "AI_RR_NEAR_MISS_BRIDGE | symbol=%s | direction=%s | confidence=%s | "
+                    "actual_rr=%.2f | original_min_rr=%.2f | ai_floor=%.2f | action=AI_ONLY",
+                    analysis.asset, raw_direction, analysis.confidence, actual_rr,
+                    original_min_rr, tolerance_floor,
+                )
+
+        # Strong intraday trend bridge.  This lane requires a complete valid
+        # trade plan; it cannot invent a stop/target for an early trend reject.
+        if promoted is None and (
+            raw_direction in {"BUY", "SELL"}
+            and diagnostic.get("blocked_at") == "TREND_ALIGNMENT"
+            and validation is not None
+            and validation.is_valid
+            and validation.tp_rr_values
+            and analysis.confidence >= trend_min_conf
+            and context.get("confirmation_tier") == "STRONG_CONFIRMATION"
+            and context.get("price_action_contradiction") is not True
+            and context.get("regime_gate_actual") not in {"manipulation", "unknown", "news_driven"}
+        ):
+            trends = context.get("timeframe_trends")
+            trends = trends if isinstance(trends, dict) else {}
+            expected = "bullish" if raw_direction == "BUY" else "bearish"
+            m15 = str(trends.get("15m", "")).lower()
+            h1 = str(trends.get("1h", "")).lower()
+            h4 = str(trends.get("4h", "")).lower()
+            try:
+                actual_rr = float(validation.tp_rr_values[0])
+                minimum_rr = float(validation.minimum_rr)
+            except (TypeError, ValueError, IndexError):
+                actual_rr = 0.0; minimum_rr = 999.0
+            if m15 == expected and h1 == expected and h4 in {expected, "neutral", ""} and actual_rr >= minimum_rr:
+                new_context = dict(context)
+                new_context.update({
+                    "quality_aware_ai_bridge": True,
+                    "ai_bridge_type": "INTRADAY_TREND",
+                    "ai_review_required": True,
+                })
+                promoted = replace(
+                    analysis,
+                    decision=Decision.BUY if raw_direction == "BUY" else Decision.SELL,
+                    setup_quality=SetupQuality.A_PLUS,
+                    review_context=new_context,
+                    summary=(
+                        f"{raw_direction}: M15+H1 intraday trend güçlü ve H4 karşı değil; "
+                        "yüksek zaman dilimi çatışması zorunlu web + AI incelemesine bırakıldı."
+                    ),
+                )
+                LOG.info(
+                    "AI_INTRADAY_TREND_BRIDGE | symbol=%s | direction=%s | confidence=%s | "
+                    "M15=%s | H1=%s | H4=%s | rr=%.2f | action=AI_ONLY",
+                    analysis.asset, raw_direction, analysis.confidence, m15, h1, h4, actual_rr,
+                )
+
+        if promoted is not None:
+            item = dict(item)
+            item["analysis"] = promoted
+            item["quality_aware_ai_bridge"] = True
+        result.append(item)
+    return result
 
 
 def _capital_protection_risk_profile(analysis) -> tuple[float, str]:

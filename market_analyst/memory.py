@@ -182,6 +182,46 @@ class AnalysisMemory:
             ).fetchall()
         return {str(row[0]) for row in rows}
 
+    def recent_ai_rejection_matches(
+        self, analysis: MarketAnalysis, *, now: datetime,
+        lookback_minutes: int = 90, atr_tolerance: float = 0.75,
+    ) -> bool:
+        """Return True only for a materially unchanged recent AI rejection.
+
+        Matching uses symbol + direction plus reference-price proximity scaled
+        by setup ATR.  A meaningful price move therefore unlocks a fresh review.
+        """
+        since = now.astimezone(UTC) - timedelta(minutes=max(5, int(lookback_minutes)))
+        validation = analysis.trade_plan_validation
+        if validation is None:
+            return False
+        try:
+            current_reference = float(validation.reference_price)
+            current_atr = max(1e-12, float(validation.setup_atr))
+        except (TypeError, ValueError):
+            return False
+        tolerance = max(0.10, min(3.0, float(atr_tolerance)))
+        with closing(sqlite3.connect(self.database_path)) as connection:
+            rows = connection.execute(
+                """SELECT payload FROM trade_ai_reviews
+                WHERE created_at>=? AND symbol=? AND candidate_decision=?
+                AND ai_verdict='REJECT' ORDER BY created_at DESC LIMIT 8""",
+                (since.isoformat(), analysis.asset, analysis.decision.value),
+            ).fetchall()
+        for row in rows:
+            try:
+                payload = json.loads(row[0])
+                candidate = payload.get("candidate", {})
+                previous_validation = candidate.get("trade_plan_validation") or {}
+                previous_reference = float(previous_validation.get("reference_price"))
+                previous_atr = float(previous_validation.get("setup_atr") or current_atr)
+            except (TypeError, ValueError, json.JSONDecodeError, AttributeError):
+                continue
+            scale = max(current_atr, previous_atr, 1e-12)
+            if abs(current_reference - previous_reference) <= tolerance * scale:
+                return True
+        return False
+
     def record(self, analysis: MarketAnalysis) -> str:
         analysis_id = str(uuid4())
         with closing(sqlite3.connect(self.database_path)) as connection, connection:
