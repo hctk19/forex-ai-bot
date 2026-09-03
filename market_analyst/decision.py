@@ -475,7 +475,11 @@ def _m5_bypass_eligibility(
 ) -> tuple[bool, str]:
     """Require independent momentum evidence before ignoring one M5 pivot."""
 
-    if trend_path.path != TrendPath.STRICT:
+    intraday_hierarchy = (
+        trend_path.path == TrendPath.PULLBACK_CONTINUATION
+        and trend_path.reason == "INTRADAY_H1_M15_HIERARCHY"
+    )
+    if trend_path.path != TrendPath.STRICT and not intraday_hierarchy:
         return False, "TREND_PATH_NOT_STRICT"
     minimum_dominant_weight = max(
         0, min(100, int(os.getenv("TARGET_M5_BYPASS_MIN_DOMINANT_WEIGHT", "60"))),
@@ -483,6 +487,13 @@ def _m5_bypass_eligibility(
     maximum_opposing_weight = max(
         0, min(100, int(os.getenv("TARGET_M5_BYPASS_MAX_OPPOSING_WEIGHT", "5"))),
     )
+    if intraday_hierarchy:
+        minimum_dominant_weight = max(
+            30, min(100, int(os.getenv("TARGET_INTRADAY_BYPASS_MIN_DOMINANT_WEIGHT", "50"))),
+        )
+        maximum_opposing_weight = max(
+            0, min(50, int(os.getenv("TARGET_INTRADAY_BYPASS_MAX_OPPOSING_WEIGHT", "50"))),
+        )
     if (
         trend_path.dominant_weight < minimum_dominant_weight
         or trend_path.opposing_weight > maximum_opposing_weight
@@ -510,7 +521,11 @@ def _m5_bypass_eligibility(
     )
     if supporting < 25 or opposing > supporting:
         return False, "PRICE_ACTION_SUPPORT_REQUIRED"
-    return True, "STRICT_MTF_STRONG_CONFIRMATION_AND_MOMENTUM"
+    return True, (
+        "INTRADAY_HIERARCHY_STRONG_CONFIRMATION_AND_MOMENTUM"
+        if intraday_hierarchy
+        else "STRICT_MTF_STRONG_CONFIRMATION_AND_MOMENTUM"
+    )
 
 
 @dataclass(frozen=True)
