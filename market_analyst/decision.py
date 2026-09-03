@@ -785,6 +785,31 @@ def assess_trend_path_directions(
     maximum_opposing = _env_int(
         "HTF_CONTINUATION_MAX_OPPOSING_WEIGHT", 10, 0, 100,
     )
+    # Intraday hierarchy: when H1 and M15 agree, H4 is aligned/neutral and M5
+    # is not actively opposite, D1/W1 disagreement is context rather than an
+    # automatic veto.  Downstream confirmation, RR, execution and mandatory AI
+    # review still apply.  This path is intentionally bounded and configurable.
+    if os.getenv("INTRADAY_TREND_HIERARCHY_ENABLED", "true").lower() == "true":
+        intraday_max_opposing = _env_int(
+            "INTRADAY_TREND_MAX_OPPOSING_WEIGHT", 50, 0, 100,
+        )
+        intraday_min_dominant = _env_int(
+            "INTRADAY_TREND_MIN_DOMINANT_WEIGHT", 30, 0, 100,
+        )
+        if (
+            normalized[Timeframe.H1] == direction
+            and normalized[Timeframe.M15] == direction
+            and normalized[Timeframe.H4] in {direction, TrendDirection.NEUTRAL}
+            and normalized[Timeframe.M5] in {direction, TrendDirection.NEUTRAL}
+            and dominant_weight >= intraday_min_dominant
+            and opposing_weight <= intraday_max_opposing
+            and dominant_weight >= 30
+        ):
+            return TrendPathAssessment(
+                TrendPath.PULLBACK_CONTINUATION, alignment_score, dominant_weight,
+                opposing_weight, "INTRADAY_H1_M15_HIERARCHY",
+            )
+
     if alignment_score < minimum_alignment:
         return TrendPathAssessment(
             TrendPath.BLOCK, alignment_score, dominant_weight, opposing_weight,

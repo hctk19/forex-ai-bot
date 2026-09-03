@@ -467,36 +467,40 @@ def _isolated_micro_target_bypass_index(
     if abs(first_price - reference_price) / setup_atr > maximum_distance_atr:
         return None
 
-    bypass_count = 1
-    if first_zone.timeframe == Timeframe.M5 and candidates[1][1].timeframe == Timeframe.M5:
-        bypass_count = 2
-        second_price, second_zone = candidates[1]
-        if second_zone.strength > maximum_strength:
-            return None
-        cluster_maximum_distance_atr = max(
-            0.0,
-            float(os.getenv(
-                "TARGET_M5_BYPASS_CLUSTER_MAX_DISTANCE_ATR", "0.45",
-            )),
-        )
-        if (
-            abs(second_price - reference_price) / setup_atr
-            > cluster_maximum_distance_atr
-        ):
-            return None
+    # Treat only a compact M5/M15 cluster as micro structure.  We may skip
+    # several nearby low-timeframe pivots, but never an H1/H4/D1/W1 barrier.
+    # This prevents the old failure mode where a stack of tiny intraday pivots
+    # forced RR=0.05 while a valid higher-timeframe target existed, without
+    # inventing RR through a genuine structural obstacle.
+    cluster_maximum_distance_atr = max(
+        0.0,
+        float(os.getenv("TARGET_MICRO_CLUSTER_MAX_DISTANCE_ATR", "0.80")),
+    )
+    max_micro_zones = max(1, int(os.getenv("TARGET_MICRO_CLUSTER_MAX_ZONES", "2")))
+    bypass_count = 0
+    for price, zone in candidates:
+        if bypass_count >= max_micro_zones:
+            break
+        if zone.timeframe not in {Timeframe.M5, Timeframe.M15}:
+            break
+        if zone.strength > maximum_strength:
+            break
+        if abs(price - reference_price) / setup_atr > cluster_maximum_distance_atr:
+            break
+        bypass_count += 1
 
-    if len(candidates) <= bypass_count:
+    if bypass_count == 0 or len(candidates) <= bypass_count:
         return None
     next_price, next_zone = candidates[bypass_count]
-    if first_zone.timeframe == Timeframe.M5:
-        if next_zone.timeframe == Timeframe.M5:
-            # A third M5 barrier is real congestion, not a micro cluster.
-            return None
-        allowed_next = {Timeframe.M15, Timeframe.H1, Timeframe.H4, Timeframe.DAILY, Timeframe.WEEKLY}
-    else:
-        # A weak M15 micro barrier may only promote to H1 or higher; never skip
-        # one M15 pivot merely to choose another M15 pivot farther away.
-        allowed_next = {Timeframe.H1, Timeframe.H4, Timeframe.DAILY, Timeframe.WEEKLY}
+    # A genuine higher-timeframe barrier is authoritative.  If we bypassed
+    # only M5 noise, an M15 target may be selected.  Once an M15 barrier itself
+    # is bypassed, the next selected target must be H1 or higher.
+    bypassed_timeframes = {zone.timeframe for _, zone in candidates[:bypass_count]}
+    allowed_next = (
+        {Timeframe.M15, Timeframe.H1, Timeframe.H4, Timeframe.DAILY, Timeframe.WEEKLY}
+        if Timeframe.M15 not in bypassed_timeframes
+        else {Timeframe.H1, Timeframe.H4, Timeframe.DAILY, Timeframe.WEEKLY}
+    )
     if next_zone.timeframe not in allowed_next:
         return None
     next_rr = abs(next_price - reference_price) / stop_distance
