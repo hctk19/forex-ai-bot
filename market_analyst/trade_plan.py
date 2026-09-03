@@ -48,6 +48,7 @@ def build_trade_plan(
     audit_symbol: str = "unknown",
     allow_isolated_m5_bypass: bool = False,
     confirmed_target_breakouts: Sequence[Mapping[str, object]] = (),
+    scalp_target_mode: bool = False,
 ) -> tuple[TradeIdea | None, TradePlanValidation]:
     """Build levels from actual zones, then use ATR/RR only as validation."""
     if not _positive(reference_price) or not _positive(setup_atr):
@@ -148,7 +149,50 @@ def build_trade_plan(
     first_rr = abs(first_price - reference_price) / stop_distance
     bypass_note = None
     bypassed_candidates: Sequence[tuple[float, PriceZone]] = ()
-    confirmed_watch_index = _confirmed_target_breakout_index(
+    scalp_context_notes: list[str] = []
+
+    # Runtime scalp routing: M5/M15 are the only primary TP sources. H1/H4
+    # remain visible as context/intermediate obstacles for AI and reporting,
+    # but they do not become the scalp TP merely because they offer a large RR.
+    if scalp_target_mode:
+        scalp_index = _scalp_primary_target_index(
+            candidates=candidates, reference_price=reference_price,
+            setup_atr=setup_atr, stop_distance=stop_distance,
+            minimum_rr=minimum_rr,
+        )
+        if scalp_index is not None:
+            selected_index = scalp_index
+            bypassed_candidates = candidates[:selected_index]
+            first_price, first_zone = candidates[selected_index]
+            first_rr = abs(first_price - reference_price) / stop_distance
+            bypass_note = (
+                ("SCALP_MICRO_TARGET_BYPASS: " if selected_index > 0 else "SCALP_TARGET_ROUTING: ")
+                + "M5/M15 içindeki ilk savunulabilir minimum-RR "
+                + f"hedef seçildi: {_zone_source(first_zone)}."
+            )
+            context = _supporting_htf_context(
+                candidates=candidates, selected_index=selected_index,
+                reference_price=reference_price, stop_distance=stop_distance,
+            )
+            scalp_context_notes.extend(context)
+            LOG.info(
+                "SCALP_TARGET_SELECTION | symbol=%s | direction=%s | "
+                "selected_timeframe=%s | selected_label=%s | selected_rr=%s | "
+                "bypassed_count=%s | htf_context_count=%s | result=PASS",
+                audit_symbol, direction.value, first_zone.timeframe.value,
+                first_zone.label, first_rr, len(bypassed_candidates), len(context),
+            )
+        else:
+            # No valid scalp TP exists. Keep HTF zones for context only; they
+            # must not accidentally pass MIN_RR as the primary target.
+            first_rr = 0.0
+            LOG.info(
+                "SCALP_TARGET_SELECTION | symbol=%s | direction=%s | "
+                "selected_timeframe=none | selected_rr=0 | result=NO_M5_M15_RR_TARGET",
+                audit_symbol, direction.value,
+            )
+
+    confirmed_watch_index = None if scalp_target_mode else _confirmed_target_breakout_index(
         direction=direction, candidates=candidates,
         confirmed_watches=confirmed_target_breakouts,
     )
@@ -170,7 +214,7 @@ def build_trade_plan(
             candidates[0][1].timeframe.value, candidates[0][1].label,
             first_zone.timeframe.value, first_zone.label, first_rr, minimum_rr,
         )
-    if first_rr < minimum_rr and confirmed_watch_index is None:
+    if first_rr < minimum_rr and confirmed_watch_index is None and not scalp_target_mode:
         bypass_index = _isolated_micro_target_bypass_index(
             candidates=candidates,
             all_zones=target_zones,
@@ -222,7 +266,7 @@ def build_trade_plan(
         watch = _target_breakout_watch_plan(
             candidates=candidates[selected_index:], reference_price=reference_price,
             setup_atr=setup_atr, stop_distance=stop_distance,
-            minimum_rr=minimum_rr,
+            minimum_rr=minimum_rr, scalp_only=scalp_target_mode,
         )
         _log_target_summary(
             audit_symbol, direction, reference_price, reference_price_source,
@@ -239,6 +283,11 @@ def build_trade_plan(
         )
 
     selected_candidates = candidates[selected_index:]
+    if scalp_target_mode:
+        selected_candidates = [
+            item for item in selected_candidates
+            if item[1].timeframe in {Timeframe.M5, Timeframe.M15}
+        ]
     target_details = tuple(
         TradeTarget(
             target_price=price,
@@ -259,6 +308,7 @@ def build_trade_plan(
             f"Stop kaynağı: {_zone_source(stop_zone)}",
             *((safe_stop_note,) if safe_stop_note else ()),
             *((bypass_note,) if bypass_note else ()),
+            *tuple(scalp_context_notes),
             *(f"Hedef kaynağı: {item.source_zone}" for item in target_details),
         ),
     )
@@ -523,6 +573,58 @@ def _isolated_micro_target_bypass_index(
     return bypass_count
 
 
+def _scalp_primary_target_index(
+    *, candidates: Sequence[tuple[float, PriceZone]], reference_price: float,
+    setup_atr: float, stop_distance: float, minimum_rr: float,
+) -> int | None:
+    """Return the first defendable M5/M15 scalp target that satisfies RR.
+
+    Tiny low-timeframe pivots may be treated as intermediate noise, but the
+    primary TP itself remains M5/M15. H1/H4/D1/W1 are context only here.
+    """
+    if not _positive(stop_distance) or not _positive(setup_atr):
+        return None
+    micro_strength = max(0, min(100, int(os.getenv("SCALP_MICRO_MAX_STRENGTH", "65"))))
+    micro_distance_atr = max(0.0, float(os.getenv("SCALP_MICRO_MAX_DISTANCE_ATR", "1.10")))
+    for index, (price, zone) in enumerate(candidates):
+        if zone.timeframe not in {Timeframe.M5, Timeframe.M15}:
+            continue
+        rr = abs(price - reference_price) / stop_distance
+        if rr < minimum_rr:
+            continue
+        # Every preceding M5/M15 barrier must be small/near enough to be noise.
+        low_tf_before = [
+            (p, z) for p, z in candidates[:index]
+            if z.timeframe in {Timeframe.M5, Timeframe.M15}
+        ]
+        if any(
+            z.strength > micro_strength
+            or abs(p - reference_price) / setup_atr > micro_distance_atr
+            for p, z in low_tf_before
+        ):
+            continue
+        return index
+    return None
+
+
+def _supporting_htf_context(
+    *, candidates: Sequence[tuple[float, PriceZone]], selected_index: int,
+    reference_price: float, stop_distance: float,
+) -> list[str]:
+    """Describe H1/H4 barriers before the scalp TP without promoting them to TP."""
+    notes: list[str] = []
+    for price, zone in candidates[:selected_index]:
+        if zone.timeframe not in {Timeframe.H1, Timeframe.H4}:
+            continue
+        rr = abs(price - reference_price) / stop_distance if stop_distance > 0 else 0.0
+        notes.append(
+            "SCALP_HTF_SUPPORT_CONTEXT: "
+            f"{_zone_source(zone)} ara engel/bağlam; RR-konumu={rr:.2f}. "
+            "TP kaynağı değildir, AI ve yürütme değerlendirmesinde destekleyici kanıttır."
+        )
+    return notes
+
+
 def _confirmed_target_breakout_index(
     *, direction: TrendDirection, candidates: Sequence[tuple[float, PriceZone]],
     confirmed_watches: Sequence[Mapping[str, object]],
@@ -555,6 +657,7 @@ def _confirmed_target_breakout_index(
 def _target_breakout_watch_plan(
     *, candidates: Sequence[tuple[float, PriceZone]], reference_price: float,
     setup_atr: float, stop_distance: float, minimum_rr: float,
+    scalp_only: bool = False,
 ) -> TargetBreakoutWatchPlan | None:
     """Describe a near micro barrier only when a farther valid target exists."""
     if len(candidates) < 2 or setup_atr <= 0 or stop_distance <= 0:
@@ -578,6 +681,7 @@ def _target_breakout_watch_plan(
             (price, zone, abs(price - reference_price) / stop_distance)
             for price, zone in candidates[1:]
             if abs(price - reference_price) / stop_distance >= minimum_rr
+            and (not scalp_only or zone.timeframe in {Timeframe.M5, Timeframe.M15})
         ),
         None,
     )

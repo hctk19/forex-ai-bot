@@ -388,6 +388,7 @@ def decide(
         audit_symbol=symbol,
         allow_isolated_m5_bypass=allow_m5_bypass,
         confirmed_target_breakouts=confirmed_target_breakouts,
+        scalp_target_mode=str(reference_price_source).upper().startswith("M5"),
     )
     if idea is None:
         reason = validation.problems[0] if validation.problems else "Savunulabilir bir işlem planı bulunmuyor."
@@ -398,6 +399,11 @@ def decide(
         ))
     target_micro_bypass_used = any(
         "Zayıf M5 mikro-bölgesi/kümesi" in str(note)
+        or "SCALP_MICRO_TARGET_BYPASS" in str(note)
+        for note in validation.notes
+    )
+    scalp_htf_context_used = any(
+        "SCALP_HTF_SUPPORT_CONTEXT" in str(note)
         for note in validation.notes
     )
     decision_diagnostics["target_micro_zone_bypass_used"] = target_micro_bypass_used
@@ -406,6 +412,9 @@ def decide(
     )
     if target_micro_bypass_used:
         soft_penalties.append("TARGET_MICRO_ZONE_BYPASS_AI_REVIEW")
+    if scalp_htf_context_used:
+        decision_diagnostics["scalp_htf_support_context"] = True
+        soft_penalties.append("SCALP_HTF_CONTEXT_AI_REVIEW")
     gate_audit["stop"] = "PASS"
     gate_audit["targets"] = "PASS"
     gate_audit["min_rr"] = "PASS"
