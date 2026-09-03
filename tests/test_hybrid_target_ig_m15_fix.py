@@ -405,3 +405,45 @@ def test_deeper_ig_m5_window_survives_many_partial_session_buckets(monkeypatch):
     assert status["provider"] == "ig"
     assert status["resampled"] is True
     assert not any(call[1] == Timeframe.M15 for call in yahoo.calls)
+
+
+def test_single_weak_near_m15_barrier_can_promote_to_first_valid_h1_target():
+    idea, validation = build_trade_plan(
+        direction=TrendDirection.BULLISH,
+        reference_price=100.0,
+        reference_price_source="M5 kapanmış mum",
+        entry_zones=(
+            _zone("M15 destek", 98.80, 99.30, Timeframe.M15, "support", 80),
+        ),
+        target_zones=(
+            _zone("M15 mikro direnç", 100.20, 100.28, Timeframe.M15, "resistance", 65),
+            _zone("H1 gerçek direnç", 102.50, 102.80, Timeframe.H1, "resistance", 80),
+        ),
+        setup_atr=1.0,
+        minimum_rr=1.5,
+        allow_isolated_m5_bypass=True,
+    )
+    assert idea is not None and validation.is_valid
+    assert idea.targets[0] == pytest.approx(102.50)
+    assert validation.tp_rr_values[0] >= 1.5
+    assert any("M15 mikro-bölgesi" in note for note in validation.notes)
+
+
+def test_m15_micro_barrier_never_skips_to_another_m15_target():
+    idea, validation = build_trade_plan(
+        direction=TrendDirection.BULLISH,
+        reference_price=100.0,
+        reference_price_source="M5 kapanmış mum",
+        entry_zones=(
+            _zone("M15 destek", 98.80, 99.30, Timeframe.M15, "support", 80),
+        ),
+        target_zones=(
+            _zone("M15 mikro direnç", 100.20, 100.28, Timeframe.M15, "resistance", 65),
+            _zone("M15 uzak direnç", 102.50, 102.80, Timeframe.M15, "resistance", 80),
+        ),
+        setup_atr=1.0,
+        minimum_rr=1.5,
+        allow_isolated_m5_bypass=True,
+    )
+    assert idea is None
+    assert validation.problems == (LOW_RR_REASON,)
