@@ -225,6 +225,65 @@ def assess_signal_safety(analysis: MarketAnalysis) -> SignalSafetyAssessment:
     if analysis.regime == MarketRegime.BREAKOUT and adx_slope is not None and adx_slope < -0.5:
         soft_flags.append(f"BREAKOUT_FADING: kırılım rejiminde ADX eğimi {adx_slope:+.2f}/mum.")
 
+    # Controlled near-miss AI bridge: do not auto-approve borderline setups.
+    # When every deterministic trade-plan gate has already passed, narrowly
+    # reclassify only the two timing/context blockers below as mandatory AI
+    # review.  This keeps hard stop/target/data/manipulation failures closed.
+    hard_codes = {item.split(":", 1)[0] for item in hard_blockers}
+    bridge_enabled = _env_bool("AI_NEAR_MISS_SAFETY_BRIDGE_ENABLED", True)
+    bridge_allowed_codes = {"CONFIDENCE_HARD_FLOOR", "OPPOSING_ZONE_ENTRY"}
+    bridge_validation_ok = bool(
+        validation is not None
+        and validation.is_valid
+        and validation.tp_rr_values
+        and float(validation.tp_rr_values[0]) + 1e-9
+            >= max(float(validation.minimum_rr), _env_float("AI_NEAR_MISS_MIN_RR", 2.0))
+    )
+    bridge_confirmation_ok = str(context.get("confirmation_tier", "")) in {
+        "NORMAL_CONFIRMATION", "STRONG_CONFIRMATION",
+    }
+    timeframe_trends = context.get("timeframe_trends")
+    timeframe_trends = timeframe_trends if isinstance(timeframe_trends, Mapping) else {}
+    expected_trend = "bullish" if direction == "BUY" else "bearish"
+    h1_trend = _enum_value(timeframe_trends.get("1h"))
+    m15_trend = _enum_value(timeframe_trends.get("15m"))
+    h4_trend = _enum_value(timeframe_trends.get("4h"))
+    bridge_intraday_trend_ok = (
+        h1_trend == expected_trend
+        and m15_trend == expected_trend
+        and h4_trend in {expected_trend, "neutral", ""}
+    )
+    bridge_confidence_ok = analysis.confidence >= (
+        absolute_minimum_confidence - _env_float("AI_NEAR_MISS_CONFIDENCE_GRACE", 1.0)
+    )
+    bridge_zone_ok = True
+    if "OPPOSING_ZONE_ENTRY" in hard_codes:
+        zone_tf = str((opposing_zone or {}).get("timeframe") or "").casefold()
+        bridge_zone_ok = zone_tf in {"5m", "15m", "1h"}
+    near_miss_bridge = bool(
+        bridge_enabled
+        and hard_codes
+        and hard_codes.issubset(bridge_allowed_codes)
+        and analysis.setup_quality in {SetupQuality.A, SetupQuality.A_PLUS}
+        and bridge_validation_ok
+        and bridge_confirmation_ok
+        and bridge_intraday_trend_ok
+        and bridge_confidence_ok
+        and bridge_zone_ok
+        and analysis.regime not in {MarketRegime.MANIPULATION, MarketRegime.UNKNOWN}
+    )
+    if near_miss_bridge:
+        bridged = tuple(hard_blockers)
+        hard_blockers.clear()
+        soft_flags.extend(
+            f"NEAR_MISS_AI_BRIDGE_{item.split(':', 1)[0]}: {item.split(':', 1)[1].strip()}"
+            for item in bridged
+        )
+        soft_flags.append(
+            "NEAR_MISS_AI_BRIDGE: A/A+ plan tüm matematiksel işlem kapılarını geçti; "
+            "sınırdaki güven/zamanlama riski zorunlu web + Trade AI incelemesine bırakıldı."
+        )
+
     metrics = {
         "applicable": True,
         "direction": direction,
@@ -245,6 +304,7 @@ def assess_signal_safety(analysis: MarketAnalysis) -> SignalSafetyAssessment:
         "opposing_zone": opposing_zone,
         "hard_blocker_codes": tuple(item.split(":", 1)[0] for item in hard_blockers),
         "soft_flag_codes": tuple(item.split(":", 1)[0] for item in soft_flags),
+        "near_miss_ai_bridge": near_miss_bridge,
     }
     all_issues = tuple((*hard_blockers, *soft_flags))
     return SignalSafetyAssessment(

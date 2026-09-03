@@ -755,13 +755,25 @@ def _finalize_pending_analyses(
     strategy_version = os.getenv(
         "CAPITAL_PROTECTION_STRATEGY_VERSION", "strict-v1-20260901",
     ).strip() or "strict-v1-20260901"
-    candidates = [
+    strict_candidates = [
         item for item in base_candidates
         if not capital_protection or (
             item["analysis"].setup_quality == SetupQuality.A_PLUS
             and item["analysis"].confidence >= protection_min_confidence
         )
     ]
+    bridge_candidates = [
+        item for item in base_candidates
+        if item not in strict_candidates and _near_miss_ai_bridge_candidate(item["analysis"])
+    ]
+    # Cost/quality control: bridge candidates never compete with a normal
+    # capital-protection candidate.  Only when the strict lane is empty may
+    # the single strongest near-miss consume this scan's Trade AI slot.
+    if capital_protection and not strict_candidates and bridge_candidates:
+        selected_bridge = _select_ai_review_candidate(bridge_candidates)
+        candidates = [selected_bridge] if selected_bridge is not None else []
+    else:
+        candidates = strict_candidates
     protection_rejected = {
         id(item) for item in base_candidates if item not in candidates
     }
@@ -1288,6 +1300,31 @@ def _select_ai_review_candidate(candidates):
         return (-quality, soft_risk_count, -analysis.confidence, -actual_rr, analysis.asset)
 
     return sorted(candidates, key=selection_key)[0]
+
+
+def _near_miss_ai_bridge_candidate(analysis) -> bool:
+    if os.getenv("AI_NEAR_MISS_SAFETY_BRIDGE_ENABLED", "true").lower() != "true":
+        return False
+    if analysis.decision not in {Decision.BUY, Decision.SELL}:
+        return False
+    if analysis.setup_quality not in {SetupQuality.A, SetupQuality.A_PLUS}:
+        return False
+    context = analysis.review_context if isinstance(analysis.review_context, dict) else {}
+    safety = context.get("signal_safety")
+    if not isinstance(safety, dict) or not bool(safety.get("passed")):
+        return False
+    metrics = safety.get("metrics")
+    if not isinstance(metrics, dict) or not bool(metrics.get("near_miss_ai_bridge")):
+        return False
+    validation = analysis.trade_plan_validation
+    if validation is None or not validation.is_valid or not validation.tp_rr_values:
+        return False
+    try:
+        min_rr = max(float(validation.minimum_rr), float(os.getenv("AI_NEAR_MISS_MIN_RR", "2.0")))
+        min_conf = int(os.getenv("AI_NEAR_MISS_MIN_CONFIDENCE", "54"))
+    except ValueError:
+        min_rr, min_conf = 2.0, 54
+    return analysis.confidence >= min_conf and float(validation.tp_rr_values[0]) + 1e-9 >= min_rr
 
 
 def _capital_protection_risk_profile(analysis) -> tuple[float, str]:
