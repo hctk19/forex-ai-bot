@@ -488,7 +488,7 @@ def test_intraday_hierarchy_can_authorize_micro_target_bypass_only_with_strong_c
     assert blocked == (False, "STRONG_CONFIRMATION_REQUIRED")
 
 
-def test_scalp_mode_selects_m15_rr_target_and_keeps_h1_h4_context_only():
+def test_scalp_mode_does_not_jump_real_h1_barrier_to_reach_later_m15_rr():
     idea, validation = build_trade_plan(
         direction=TrendDirection.BEARISH,
         reference_price=100.0,
@@ -506,13 +506,8 @@ def test_scalp_mode_selects_m15_rr_target_and_keeps_h1_h4_context_only():
         minimum_rr=1.5,
         scalp_target_mode=True,
     )
-    assert idea is not None and validation.is_valid
-    assert idea.target_details[0].source_zone.startswith("M15")
-    assert all(
-        detail.source_zone.startswith(("M5", "M15"))
-        for detail in idea.target_details
-    )
-    assert any("SCALP_HTF_SUPPORT_CONTEXT" in note for note in validation.notes)
+    assert idea is None
+    assert validation.problems == (LOW_RR_REASON,)
 
 
 def test_scalp_mode_does_not_promote_h1_or_h4_to_primary_tp():
@@ -532,6 +527,51 @@ def test_scalp_mode_does_not_promote_h1_or_h4_to_primary_tp():
         setup_atr=1.0,
         minimum_rr=1.5,
         scalp_target_mode=True,
+    )
+    assert idea is None
+    assert validation.problems == (LOW_RR_REASON,)
+
+
+def test_scalp_strong_setup_can_promote_first_h1_barrier_to_ai_target():
+    idea, validation = build_trade_plan(
+        direction=TrendDirection.BULLISH,
+        reference_price=100.0,
+        reference_price_source="M5 kapanmış mum",
+        entry_zones=(
+            _zone("M5 destek", 99.10, 99.30, Timeframe.M5, "support", 65),
+        ),
+        target_zones=(
+            _zone("M5 mikro direnç", 100.20, 100.30, Timeframe.M5, "resistance", 60),
+            _zone("H1 ilk gerçek direnç", 101.60, 101.80, Timeframe.H1, "resistance", 65),
+            _zone("H4 uzak direnç", 103.00, 103.40, Timeframe.H4, "resistance", 65),
+        ),
+        setup_atr=1.0,
+        minimum_rr=1.5,
+        scalp_target_mode=True,
+        allow_isolated_m5_bypass=True,
+    )
+    assert idea is not None and validation.is_valid
+    assert idea.target_details[0].source_zone.startswith("H1")
+    assert any("SCALP_STRONG_SETUP_HTF_BRIDGE" in note for note in validation.notes)
+
+
+def test_scalp_htf_bridge_never_jumps_a_subminimum_h1_barrier_for_later_h4_rr():
+    idea, validation = build_trade_plan(
+        direction=TrendDirection.BULLISH,
+        reference_price=100.0,
+        reference_price_source="M5 kapanmış mum",
+        entry_zones=(
+            _zone("M5 destek", 99.10, 99.30, Timeframe.M5, "support", 65),
+        ),
+        target_zones=(
+            _zone("M5 mikro direnç", 100.20, 100.30, Timeframe.M5, "resistance", 60),
+            _zone("H1 yakın gerçek direnç", 100.80, 101.00, Timeframe.H1, "resistance", 65),
+            _zone("H4 uzak direnç", 103.00, 103.40, Timeframe.H4, "resistance", 65),
+        ),
+        setup_atr=1.0,
+        minimum_rr=1.5,
+        scalp_target_mode=True,
+        allow_isolated_m5_bypass=True,
     )
     assert idea is None
     assert validation.problems == (LOW_RR_REASON,)
