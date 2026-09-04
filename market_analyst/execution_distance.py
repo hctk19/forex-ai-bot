@@ -11,6 +11,9 @@ from .models import TradeIdea, TradePlanValidation
 
 
 MINIMUM_FX_STOP_PIPS = 8.0
+ADAPTIVE_FX_STOP_MIN_PIPS = 2.5
+ADAPTIVE_FX_STOP_ATR_MULTIPLE = 1.50
+ADAPTIVE_FX_STOP_MAX_ATR_MULTIPLE = 2.25
 # Keep the post-plan execution gate aligned with the final strict-safety gate.
 # A lower planning floor can create a valid A/A+ plan that is guaranteed to be
 # rejected a few milliseconds later as STOP_TOO_TIGHT.
@@ -35,6 +38,38 @@ def minimum_fx_stop_atr() -> float:
     if not isfinite(configured) or configured <= 0:
         configured = MINIMUM_FX_STOP_ATR
     return max(MINIMUM_FX_STOP_ATR, configured)
+
+
+
+def minimum_fx_stop_pips_for_atr(symbol: str, setup_atr: float) -> float:
+    """Return a volatility-adaptive FX pip floor for scalp execution.
+
+    The legacy fixed 8-pip floor can become 3-5 ATR in quiet majors and turn a
+    valid structural stop into an automatic STOP_VALIDATION failure.  Keep the
+    8-pip value as a ceiling in normal volatility, but scale down with M5 ATR.
+    The ATR floor remains independently enforced, so this never permits a stop
+    inside the configured structural ATR minimum.
+    """
+    unit_size, _ = instrument_distance_unit(symbol)
+    if not _positive(setup_atr) or not _positive(unit_size):
+        return MINIMUM_FX_STOP_PIPS
+    atr_pips = float(setup_atr) / float(unit_size)
+    try:
+        minimum_pips = max(0.0, float(os.getenv(
+            "SCALP_FX_STOP_MIN_PIPS", str(ADAPTIVE_FX_STOP_MIN_PIPS),
+        )))
+        target_atr = max(1.0, float(os.getenv(
+            "SCALP_FX_STOP_TARGET_ATR", str(ADAPTIVE_FX_STOP_ATR_MULTIPLE),
+        )))
+        maximum_atr = max(target_atr, float(os.getenv(
+            "SCALP_FX_STOP_MAX_FLOOR_ATR", str(ADAPTIVE_FX_STOP_MAX_ATR_MULTIPLE),
+        )))
+    except (TypeError, ValueError):
+        minimum_pips = ADAPTIVE_FX_STOP_MIN_PIPS
+        target_atr = ADAPTIVE_FX_STOP_ATR_MULTIPLE
+        maximum_atr = ADAPTIVE_FX_STOP_MAX_ATR_MULTIPLE
+    desired = max(atr_pips, min(MINIMUM_FX_STOP_PIPS, max(minimum_pips, target_atr * atr_pips)))
+    return max(atr_pips, min(desired, maximum_atr * atr_pips))
 
 
 def minimum_stop_atr(asset_class: AssetClass) -> float:
@@ -103,14 +138,18 @@ def assess_execution_distance(
     failures: list[str] = []
 
     minimum_stop_atr = minimum_fx_stop_atr()
+    adaptive_minimum_pips = minimum_fx_stop_pips_for_atr(symbol, validation.setup_atr)
+    pips_below_floor = stop_units < adaptive_minimum_pips and not isclose(
+        stop_units, adaptive_minimum_pips, rel_tol=1e-9, abs_tol=1e-9,
+    )
     if profile.asset_class == AssetClass.FOREX and (
-        stop_units < MINIMUM_FX_STOP_PIPS
+        pips_below_floor
         or stop_atr_below_floor(validation.stop_atr_multiple, minimum_stop_atr)
     ):
         failures.append(
             f"Yapısal stop yalnızca {stop_units:.1f} pip / "
-            f"{validation.stop_atr_multiple:.2f} ATR uzaklıkta; manuel intraday execution "
-            f"için gerekli minimum {MINIMUM_FX_STOP_PIPS:.1f} pip / "
+            f"{validation.stop_atr_multiple:.2f} ATR uzaklıkta; scalp execution "
+            f"için volatiliteye göre gerekli minimum {adaptive_minimum_pips:.1f} pip / "
             f"{minimum_stop_atr:.2f} ATR hareket payını sağlamıyor."
         )
 

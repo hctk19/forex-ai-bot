@@ -814,6 +814,24 @@ def assess_trend_path_directions(
     # is not actively opposite, D1/W1 disagreement is context rather than an
     # automatic veto.  Downstream confirmation, RR, execution and mandatory AI
     # review still apply.  This path is intentionally bounded and configurable.
+    # Scalp hierarchy: M5 + M15 are the primary direction engines.  When both
+    # agree and H1 is aligned/neutral, H4/D1/W1 become context rather than a
+    # veto.  This specifically prevents swing-timeframe disagreement from
+    # starving a five-minute strategy while still rejecting lower-TF conflict.
+    if os.getenv("SCALP_M5_M15_TREND_PATH_ENABLED", "true").lower() == "true":
+        scalp_max_opposing = _env_int("SCALP_M5_M15_MAX_OPPOSING_WEIGHT", 50, 0, 100)
+        if (
+            normalized[Timeframe.M5] == direction
+            and normalized[Timeframe.M15] == direction
+            and normalized[Timeframe.H1] in {direction, TrendDirection.NEUTRAL}
+            and dominant_weight >= 15
+            and opposing_weight <= scalp_max_opposing
+        ):
+            return TrendPathAssessment(
+                TrendPath.PULLBACK_CONTINUATION, alignment_score, dominant_weight,
+                opposing_weight, "SCALP_M5_M15_HIERARCHY",
+            )
+
     if os.getenv("INTRADAY_TREND_HIERARCHY_ENABLED", "true").lower() == "true":
         intraday_max_opposing = _env_int(
             "INTRADAY_TREND_MAX_OPPOSING_WEIGHT", 50, 0, 100,
@@ -1113,12 +1131,12 @@ def _price_action_rejection_ai_path(
     if confirmation.confirmations < 6 or confirmation.contradictions > 1:
         return False, "INDEPENDENT_CONFIRMATION_REQUIRED"
     minimum_supporting = _env_float(
-        "CONTROLLED_PRICE_ACTION_MIN_SUPPORTING_SCORE", 25.0,
+        "CONTROLLED_PRICE_ACTION_MIN_SUPPORTING_SCORE", 18.0,
     )
     maximum_opposing = _env_float(
-        "CONTROLLED_PRICE_ACTION_MAX_OPPOSING_SCORE", 40.0,
+        "CONTROLLED_PRICE_ACTION_MAX_OPPOSING_SCORE", 45.0,
     )
-    maximum_gap = _env_float("CONTROLLED_PRICE_ACTION_MAX_SCORE_GAP", 15.0)
+    maximum_gap = _env_float("CONTROLLED_PRICE_ACTION_MAX_SCORE_GAP", 20.0)
     if supporting < minimum_supporting:
         return False, "PRICE_ACTION_SUPPORT_TOO_LOW"
     if opposing > maximum_opposing or opposing - supporting > maximum_gap:

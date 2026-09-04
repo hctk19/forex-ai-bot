@@ -9,7 +9,7 @@ from typing import Mapping, Sequence
 
 from .assets import AssetClass, get_asset_profile
 from .execution_distance import (
-    MINIMUM_FX_STOP_PIPS,
+    MINIMUM_FX_STOP_PIPS, minimum_fx_stop_pips_for_atr,
     instrument_distance_unit,
     minimum_stop_atr,
 )
@@ -401,7 +401,8 @@ def _normalize_safe_stop(
     unit_size, unit = instrument_distance_unit(audit_symbol, profile)
     required_distance = minimum_stop_atr(profile.asset_class) * setup_atr
     if profile.asset_class == AssetClass.FOREX:
-        required_distance = max(MINIMUM_FX_STOP_PIPS * unit_size, required_distance)
+        adaptive_pips = minimum_fx_stop_pips_for_atr(audit_symbol, setup_atr)
+        required_distance = max(adaptive_pips * unit_size, required_distance)
     original_distance = abs(reference_price - structural_stop)
     if original_distance + max(1e-12, reference_price * 1e-12) >= required_distance:
         return structural_stop, None
