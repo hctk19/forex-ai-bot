@@ -805,7 +805,9 @@ def _finalize_pending_analyses(
     cooldown_blocked: dict[int, object] = {}
     eligible_candidates = []
     for item in candidates:
-        status = cooldown.status(item["profile"].symbol, now=item["now"])
+        status = _cooldown_status_for_decision(
+            cooldown, item["profile"].symbol, item["analysis"].decision.value, item["now"]
+        )
         if status.allowed:
             eligible_candidates.append(item)
             continue
@@ -1153,7 +1155,9 @@ def _finalize_pending_analyses(
                 continue
             if review is not None and review.verdict == TradeAIVerdict.APPROVE:
                 pipeline["trade_ai_approved"] += 1
-            cooldown_status = cooldown.status(profile.symbol, now=now)
+            cooldown_status = _cooldown_status_for_decision(
+                cooldown, profile.symbol, analysis.decision.value, now
+            )
             if not cooldown_status.allowed:
                 counts["COOLDOWN"] += 1
                 if id(item) in selected_candidate_ids:
@@ -1305,6 +1309,14 @@ def _finalize_pending_analyses(
         pipeline["live_execution_blocks"], pipeline["loss_streak_blocks"],
     )
     return pipeline
+
+
+def _cooldown_status_for_decision(cooldown, symbol: str, decision: str, now: datetime):
+    """Use direction-aware cooldowns while remaining compatible with legacy/test adapters."""
+    try:
+        return cooldown.status(symbol, decision, now=now)
+    except TypeError:
+        return cooldown.status(symbol, now=now)
 
 
 def _component_stage_blocks(component, stage: OpenAIStage) -> int:

@@ -709,13 +709,26 @@ def _scalp_primary_target_selection(
         if rr >= minimum_rr:
             return index, "LOW_TF"
 
-        # Without strong-setup authority, a meaningful low-TF barrier is a
-        # genuine scalp obstacle.  With authority, only weak/near micro zones
-        # may be bypassed and the count remains capped.
-        if zone.strength > micro_strength or distance_atr > micro_distance_atr:
+        # Sub-minimum M5/M15 pivots with ordinary strength are micro structure,
+        # not automatic TP walls.  The old code stopped searching merely because
+        # a strength=65 pivot sat slightly beyond ~1.1 ATR, which caused valid
+        # 1.15R+ targets later in the same M5/M15 structure to be ignored.
+        # Only genuinely strong low-TF barriers remain authoritative hard stops.
+        hard_barrier_strength = max(
+            micro_strength + 1,
+            min(100, int(os.getenv("SCALP_MICRO_HARD_BLOCK_STRENGTH", "70"))),
+        )
+        if zone.strength >= hard_barrier_strength:
             return None
         bypassed_low_tf += 1
-        if bypassed_low_tf > max_micro:
+        # Strong pre-authorized setups keep the tighter cap. Normal scalp setups
+        # may inspect a few more ordinary pivots so the selector can reach the
+        # first genuinely valid M5/M15 target instead of failing early.
+        normal_max_micro = max(
+            max_micro, int(os.getenv("SCALP_NORMAL_MAX_MICRO_BYPASS", "8"))
+        )
+        allowed_micro = max_micro if allow_htf_bridge else normal_max_micro
+        if bypassed_low_tf > allowed_micro:
             return None
     return None
 

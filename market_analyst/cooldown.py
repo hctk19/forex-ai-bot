@@ -42,10 +42,12 @@ class PersistentCooldown:
                 )
 
     def allows(self, symbol: str, decision: str, *, now: datetime | None = None) -> bool:
-        """Return symbol-level permission; direction is intentionally ignored."""
-        return self.status(symbol, now=now).allowed
+        """Block duplicate same-direction alerts, not a genuinely new reversal setup."""
+        return self.status(symbol, decision=decision, now=now).allowed
 
-    def status(self, symbol: str, *, now: datetime | None = None) -> CooldownStatus:
+    def status(
+        self, symbol: str, decision: str | None = None, *, now: datetime | None = None,
+    ) -> CooldownStatus:
         now = _as_utc(now or datetime.now(UTC))
         with closing(sqlite3.connect(self.database_path)) as connection:
             row = connection.execute(
@@ -54,6 +56,16 @@ class PersistentCooldown:
             ).fetchone()
         if not row:
             return CooldownStatus(True)
+        # A cooldown is duplicate-delivery protection.  An opposite direction is
+        # a materially different setup and must be allowed back through the full
+        # deterministic + web + AI pipeline.
+        if decision is not None and str(row[0]).upper() != str(decision).upper():
+            sent_at = _as_utc(datetime.fromisoformat(row[1]))
+            cooldown_until = (
+                _as_utc(datetime.fromisoformat(row[2]))
+                if row[2] else sent_at + self.duration
+            )
+            return CooldownStatus(True, row[0], sent_at, cooldown_until, 0)
         sent_at = _as_utc(datetime.fromisoformat(row[1]))
         cooldown_until = _as_utc(datetime.fromisoformat(row[2])) if row[2] else sent_at + self.duration
         remaining = max(0, int((cooldown_until - now).total_seconds()))
@@ -101,7 +113,7 @@ class PersistentCooldown:
                     _as_utc(datetime.fromisoformat(row[2]))
                     if row[2] else sent_at + self.duration
                 )
-                if now < cooldown_until:
+                if now < cooldown_until and str(row[0]).upper() == str(decision).upper():
                     connection.rollback()
                     return CooldownStatus(
                         False, row[0], sent_at, cooldown_until,
