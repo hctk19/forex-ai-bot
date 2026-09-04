@@ -1359,7 +1359,7 @@ def _near_miss_ai_bridge_candidate(analysis) -> bool:
     try:
         # Safety bridge must respect the same validated RR floor as the scalp
         # trade plan. Requiring a hidden 2.0R here starves otherwise valid
-        # A/A+ plans after they have already passed the configured 1.30R floor.
+        # A/A+ plans after they have already passed the configured scalp RR floor.
         min_rr = float(validation.minimum_rr)
         min_conf = int(os.getenv("AI_NEAR_MISS_MIN_CONFIDENCE", "54"))
     except ValueError:

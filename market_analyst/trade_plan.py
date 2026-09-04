@@ -55,9 +55,9 @@ def build_trade_plan(
     configured_minimum_rr = float(minimum_rr)
     if scalp_target_mode:
         try:
-            scalp_rr_floor = max(1.0, float(os.getenv("SCALP_MIN_RR_FLOOR", "1.30")))
+            scalp_rr_floor = max(1.0, float(os.getenv("SCALP_MIN_RR_FLOOR", "1.15")))
         except ValueError:
-            scalp_rr_floor = 1.30
+            scalp_rr_floor = 1.15
         minimum_rr = min(configured_minimum_rr, scalp_rr_floor)
         if minimum_rr + 1e-9 < configured_minimum_rr:
             LOG.info(
