@@ -20,7 +20,7 @@ from market_analyst.context import ContextAssessment
 from market_analyst.decision import ExecutionQuality, decide
 from market_analyst.execution_distance import (
     EXECUTION_DISTANCE_CODE, MINIMUM_FX_STOP_ATR, MINIMUM_FX_STOP_PIPS,
-    assess_execution_distance,
+    assess_execution_distance, minimum_fx_stop_pips_for_atr,
 )
 from market_analyst.market_regime import RegimeAssessment
 from market_analyst.market_structure import (
@@ -137,7 +137,7 @@ def test_gbpaud_6_9_pip_0_70_atr_is_wait_before_ai_or_telegram():
     assert _candidate_blocker(result) == "EXECUTION_DISTANCE"
     reason = result.waiting_conditions[0]
     assert "6.9 pip" in reason and "0.70 ATR" in reason
-    assert f"{MINIMUM_FX_STOP_PIPS:.1f} pip" in reason
+    assert "volatiliteye göre gerekli minimum" in reason
     assert f"{MINIMUM_FX_STOP_ATR:.2f} ATR" in reason
     assert EXECUTION_DISTANCE_CODE in result.trade_plan_validation.problems[0]
     audit = _audit(result)
@@ -385,3 +385,17 @@ def test_execution_distance_near_miss_telemetry_has_real_metrics(caplog):
 def test_trade_ai_prompt_forbids_unnamed_level_invention():
     prompt = build_trade_review_prompt({"deterministic_levels": [1.0, 2.0]})
     assert "Do not invent or infer unnamed support/resistance levels." in prompt
+
+
+def test_adaptive_fx_stop_floor_scales_below_legacy_8_pips_in_quiet_major():
+    setup_atr = 0.00025858399002030277  # AUD/USD runtime evidence: ~2.59 pip M5 ATR
+    floor = minimum_fx_stop_pips_for_atr("AUD/USD", setup_atr)
+    atr_pips = setup_atr / 0.0001
+    assert atr_pips <= floor < MINIMUM_FX_STOP_PIPS
+    assert floor <= atr_pips * 2.25 + 1e-9
+
+
+def test_adaptive_fx_stop_floor_keeps_atr_floor_when_volatility_is_high():
+    setup_atr = 0.0010  # 10 pip ATR
+    floor = minimum_fx_stop_pips_for_atr("EUR/USD", setup_atr)
+    assert floor >= 10.0
