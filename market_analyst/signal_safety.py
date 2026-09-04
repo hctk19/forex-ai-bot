@@ -236,8 +236,7 @@ def assess_signal_safety(analysis: MarketAnalysis) -> SignalSafetyAssessment:
         validation is not None
         and validation.is_valid
         and validation.tp_rr_values
-        and float(validation.tp_rr_values[0]) + 1e-9
-            >= max(float(validation.minimum_rr), _env_float("AI_NEAR_MISS_MIN_RR", 2.0))
+        and float(validation.tp_rr_values[0]) + 1e-9 >= float(validation.minimum_rr)
     )
     bridge_confirmation_ok = str(context.get("confirmation_tier", "")) in {
         "NORMAL_CONFIRMATION", "STRONG_CONFIRMATION",

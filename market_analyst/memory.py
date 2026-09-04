@@ -374,11 +374,15 @@ class AnalysisMemory:
             else:
                 window_started = _parse_utc_datetime(state[0])
 
+            # Report the actual trailing interval, even if an old state row
+            # survived a failed delivery/restart.  Without this cap a banner
+            # labelled "4 hours" could silently aggregate a day or more.
+            report_started = max(window_started, now - interval)
             rows = connection.execute(
                 """SELECT created_at,assets,telegram_sent,payload
                 FROM no_signal_scan_diagnostics
                 WHERE created_at>=? AND created_at<=? ORDER BY created_at""",
-                (window_started.isoformat(), now.isoformat()),
+                (report_started.isoformat(), now.isoformat()),
             ).fetchall()
             if not rows:
                 return None
@@ -405,7 +409,7 @@ class AnalysisMemory:
                     decoded = {}
                 payloads.append(decoded if isinstance(decoded, dict) else {})
             return _aggregate_no_signal_payloads(
-                payloads, window_started=window_started, window_ended=now,
+                payloads, window_started=report_started, window_ended=now,
                 scan_count=len(rows), assets=int(rows[-1][1]),
             )
 
