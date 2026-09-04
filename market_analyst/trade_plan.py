@@ -51,6 +51,19 @@ def build_trade_plan(
     scalp_target_mode: bool = False,
 ) -> tuple[TradeIdea | None, TradePlanValidation]:
     """Build levels from actual zones, then use ATR/RR only as validation."""
+    configured_minimum_rr = float(minimum_rr)
+    if scalp_target_mode:
+        try:
+            scalp_rr_floor = max(1.0, float(os.getenv("SCALP_MIN_RR_FLOOR", "1.30")))
+        except ValueError:
+            scalp_rr_floor = 1.30
+        minimum_rr = min(configured_minimum_rr, scalp_rr_floor)
+        if minimum_rr + 1e-9 < configured_minimum_rr:
+            LOG.info(
+                "SCALP_DYNAMIC_RR | symbol=%s | configured_rr=%.2f | effective_rr=%.2f | "
+                "policy=AI_LAST_MILE_REQUIRED",
+                audit_symbol, configured_minimum_rr, minimum_rr,
+            )
     if not _positive(reference_price) or not _positive(setup_atr):
         _log_target_summary(
             audit_symbol, direction, reference_price, reference_price_source,
@@ -306,6 +319,7 @@ def build_trade_plan(
         tuple(item.rr for item in target_details), (),
         (
             f"Stop kaynağı: {_zone_source(stop_zone)}",
+            *((f"SCALP_DYNAMIC_RR: profil {configured_minimum_rr:.2f}; efektif scalp tabanı {minimum_rr:.2f}; final AI + canlı execution zorunlu.",) if scalp_target_mode and minimum_rr + 1e-9 < configured_minimum_rr else ()),
             *((safe_stop_note,) if safe_stop_note else ()),
             *((bypass_note,) if bypass_note else ()),
             *tuple(scalp_context_notes),

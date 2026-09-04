@@ -282,6 +282,19 @@ def _render_ai(lines: list[str], analysis: MarketAnalysis) -> None:
             f"SL {validation.stop_atr_multiple:.2f}x ATR | minimum RR {validation.minimum_rr:.2f}"
         )
 
+    trader_plan = []
+    if getattr(review, "entry_instruction", ""):
+        trader_plan.append(f"Giriş: {review.entry_instruction}")
+    if getattr(review, "hold_instruction", ""):
+        trader_plan.append(f"Tut: {review.hold_instruction}")
+    if getattr(review, "exit_instruction", ""):
+        trader_plan.append(f"Çıkış: {review.exit_instruction}")
+    if getattr(review, "invalidation_instruction", ""):
+        trader_plan.append(f"İptal: {review.invalidation_instruction}")
+    if getattr(review, "rr_assessment", ""):
+        trader_plan.append(f"RR: {review.rr_assessment}")
+    _section(lines, "AI TRADE PLANI", trader_plan)
+
     supports = _unique([
         *(research.supports_trade if research else ()),
         *(item.summary for item in analysis.reasons_for),

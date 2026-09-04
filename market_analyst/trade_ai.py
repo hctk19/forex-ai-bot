@@ -215,6 +215,11 @@ class OpenAITradeReviewer:
                 correlation_consistent=bool(payload.get("correlation_consistent", True)),
                 session_execution_acceptable=bool(payload.get("session_execution_acceptable", True)),
                 holistic_assessment=str(payload.get("holistic_assessment", "")),
+                entry_instruction=str(payload.get("entry_instruction", "")),
+                hold_instruction=str(payload.get("hold_instruction", "")),
+                exit_instruction=str(payload.get("exit_instruction", "")),
+                invalidation_instruction=str(payload.get("invalidation_instruction", "")),
+                rr_assessment=str(payload.get("rr_assessment", "")),
             )
         except (KeyError, TypeError, ValueError, json.JSONDecodeError):
             return None
@@ -260,6 +265,11 @@ def trade_review_schema() -> dict[str, object]:
         "correlation_consistent": {"type": "boolean"},
         "session_execution_acceptable": {"type": "boolean"},
         "holistic_assessment": {"type": "string"},
+        "entry_instruction": {"type": "string"},
+        "hold_instruction": {"type": "string"},
+        "exit_instruction": {"type": "string"},
+        "invalidation_instruction": {"type": "string"},
+        "rr_assessment": {"type": "string"},
     }
     return {
         "type": "object", "additionalProperties": False,
@@ -336,7 +346,9 @@ def build_trade_review_prompt(snapshot: Mapping[str, object]) -> str:
         "Türkçe yanıt ver ve kısa, profesyonel işlem dili kullan. Sen bir onay makinesi değil, "
         "şüpheci ve gerçekçi bir son risk değerlendiricisisin. Yalnızca sağlanan kanıtı kullan; "
         "haber, fiyat, gösterge, destek/direnç veya olay uydurma. Entry, SL ve TP seviyelerini "
-        "değiştirme; yön oluşturma ya da tersine çevirme. Deterministik hard güvenlik kapıları "
+        "değiştirme veya yeni fiyat seviyesi uydurma; yön oluşturma ya da tersine çevirme. Verilen "
+        "entry/SL/TP seviyelerini bir trader gibi yorumla: ne zaman girileceğini, hangi mevcut hedefe "
+        "kadar tutulacağını, ne zaman beklenmesi veya çıkılması gerektiğini açıkça anlat. Deterministik hard güvenlik kapıları "
         "sana ait değildir ve asla aşılamaz.\n\n"
         "Bu inceleme canlı broker yürütme kontrolünden ÖNCE yapılır. Bu aşamada bid/ask veya "
         "spread bulunmaması tek başına REJECT, NO_OPINION, AVOID ya da "
@@ -363,7 +375,12 @@ def build_trade_review_prompt(snapshot: Mapping[str, object]) -> str:
         "yüksek güven varsa APPROVE düşünülebilir. Giriş uzamışsa WAIT_RETEST; açık çelişki, "
         "veri sorunu veya uygunsuz olay riski varsa AVOID/REJECT kullan. holistic_assessment "
         "alanında teknik, makro-haber, korelasyon, zamanlama ve riski tek bir gerçekçi sonuçta "
-        "birleştir.\n\n"
+        "birleştir. entry_instruction alanında ENTER_NOW ise mevcut entry bandında giriş şartını; "
+        "WAIT_RETEST ise mevcut verilerde adı geçen seviye/bölgeyi bekleme şartını yaz. hold_instruction "
+        "alanında yalnız verilen TP seviyelerinden hangisine kadar taşınabileceğini, exit_instruction "
+        "alanında kâr alma/erken çıkış mantığını, invalidation_instruction alanında mevcut SL ve verilen "
+        "yapısal invalidasyonları, rr_assessment alanında da mevcut RR'nin scalp için neden kabul edilebilir "
+        "veya edilemez olduğunu açıkla. Yeni fiyat seviyesi UYDURMA.\n\n"
         "Deterministic trade candidate JSON:\n"
         + json.dumps(snapshot, default=_json_default, ensure_ascii=False, sort_keys=True)
     )
@@ -422,6 +439,11 @@ def _review_from_payload(
         correlation_consistent=bool(payload.get("correlation_consistent", True)),
         session_execution_acceptable=bool(payload.get("session_execution_acceptable", True)),
         holistic_assessment=str(payload.get("holistic_assessment", payload.get("summary", ""))),
+        entry_instruction=str(payload.get("entry_instruction", "")),
+        hold_instruction=str(payload.get("hold_instruction", "")),
+        exit_instruction=str(payload.get("exit_instruction", "")),
+        invalidation_instruction=str(payload.get("invalidation_instruction", "")),
+        rr_assessment=str(payload.get("rr_assessment", "")),
     )
 
 

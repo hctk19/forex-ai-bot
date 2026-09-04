@@ -316,6 +316,11 @@ class TradeAIReview:
     correlation_consistent: bool = True
     session_execution_acceptable: bool = True
     holistic_assessment: str = ""
+    entry_instruction: str = ""
+    hold_instruction: str = ""
+    exit_instruction: str = ""
+    invalidation_instruction: str = ""
+    rr_assessment: str = ""
 
     def __post_init__(self) -> None:
         if not 0 <= self.confidence <= 100:
