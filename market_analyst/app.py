@@ -1330,7 +1330,11 @@ def _select_ai_review_candidate(candidates):
         )
         validation = analysis.trade_plan_validation
         actual_rr = _primary_target_rr(validation, require_valid=True)
-        return (-quality, soft_risk_count, -analysis.confidence, -actual_rr, analysis.asset)
+        # Among equally high-quality finalists, prefer the stronger market
+        # setup first. Contextual soft flags are for the final AI to judge;
+        # they must not make a lower-confidence candidate consume the only
+        # review slot while stronger A+ candidates are skipped.
+        return (-quality, -analysis.confidence, soft_risk_count, -actual_rr, analysis.asset)
 
     return sorted(candidates, key=selection_key)[0]
 

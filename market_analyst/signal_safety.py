@@ -246,12 +246,27 @@ def assess_signal_safety(analysis: MarketAnalysis) -> SignalSafetyAssessment:
     expected_trend = "bullish" if direction == "BUY" else "bearish"
     h1_trend = _enum_value(timeframe_trends.get("1h"))
     m15_trend = _enum_value(timeframe_trends.get("15m"))
+    m5_trend = _enum_value(timeframe_trends.get("5m"))
     h4_trend = _enum_value(timeframe_trends.get("4h"))
-    bridge_intraday_trend_ok = (
+    strict_intraday_bridge = (
         h1_trend == expected_trend
         and m15_trend == expected_trend
         and h4_trend in {expected_trend, "neutral", ""}
     )
+    # Scalp-neutral bridge: in a strongly confirmed A+ continuation setup,
+    # neutral M5/M15 candles are timing information, not an automatic veto.
+    # We still require H1 direction, non-opposing H4, valid RR/plan and no
+    # manipulation regime; the candidate must then pass mandatory web+AI.
+    scalp_neutral_bridge = (
+        analysis.setup_quality == SetupQuality.A_PLUS
+        and str(context.get("confirmation_tier", "")) == "STRONG_CONFIRMATION"
+        and h1_trend == expected_trend
+        and h4_trend in {expected_trend, "neutral", ""}
+        and m15_trend in {expected_trend, "neutral", ""}
+        and m5_trend in {expected_trend, "neutral", ""}
+        and _number(context.get("trend_opposing_weight")) in {None, 0.0}
+    )
+    bridge_intraday_trend_ok = strict_intraday_bridge or scalp_neutral_bridge
     bridge_confidence_ok = analysis.confidence >= (
         absolute_minimum_confidence - _env_float("AI_NEAR_MISS_CONFIDENCE_GRACE", 1.0)
     )
