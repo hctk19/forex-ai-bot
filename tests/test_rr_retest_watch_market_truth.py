@@ -35,6 +35,7 @@ def _near_rr_analysis(actual_rr=1.39):
         trade_plan_validation=SimpleNamespace(
             reference_price=100.0,
             stop_distance=10.0,
+            setup_atr=10.0,
             tp_rr_values=(actual_rr,),
             minimum_rr=1.6,
         ),
@@ -71,10 +72,22 @@ def test_strong_near_rr_plan_registers_better_entry_without_lowering_rr():
     assert memory.values["desired_entry"] == pytest.approx(99.1923076923)
 
 
-def test_bad_rr_and_closed_market_are_not_registered():
+def test_deep_rr_can_register_when_required_pullback_is_structurally_reasonable():
     execution = ExecutionQuality(70, True, True, market_open=True)
+    memory = CaptureMemory()
     assert _register_rr_retest_watch(
-        CaptureMemory(), _near_rr_analysis(.76), "BUY",
+        memory, _near_rr_analysis(.07), "BUY",
+        {"blocked_at": "MIN_RR"}, execution, NOW,
+    ) is True
+    assert memory.values["desired_entry"] < 100.0
+    assert memory.values["desired_entry"] > memory.values["stop_price"]
+
+
+def test_excessive_entry_repair_and_closed_market_are_not_registered(monkeypatch):
+    execution = ExecutionQuality(70, True, True, market_open=True)
+    monkeypatch.setenv("RR_RETEST_WATCH_MAX_PULLBACK_ATR", "0.10")
+    assert _register_rr_retest_watch(
+        CaptureMemory(), _near_rr_analysis(.07), "BUY",
         {"blocked_at": "MIN_RR"}, execution, NOW,
     ) is False
     assert _register_rr_retest_watch(
