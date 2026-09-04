@@ -3148,9 +3148,10 @@ def _register_rr_retest_watch(
     if context.get("confirmation_tier") not in allowed_confirmations:
         return False
     try:
-        minimum_confidence = int(os.getenv("RR_RETEST_WATCH_MIN_CONFIDENCE", "68"))
-        minimum_ratio = float(os.getenv("RR_RETEST_WATCH_MIN_RATIO", "0.80"))
+        minimum_confidence = int(os.getenv("RR_RETEST_WATCH_MIN_CONFIDENCE", "64"))
         maximum_opposing = int(os.getenv("RR_RETEST_WATCH_MAX_OPPOSING_WEIGHT", "5"))
+        maximum_pullback_atr = float(os.getenv("RR_RETEST_WATCH_MAX_PULLBACK_ATR", "1.25"))
+        minimum_risk_atr = float(os.getenv("RR_RETEST_WATCH_MIN_REMAINING_RISK_ATR", "0.35"))
         opposing_weight = int(context.get("trend_opposing_weight", 100))
     except (TypeError, ValueError):
         return False
@@ -3164,17 +3165,37 @@ def _register_rr_retest_watch(
     try:
         reference = float(validation.reference_price)
         stop_distance = float(validation.stop_distance)
+        setup_atr = float(validation.setup_atr)
         actual_rr = float(validation.tp_rr_values[0])
         minimum_rr = float(validation.minimum_rr)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, AttributeError):
         return False
-    minimum_ratio = max(0.50, min(0.99, minimum_ratio))
-    if stop_distance <= 0 or not minimum_rr * minimum_ratio <= actual_rr < minimum_rr:
+    if stop_distance <= 0 or setup_atr <= 0 or not 0.0 <= actual_rr < minimum_rr:
         return False
     side = 1.0 if raw_direction == "BUY" else -1.0
     stop_price = reference - side * stop_distance
     target_price = reference + side * actual_rr * stop_distance
     desired_entry = (target_price + minimum_rr * stop_price) / (1.0 + minimum_rr)
+
+    # A bad current RR is an entry-timing problem only when a realistic M5 pullback
+    # can repair it without placing the new entry almost on top of the stop.  The
+    # watch never creates a signal: a later closed M5 candle merely triggers the
+    # full deterministic + web + AI pipeline again with fresh market levels.
+    pullback_atr = abs(reference - desired_entry) / setup_atr
+    remaining_risk_atr = abs(desired_entry - stop_price) / setup_atr
+    maximum_pullback_atr = max(0.25, maximum_pullback_atr)
+    minimum_risk_atr = max(0.10, minimum_risk_atr)
+    if pullback_atr > maximum_pullback_atr or remaining_risk_atr < minimum_risk_atr:
+        LOG.info(
+            "RR_RETEST_WATCH_SKIPPED | symbol=%s | direction=%s | "
+            "current_rr=%.2f | minimum_rr=%.2f | desired_entry=%s | "
+            "pullback_atr=%.2f | max_pullback_atr=%.2f | "
+            "remaining_risk_atr=%.2f | min_remaining_risk_atr=%.2f | "
+            "reason=ENTRY_REPAIR_NOT_DEFENDABLE",
+            analysis.asset, raw_direction, actual_rr, minimum_rr, desired_entry,
+            pullback_atr, maximum_pullback_atr, remaining_risk_atr, minimum_risk_atr,
+        )
+        return False
     ttl = max(15, int(os.getenv("RR_RETEST_WATCH_TTL_MINUTES", "180")))
     memory.upsert_rr_retest_watch(
         symbol=analysis.asset, direction=raw_direction,
@@ -3186,9 +3207,11 @@ def _register_rr_retest_watch(
     LOG.info(
         "RR_RETEST_WATCH_REGISTERED | symbol=%s | direction=%s | "
         "confidence=%s | current_rr=%.2f | minimum_rr=%.2f | "
-        "reference_price=%s | desired_entry=%s | ttl_minutes=%s",
+        "reference_price=%s | desired_entry=%s | pullback_atr=%.2f | "
+        "remaining_risk_atr=%.2f | action=WAIT_ENTRY_FULL_PIPELINE_RECHECK | "
+        "ttl_minutes=%s",
         analysis.asset, raw_direction, analysis.confidence, actual_rr,
-        minimum_rr, reference, desired_entry, ttl,
+        minimum_rr, reference, desired_entry, pullback_atr, remaining_risk_atr, ttl,
     )
     return True
 
