@@ -349,7 +349,7 @@ def test_strategy_files_match_authorized_signal_starvation_baseline():
         # holding retest. All normal deterministic/AI/live gates remain.
             "decision.py": "1edd17684987118e8956ff1c733b96d14105ec3b6f51f147c1a662bb9a3b561d",
         "multi_timeframe.py": "3513eebbb8d32e56f2eb79fc8af414a14a514fd6d6698437dafd7ede4888bbad",
-            "trade_plan.py": "a0a427c47dc0265f95c70902241436494844cca8383160dd69c70a0af2bbe041",
+            "trade_plan.py": "44cd3eb2f864672a8956e23afbf10b7eae0f6b329aa2e63a6ce71002fa5961d1",
         "price_action.py": "83deff8ae617df067921b1a2c220befcdd3b59557d9d407089dd36cc54825c3b",
         "market_structure.py": "f3c381f23410187bd226a4e839e140a26ca326ba5b3da3aad12c22df725bf95e",
         "technical_evidence.py": "15789382d765b130996cc79c755c63f9e6568cf756f70bf7ccbb391c38a68cce",
