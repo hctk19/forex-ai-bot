@@ -611,17 +611,24 @@ def _scalp_primary_target_selection(
     setup_atr: float, stop_distance: float, minimum_rr: float,
     allow_htf_bridge: bool = False,
 ) -> tuple[int, str] | None:
-    """Select the first defendable scalp target without jumping real barriers.
+    """Select a real M5/M15 scalp target; keep H1/H4 as context only.
 
-    Normal scalp routing prefers M5/M15.  A strong setup may promote the first
-    encountered H1/H4 barrier to a mandatory-AI target, but it may never jump
-    *through* an H1/H4 barrier merely to manufacture RR.
+    The bot is a scalp/intraday engine.  H1/H4 zones can warn the final AI
+    reviewer about intermediate resistance/support, but they must not become
+    the primary TP and they must not stop the search for a later valid M5/M15
+    structural target.  Low-timeframe barriers remain authoritative unless a
+    strong setup explicitly allows a controlled micro bypass.
     """
     if not _positive(stop_distance) or not _positive(setup_atr):
         return None
     micro_strength = max(0, min(100, int(os.getenv("SCALP_MICRO_MAX_STRENGTH", "65"))))
-    micro_distance_atr = max(0.0, float(os.getenv("SCALP_MICRO_MAX_DISTANCE_ATR", "1.10")))
-    max_micro = max(1, int(os.getenv("SCALP_STRONG_SETUP_MAX_MICRO_BYPASS", "3")))
+    base_micro_distance_atr = max(0.0, float(os.getenv("SCALP_MICRO_MAX_DISTANCE_ATR", "1.10")))
+    strong_micro_distance_atr = max(
+        base_micro_distance_atr,
+        float(os.getenv("SCALP_STRONG_SETUP_MICRO_MAX_DISTANCE_ATR", "1.30")),
+    )
+    micro_distance_atr = strong_micro_distance_atr if allow_htf_bridge else base_micro_distance_atr
+    max_micro = max(1, int(os.getenv("SCALP_STRONG_SETUP_MAX_MICRO_BYPASS", "4")))
     bypassed_low_tf = 0
 
     for index, (price, zone) in enumerate(candidates):
@@ -629,27 +636,21 @@ def _scalp_primary_target_selection(
         distance_atr = abs(price - reference_price) / setup_atr
 
         if zone.timeframe in {Timeframe.H1, Timeframe.H4, Timeframe.DAILY, Timeframe.WEEKLY}:
-            # HTF structure is a real obstacle. Never scan beyond it. For a
-            # strong setup we may use the first H1/H4 obstacle itself as the
-            # AI-reviewed target if RR is already acceptable.
-            if (
-                allow_htf_bridge
-                and zone.timeframe in {Timeframe.H1, Timeframe.H4}
-                and rr >= minimum_rr
-                and bypassed_low_tf <= max_micro
-            ):
-                return index, "HTF_BRIDGE"
-            return None
+            # Higher timeframes are context for this scalp engine.  Do not
+            # promote them to TP and do not let them terminate the M5/M15
+            # target search.  Any such zone before the selected scalp TP is
+            # surfaced to AI/reporting by _supporting_htf_context().
+            continue
 
         if zone.timeframe not in {Timeframe.M5, Timeframe.M15}:
-            return None
+            continue
 
         if rr >= minimum_rr:
             return index, "LOW_TF"
 
-        # A sub-minimum low-TF barrier can only be treated as micro noise when
-        # it is weak/near. Once a real low-TF barrier appears, do not search
-        # farther for a prettier RR.
+        # Without strong-setup authority, a meaningful low-TF barrier is a
+        # genuine scalp obstacle.  With authority, only weak/near micro zones
+        # may be bypassed and the count remains capped.
         if zone.strength > micro_strength or distance_atr > micro_distance_atr:
             return None
         bypassed_low_tf += 1
