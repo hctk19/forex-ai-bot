@@ -178,19 +178,21 @@ def test_permanent_twelvedata_http_errors_are_never_retried(status):
     assert len(calls) == 1
 
 
-@pytest.mark.parametrize("first,second", (("BUY", "BUY"), ("BUY", "SELL"), ("SELL", "BUY"), ("SELL", "SELL")))
-def test_symbol_cooldown_blocks_both_directions_and_expires(first, second):
+@pytest.mark.parametrize("first", ("BUY", "SELL"))
+def test_symbol_cooldown_blocks_same_direction_but_allows_reversal_and_expires(first):
     start = datetime(2026, 8, 13, 12, tzinfo=UTC)
+    opposite = "SELL" if first == "BUY" else "BUY"
     with TemporaryDirectory(dir=Path.cwd()) as directory:
         path = Path(directory) / "state.db"
         PersistentCooldown(path, 60).mark_sent("XAU/USD", first, now=start)
         recreated = PersistentCooldown(path, 60)
-        status = recreated.status("XAU/USD", now=start + timedelta(minutes=30))
-        assert not recreated.allows("XAU/USD", second, now=start + timedelta(minutes=30))
+        status = recreated.status("XAU/USD", first, now=start + timedelta(minutes=30))
+        assert not recreated.allows("XAU/USD", first, now=start + timedelta(minutes=30))
+        assert recreated.allows("XAU/USD", opposite, now=start + timedelta(minutes=30))
         assert status.last_direction == first
         assert status.remaining_seconds == 1800
-        assert recreated.allows("EUR/USD", second, now=start + timedelta(minutes=30))
-        assert recreated.allows("XAU/USD", second, now=start + timedelta(minutes=60))
+        assert recreated.allows("EUR/USD", first, now=start + timedelta(minutes=30))
+        assert recreated.allows("XAU/USD", first, now=start + timedelta(minutes=60))
 
 
 def test_atomic_claim_blocks_duplicate_before_send_and_enforces_quota_window():

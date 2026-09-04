@@ -43,7 +43,7 @@ class V2RuntimeIntegrationTests(unittest.TestCase):
             first.mark_sent("EUR/USD", "BUY", now=datetime(2026, 8, 12, tzinfo=UTC))
             second = PersistentCooldown(path, 60)
             self.assertFalse(second.allows("EUR/USD", "BUY", now=datetime(2026, 8, 12, 0, 30, tzinfo=UTC)))
-            self.assertFalse(second.allows("EUR/USD", "SELL", now=datetime(2026, 8, 12, 0, 30, tzinfo=UTC)))
+            self.assertTrue(second.allows("EUR/USD", "SELL", now=datetime(2026, 8, 12, 0, 30, tzinfo=UTC)))
 
     def test_conflicting_news_macro_changes_buy_to_wait(self):
         now = datetime(2026, 8, 12, tzinfo=UTC)
