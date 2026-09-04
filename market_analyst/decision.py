@@ -389,6 +389,7 @@ def decide(
         allow_isolated_m5_bypass=allow_m5_bypass,
         confirmed_target_breakouts=confirmed_target_breakouts,
         scalp_target_mode=str(reference_price_source).upper().startswith("M5"),
+        allow_scalp_continuation_target=allow_m5_bypass,
     )
     if idea is None:
         reason = validation.problems[0] if validation.problems else "Savunulabilir bir işlem planı bulunmuyor."

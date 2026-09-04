@@ -49,6 +49,7 @@ def build_trade_plan(
     allow_isolated_m5_bypass: bool = False,
     confirmed_target_breakouts: Sequence[Mapping[str, object]] = (),
     scalp_target_mode: bool = False,
+    allow_scalp_continuation_target: bool = False,
 ) -> tuple[TradeIdea | None, TradePlanValidation]:
     """Build levels from actual zones, then use ATR/RR only as validation."""
     configured_minimum_rr = float(minimum_rr)
@@ -145,7 +146,13 @@ def build_trade_plan(
         )
 
     candidates = _target_candidates(direction, reference_price, target_zones, setup_atr)
-    if not candidates:
+    continuation_target = None
+    if not candidates and scalp_target_mode and allow_scalp_continuation_target:
+        continuation_target = _scalp_continuation_target(
+            direction=direction, reference_price=reference_price, setup_atr=setup_atr,
+            stop_distance=stop_distance, minimum_rr=minimum_rr, candidates=(),
+        )
+    if not candidates and continuation_target is None:
         _log_target_summary(
             audit_symbol, direction, reference_price, reference_price_source,
             _raw_target_count(direction, reference_price, target_zones),
@@ -158,8 +165,13 @@ def build_trade_plan(
         )
 
     selected_index = 0
-    first_price, first_zone = candidates[selected_index]
-    first_rr = abs(first_price - reference_price) / stop_distance
+    if continuation_target is not None:
+        first_price = continuation_target
+        first_zone = None
+        first_rr = abs(first_price - reference_price) / stop_distance
+    else:
+        first_price, first_zone = candidates[selected_index]
+        first_rr = abs(first_price - reference_price) / stop_distance
     selection_valid = True
     bypass_note = None
     bypassed_candidates: Sequence[tuple[float, PriceZone]] = ()
@@ -168,7 +180,7 @@ def build_trade_plan(
     # Runtime scalp routing: M5/M15 are the only primary TP sources. H1/H4
     # remain visible as context/intermediate obstacles for AI and reporting,
     # but they do not become the scalp TP merely because they offer a large RR.
-    if scalp_target_mode:
+    if scalp_target_mode and continuation_target is None:
         scalp_selection = _scalp_primary_target_selection(
             candidates=candidates, reference_price=reference_price,
             setup_atr=setup_atr, stop_distance=stop_distance,
@@ -206,15 +218,51 @@ def build_trade_plan(
                 len(bypassed_candidates), len(context),
             )
         else:
-            selection_valid = False
-            first_rr = 0.0
-            LOG.info(
-                "SCALP_TARGET_SELECTION | symbol=%s | direction=%s | "
-                "selected_timeframe=none | selected_rr=0 | result=NO_DEFENDABLE_SCALP_TARGET",
-                audit_symbol, direction.value,
+            continuation_target = (
+                _scalp_continuation_target(
+                    direction=direction, reference_price=reference_price, setup_atr=setup_atr,
+                    stop_distance=stop_distance, minimum_rr=minimum_rr, candidates=candidates,
+                )
+                if allow_scalp_continuation_target else None
             )
+            if continuation_target is not None:
+                first_price = continuation_target
+                first_zone = None
+                first_rr = abs(first_price - reference_price) / stop_distance
+                selection_valid = True
+                bypassed_candidates = tuple(
+                    item for item in candidates
+                    if abs(item[0] - reference_price) < abs(first_price - reference_price)
+                    and item[1].timeframe in {Timeframe.M5, Timeframe.M15}
+                )
+                scalp_context_notes.extend(
+                    _supporting_htf_context_to_price(
+                        candidates=candidates, target_price=first_price,
+                        reference_price=reference_price, stop_distance=stop_distance,
+                    )
+                )
+                bypass_note = (
+                    "SCALP_CONTINUATION_TARGET: güçlü M5/M15 trend + güçlü teyit altında, "
+                    "minimum RR içinde yalnızca zayıf mikro engeller bulunduğu için "
+                    "deterministik risk/ATR continuation hedefi kullanıldı; final AI ve canlı "
+                    "execution onayı zorunludur."
+                )
+                LOG.info(
+                    "SCALP_CONTINUATION_TARGET | symbol=%s | direction=%s | target_price=%s | "
+                    "target_rr=%.2f | target_atr=%.2f | bypassed_micro=%s | result=PASS",
+                    audit_symbol, direction.value, first_price, first_rr,
+                    abs(first_price-reference_price)/setup_atr, len(bypassed_candidates),
+                )
+            else:
+                selection_valid = False
+                first_rr = 0.0
+                LOG.info(
+                    "SCALP_TARGET_SELECTION | symbol=%s | direction=%s | "
+                    "selected_timeframe=none | selected_rr=0 | result=NO_DEFENDABLE_SCALP_TARGET",
+                    audit_symbol, direction.value,
+                )
 
-    confirmed_watch_index = None if scalp_target_mode else _confirmed_target_breakout_index(
+    confirmed_watch_index = None if (scalp_target_mode or continuation_target is not None) else _confirmed_target_breakout_index(
         direction=direction, candidates=candidates,
         confirmed_watches=confirmed_target_breakouts,
     )
@@ -282,7 +330,7 @@ def build_trade_plan(
     _log_target_candidates(
         audit_symbol, direction, reference_price, setup_atr, stop_distance,
         target_zones, candidates,
-        selected_candidate=(candidates[selected_index] if selection_valid else None),
+        selected_candidate=(candidates[selected_index] if selection_valid and continuation_target is None and candidates else None),
         bypassed_candidates=bypassed_candidates,
     )
     if first_rr < minimum_rr:
@@ -301,36 +349,48 @@ def build_trade_plan(
         return None, _invalid(
             reference_price, reference_price_source, setup_atr, minimum_rr, LOW_RR_REASON,
             stop_distance, stop_atr_multiple, stop_percent, (first_rr,),
-            (f"En yakın karşıt bölge: {_zone_source(first_zone)}",),
+            ((f"En yakın karşıt bölge: {_zone_source(first_zone)}",) if first_zone is not None else ()),
             target_breakout_watch=watch,
         )
 
-    selected_candidates = candidates[selected_index:]
-    if scalp_target_mode:
-        if first_zone.timeframe in {Timeframe.H1, Timeframe.H4}:
-            selected_candidates = [
-                candidates[selected_index],
-                *[
-                    item for item in candidates[selected_index + 1:]
-                    if item[1].timeframe in {Timeframe.M5, Timeframe.M15}
-                ],
-            ]
-        else:
-            selected_candidates = [
-                item for item in selected_candidates
-                if item[1].timeframe in {Timeframe.M5, Timeframe.M15}
-            ]
-    target_details = tuple(
-        TradeTarget(
-            target_price=price,
-            rr=abs(price - reference_price) / stop_distance,
-            distance=abs(price - reference_price),
-            atr_multiple=abs(price - reference_price) / setup_atr,
-            source_zone=_zone_source(zone),
-            rationale=f"TP{index}: {_zone_source(zone)}",
+    if continuation_target is not None:
+        target_details = (
+            TradeTarget(
+                target_price=continuation_target,
+                rr=abs(continuation_target - reference_price) / stop_distance,
+                distance=abs(continuation_target - reference_price),
+                atr_multiple=abs(continuation_target - reference_price) / setup_atr,
+                source_zone="M5/M15 trend-continuation projection",
+                rationale="TP1: güçlü scalp trendinde bariyersiz continuation hedefi",
+            ),
         )
-        for index, (price, zone) in enumerate(selected_candidates[:3], 1)
-    )
+    else:
+        selected_candidates = candidates[selected_index:]
+        if scalp_target_mode:
+            if first_zone.timeframe in {Timeframe.H1, Timeframe.H4}:
+                selected_candidates = [
+                    candidates[selected_index],
+                    *[
+                        item for item in candidates[selected_index + 1:]
+                        if item[1].timeframe in {Timeframe.M5, Timeframe.M15}
+                    ],
+                ]
+            else:
+                selected_candidates = [
+                    item for item in selected_candidates
+                    if item[1].timeframe in {Timeframe.M5, Timeframe.M15}
+                ]
+        target_details = tuple(
+            TradeTarget(
+                target_price=price,
+                rr=abs(price - reference_price) / stop_distance,
+                distance=abs(price - reference_price),
+                atr_multiple=abs(price - reference_price) / setup_atr,
+                source_zone=_zone_source(zone),
+                rationale=f"TP{index}: {_zone_source(zone)}",
+            )
+            for index, (price, zone) in enumerate(selected_candidates[:3], 1)
+        )
     targets = tuple(item.target_price for item in target_details)
     validation = TradePlanValidation(
         True, reference_price, reference_price_source, setup_atr,
@@ -658,6 +718,69 @@ def _scalp_primary_target_selection(
         if bypassed_low_tf > max_micro:
             return None
     return None
+
+
+def _scalp_continuation_target(
+    *, direction: TrendDirection, reference_price: float, setup_atr: float,
+    stop_distance: float, minimum_rr: float,
+    candidates: Sequence[tuple[float, PriceZone]],
+) -> float | None:
+    """Create a bounded continuation TP only for a pre-authorized strong scalp setup.
+
+    This is not allowed to jump a meaningful M5/M15 barrier.  The caller only
+    enables it after strict/approved scalp trend, strong confirmation and
+    momentum checks.  The final AI and live execution gates still run.
+    """
+    if not (_positive(reference_price) and _positive(setup_atr) and _positive(stop_distance)):
+        return None
+    try:
+        rr_buffer = max(0.0, float(os.getenv("SCALP_CONTINUATION_RR_BUFFER", "0.05")))
+        max_target_atr = max(1.0, float(os.getenv("SCALP_CONTINUATION_MAX_TARGET_ATR", "2.20")))
+        max_micro_strength = max(0, min(100, int(os.getenv("SCALP_CONTINUATION_MAX_MICRO_STRENGTH", "65"))))
+    except (TypeError, ValueError):
+        rr_buffer, max_target_atr, max_micro_strength = 0.05, 2.20, 65
+    target_rr = minimum_rr + rr_buffer
+    target_distance = target_rr * stop_distance
+    if target_distance / setup_atr > max_target_atr:
+        return None
+    target_price = (
+        reference_price + target_distance
+        if direction == TrendDirection.BULLISH
+        else reference_price - target_distance
+    )
+    if not _positive(target_price):
+        return None
+    for price, zone in candidates:
+        if zone.timeframe not in {Timeframe.M5, Timeframe.M15}:
+            continue
+        between = (
+            reference_price < price < target_price
+            if direction == TrendDirection.BULLISH
+            else target_price < price < reference_price
+        )
+        if between and zone.strength > max_micro_strength:
+            return None
+    return target_price
+
+
+def _supporting_htf_context_to_price(
+    *, candidates: Sequence[tuple[float, PriceZone]], target_price: float,
+    reference_price: float, stop_distance: float,
+) -> list[str]:
+    notes: list[str] = []
+    lower, upper = sorted((reference_price, target_price))
+    for price, zone in candidates:
+        if zone.timeframe not in {Timeframe.H1, Timeframe.H4}:
+            continue
+        if not (lower < price < upper):
+            continue
+        rr = abs(price - reference_price) / stop_distance if stop_distance > 0 else 0.0
+        notes.append(
+            "SCALP_HTF_SUPPORT_CONTEXT: "
+            f"{_zone_source(zone)} continuation TP öncesi bağlam/ara engel; RR-konumu={rr:.2f}. "
+            "Final AI ve canlı execution değerlendirmesinde dikkate alınmalıdır."
+        )
+    return notes
 
 
 def _supporting_htf_context(
