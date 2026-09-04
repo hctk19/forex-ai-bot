@@ -160,6 +160,7 @@ def build_trade_plan(
     selected_index = 0
     first_price, first_zone = candidates[selected_index]
     first_rr = abs(first_price - reference_price) / stop_distance
+    selection_valid = True
     bypass_note = None
     bypassed_candidates: Sequence[tuple[float, PriceZone]] = ()
     scalp_context_notes: list[str] = []
@@ -168,21 +169,29 @@ def build_trade_plan(
     # remain visible as context/intermediate obstacles for AI and reporting,
     # but they do not become the scalp TP merely because they offer a large RR.
     if scalp_target_mode:
-        scalp_index = _scalp_primary_target_index(
+        scalp_selection = _scalp_primary_target_selection(
             candidates=candidates, reference_price=reference_price,
             setup_atr=setup_atr, stop_distance=stop_distance,
-            minimum_rr=minimum_rr,
+            minimum_rr=minimum_rr, allow_htf_bridge=allow_isolated_m5_bypass,
         )
-        if scalp_index is not None:
+        if scalp_selection is not None:
+            scalp_index, selection_kind = scalp_selection
             selected_index = scalp_index
             bypassed_candidates = candidates[:selected_index]
             first_price, first_zone = candidates[selected_index]
             first_rr = abs(first_price - reference_price) / stop_distance
-            bypass_note = (
-                ("SCALP_MICRO_TARGET_BYPASS: " if selected_index > 0 else "SCALP_TARGET_ROUTING: ")
-                + "M5/M15 içindeki ilk savunulabilir minimum-RR "
-                + f"hedef seçildi: {_zone_source(first_zone)}."
-            )
+            if selection_kind == "HTF_BRIDGE":
+                bypass_note = (
+                    "SCALP_STRONG_SETUP_HTF_BRIDGE: güçlü MTF/teyit yetkisiyle yalnız "
+                    "önündeki zayıf M5/M15 mikro engeller aşıldı; ilk gerçek H1/H4 "
+                    f"engel final AI incelemesi için hedef olarak seçildi: {_zone_source(first_zone)}."
+                )
+            else:
+                bypass_note = (
+                    ("SCALP_MICRO_TARGET_BYPASS: " if selected_index > 0 else "SCALP_TARGET_ROUTING: ")
+                    + "M5/M15 içindeki ilk savunulabilir minimum-RR "
+                    + f"hedef seçildi: {_zone_source(first_zone)}."
+                )
             context = _supporting_htf_context(
                 candidates=candidates, selected_index=selected_index,
                 reference_price=reference_price, stop_distance=stop_distance,
@@ -191,17 +200,17 @@ def build_trade_plan(
             LOG.info(
                 "SCALP_TARGET_SELECTION | symbol=%s | direction=%s | "
                 "selected_timeframe=%s | selected_label=%s | selected_rr=%s | "
-                "bypassed_count=%s | htf_context_count=%s | result=PASS",
+                "selection_kind=%s | bypassed_count=%s | htf_context_count=%s | result=PASS",
                 audit_symbol, direction.value, first_zone.timeframe.value,
-                first_zone.label, first_rr, len(bypassed_candidates), len(context),
+                first_zone.label, first_rr, selection_kind,
+                len(bypassed_candidates), len(context),
             )
         else:
-            # No valid scalp TP exists. Keep HTF zones for context only; they
-            # must not accidentally pass MIN_RR as the primary target.
+            selection_valid = False
             first_rr = 0.0
             LOG.info(
                 "SCALP_TARGET_SELECTION | symbol=%s | direction=%s | "
-                "selected_timeframe=none | selected_rr=0 | result=NO_M5_M15_RR_TARGET",
+                "selected_timeframe=none | selected_rr=0 | result=NO_DEFENDABLE_SCALP_TARGET",
                 audit_symbol, direction.value,
             )
 
@@ -272,7 +281,8 @@ def build_trade_plan(
 
     _log_target_candidates(
         audit_symbol, direction, reference_price, setup_atr, stop_distance,
-        target_zones, candidates, selected_candidate=candidates[selected_index],
+        target_zones, candidates,
+        selected_candidate=(candidates[selected_index] if selection_valid else None),
         bypassed_candidates=bypassed_candidates,
     )
     if first_rr < minimum_rr:
@@ -297,10 +307,19 @@ def build_trade_plan(
 
     selected_candidates = candidates[selected_index:]
     if scalp_target_mode:
-        selected_candidates = [
-            item for item in selected_candidates
-            if item[1].timeframe in {Timeframe.M5, Timeframe.M15}
-        ]
+        if first_zone.timeframe in {Timeframe.H1, Timeframe.H4}:
+            selected_candidates = [
+                candidates[selected_index],
+                *[
+                    item for item in candidates[selected_index + 1:]
+                    if item[1].timeframe in {Timeframe.M5, Timeframe.M15}
+                ],
+            ]
+        else:
+            selected_candidates = [
+                item for item in selected_candidates
+                if item[1].timeframe in {Timeframe.M5, Timeframe.M15}
+            ]
     target_details = tuple(
         TradeTarget(
             target_price=price,
@@ -587,37 +606,55 @@ def _isolated_micro_target_bypass_index(
     return bypass_count
 
 
-def _scalp_primary_target_index(
+def _scalp_primary_target_selection(
     *, candidates: Sequence[tuple[float, PriceZone]], reference_price: float,
     setup_atr: float, stop_distance: float, minimum_rr: float,
-) -> int | None:
-    """Return the first defendable M5/M15 scalp target that satisfies RR.
+    allow_htf_bridge: bool = False,
+) -> tuple[int, str] | None:
+    """Select the first defendable scalp target without jumping real barriers.
 
-    Tiny low-timeframe pivots may be treated as intermediate noise, but the
-    primary TP itself remains M5/M15. H1/H4/D1/W1 are context only here.
+    Normal scalp routing prefers M5/M15.  A strong setup may promote the first
+    encountered H1/H4 barrier to a mandatory-AI target, but it may never jump
+    *through* an H1/H4 barrier merely to manufacture RR.
     """
     if not _positive(stop_distance) or not _positive(setup_atr):
         return None
     micro_strength = max(0, min(100, int(os.getenv("SCALP_MICRO_MAX_STRENGTH", "65"))))
     micro_distance_atr = max(0.0, float(os.getenv("SCALP_MICRO_MAX_DISTANCE_ATR", "1.10")))
+    max_micro = max(1, int(os.getenv("SCALP_STRONG_SETUP_MAX_MICRO_BYPASS", "3")))
+    bypassed_low_tf = 0
+
     for index, (price, zone) in enumerate(candidates):
-        if zone.timeframe not in {Timeframe.M5, Timeframe.M15}:
-            continue
         rr = abs(price - reference_price) / stop_distance
-        if rr < minimum_rr:
-            continue
-        # Every preceding M5/M15 barrier must be small/near enough to be noise.
-        low_tf_before = [
-            (p, z) for p, z in candidates[:index]
-            if z.timeframe in {Timeframe.M5, Timeframe.M15}
-        ]
-        if any(
-            z.strength > micro_strength
-            or abs(p - reference_price) / setup_atr > micro_distance_atr
-            for p, z in low_tf_before
-        ):
-            continue
-        return index
+        distance_atr = abs(price - reference_price) / setup_atr
+
+        if zone.timeframe in {Timeframe.H1, Timeframe.H4, Timeframe.DAILY, Timeframe.WEEKLY}:
+            # HTF structure is a real obstacle. Never scan beyond it. For a
+            # strong setup we may use the first H1/H4 obstacle itself as the
+            # AI-reviewed target if RR is already acceptable.
+            if (
+                allow_htf_bridge
+                and zone.timeframe in {Timeframe.H1, Timeframe.H4}
+                and rr >= minimum_rr
+                and bypassed_low_tf <= max_micro
+            ):
+                return index, "HTF_BRIDGE"
+            return None
+
+        if zone.timeframe not in {Timeframe.M5, Timeframe.M15}:
+            return None
+
+        if rr >= minimum_rr:
+            return index, "LOW_TF"
+
+        # A sub-minimum low-TF barrier can only be treated as micro noise when
+        # it is weak/near. Once a real low-TF barrier appears, do not search
+        # farther for a prettier RR.
+        if zone.strength > micro_strength or distance_atr > micro_distance_atr:
+            return None
+        bypassed_low_tf += 1
+        if bypassed_low_tf > max_micro:
+            return None
     return None
 
 

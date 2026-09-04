@@ -400,6 +400,7 @@ def decide(
     target_micro_bypass_used = any(
         "Zayıf M5 mikro-bölgesi/kümesi" in str(note)
         or "SCALP_MICRO_TARGET_BYPASS" in str(note)
+        or "SCALP_STRONG_SETUP_HTF_BRIDGE" in str(note)
         for note in validation.notes
     )
     scalp_htf_context_used = any(
