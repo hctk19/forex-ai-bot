@@ -424,3 +424,60 @@ def _finalize_one_required_web_candidate(researcher, reviewer):
             quality_counts={"A+": 0, "A": 0, "B": 0},
         )
     return counts, notify
+
+
+def test_news_cannot_consume_final_trade_input_reserve(tmp_path, monkeypatch):
+    monkeypatch.setenv("OPENAI_MAX_INPUT_TOKENS_PER_DAY", "300000")
+    monkeypatch.setenv("OPENAI_FINAL_INPUT_TOKEN_RESERVE", "60000")
+    monkeypatch.setenv("OPENAI_FINAL_INPUT_TOKEN_OVERFLOW", "60000")
+    monkeypatch.setenv("OPENAI_NEWS_ESTIMATED_INPUT_RESERVE", "5000")
+    gateway = OpenAIGateway(tmp_path / "state.db")
+    with closing(sqlite3.connect(gateway.database_path)) as connection, connection:
+        connection.execute(
+            "INSERT INTO openai_request_budget VALUES(?,?,?,?)",
+            (date.today().isoformat(), 0, 236000, 0),
+        )
+    gateway.begin_scan("instance", "reserve-news")
+    client, create = _client()
+    with pytest.raises(OpenAIBudgetBlocked) as blocked:
+        _gateway_request(gateway, OpenAIStage.NEWS_AI, "gpt-5-mini", client)
+    assert blocked.value.reason == "FINAL_TRADE_INPUT_RESERVE"
+    assert create.call_count == 0
+
+
+def test_final_trade_stages_can_use_bounded_overflow_after_legacy_budget_exhaustion(tmp_path, monkeypatch):
+    monkeypatch.setenv("OPENAI_MAX_INPUT_TOKENS_PER_DAY", "300000")
+    monkeypatch.setenv("OPENAI_FINAL_INPUT_TOKEN_RESERVE", "60000")
+    monkeypatch.setenv("OPENAI_FINAL_INPUT_TOKEN_OVERFLOW", "60000")
+    monkeypatch.setenv("OPENAI_WEB_ESTIMATED_INPUT_RESERVE", "20000")
+    monkeypatch.setenv("OPENAI_TRADE_ESTIMATED_INPUT_RESERVE", "15000")
+    gateway = OpenAIGateway(tmp_path / "state.db")
+    with closing(sqlite3.connect(gateway.database_path)) as connection, connection:
+        connection.execute(
+            "INSERT INTO openai_request_budget VALUES(?,?,?,?)",
+            (date.today().isoformat(), 0, 295053, 0),
+        )
+    gateway.begin_scan("instance", "legacy-overflow")
+    client, create = _client(_response(input_tokens=1000, output_tokens=100))
+    _gateway_request(gateway, OpenAIStage.WEB_RESEARCH, "gpt-5.6-luna", client)
+    _gateway_request(gateway, OpenAIStage.TRADE_AI, "gpt-5.6-luna", client)
+    assert create.call_count == 2
+    assert gateway.stage_blocks(OpenAIStage.WEB_RESEARCH) == 0
+    assert gateway.stage_blocks(OpenAIStage.TRADE_AI) == 0
+
+
+def test_final_trade_overflow_remains_hard_bounded(tmp_path, monkeypatch):
+    monkeypatch.setenv("OPENAI_MAX_INPUT_TOKENS_PER_DAY", "300000")
+    monkeypatch.setenv("OPENAI_FINAL_INPUT_TOKEN_OVERFLOW", "60000")
+    monkeypatch.setenv("OPENAI_TRADE_ESTIMATED_INPUT_RESERVE", "15000")
+    gateway = OpenAIGateway(tmp_path / "state.db")
+    with closing(sqlite3.connect(gateway.database_path)) as connection, connection:
+        connection.execute(
+            "INSERT INTO openai_request_budget VALUES(?,?,?,?)",
+            (date.today().isoformat(), 0, 350001, 0),
+        )
+    gateway.begin_scan("instance", "overflow-hard-cap")
+    client, create = _client()
+    with pytest.raises(OpenAIBudgetBlocked):
+        _gateway_request(gateway, OpenAIStage.TRADE_AI, "gpt-5.6-luna", client)
+    assert create.call_count == 0

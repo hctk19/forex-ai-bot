@@ -318,6 +318,7 @@ def test_openai_daily_call_limit_env_ten_is_honored(tmp_path, monkeypatch):
 def test_estimated_stage_reserve_blocks_before_http_and_is_not_real_usage(tmp_path, monkeypatch):
     monkeypatch.setenv("OPENAI_MAX_INPUT_TOKENS_PER_DAY", "100")
     monkeypatch.setenv("OPENAI_WEB_ESTIMATED_INPUT_RESERVE", "20")
+    monkeypatch.setenv("OPENAI_FINAL_INPUT_TOKEN_OVERFLOW", "0")
     gateway = OpenAIGateway(tmp_path / "guard.db")
     with closing(sqlite3.connect(gateway.database_path)) as connection, connection:
         connection.execute(
@@ -331,7 +332,7 @@ def test_estimated_stage_reserve_blocks_before_http_and_is_not_real_usage(tmp_pa
             stage=OpenAIStage.WEB_RESEARCH, model="gpt-5-mini", operation="web",
             client=client, request_kwargs={},
         )
-    assert error.value.reason == "ESTIMATED_INPUT_TOKEN_RESERVE"
+    assert error.value.reason == "ESTIMATED_FINAL_INPUT_TOKEN_RESERVE"
     assert client.responses.create.call_count == 0
     assert gateway.budget_status().input_tokens_used == 81
 
