@@ -65,6 +65,13 @@ class OpenAIGateway:
         self.max_calls_per_day = _limit("OPENAI_MAX_CALLS_PER_DAY", 30)
         self.max_input_tokens_per_day = _limit("OPENAI_MAX_INPUT_TOKENS_PER_DAY", 100_000)
         self.max_output_tokens_per_day = _limit("OPENAI_MAX_OUTPUT_TOKENS_PER_DAY", 30_000)
+        # Keep a protected slice of the daily input budget for the only stages
+        # that can turn a deterministic setup into a real signal. NEWS_AI/LEGACY
+        # may never consume this reserve. A small final-only overflow lets an
+        # already-running deployment recover on the same day after older code
+        # has consumed the nominal cap; it cannot be used by news.
+        self.final_input_reserve = _limit("OPENAI_FINAL_INPUT_TOKEN_RESERVE", 60_000)
+        self.final_input_overflow = _limit("OPENAI_FINAL_INPUT_TOKEN_OVERFLOW", 60_000)
         self.instance_id = "unavailable"
         self.scan_id: object = "unavailable"
         self._lock = threading.Lock()
@@ -164,15 +171,25 @@ class OpenAIGateway:
             ).fetchone()
             calls, input_tokens, output_tokens = (0, 0, 0) if row is None else map(int, row)
             estimated_reserve = _estimated_input_reserve(stage)
+            final_stage = stage in {OpenAIStage.WEB_RESEARCH, OpenAIStage.TRADE_AI}
+            if final_stage:
+                # WEB_RESEARCH/TRADE_AI own the protected reserve and may use a
+                # bounded final-only overflow. This prevents a day of cheap news
+                # interpretation from making the actual trade decision impossible.
+                input_limit = self.max_input_tokens_per_day + self.final_input_overflow
+                reserve_reason = "ESTIMATED_FINAL_INPUT_TOKEN_RESERVE"
+            else:
+                input_limit = max(0, self.max_input_tokens_per_day - self.final_input_reserve)
+                reserve_reason = "FINAL_TRADE_INPUT_RESERVE"
             checks = (
                 (calls >= self.max_calls_per_day, "DAILY_CALL_LIMIT", calls, self.max_calls_per_day),
                 (
-                    input_tokens + estimated_reserve > self.max_input_tokens_per_day,
-                    "ESTIMATED_INPUT_TOKEN_RESERVE",
+                    input_tokens + estimated_reserve > input_limit,
+                    reserve_reason,
                     input_tokens + estimated_reserve,
-                    self.max_input_tokens_per_day,
+                    input_limit,
                 ),
-                (input_tokens >= self.max_input_tokens_per_day, "DAILY_INPUT_TOKEN_LIMIT", input_tokens, self.max_input_tokens_per_day),
+                (input_tokens >= input_limit, "DAILY_INPUT_TOKEN_LIMIT", input_tokens, input_limit),
                 (output_tokens >= self.max_output_tokens_per_day, "DAILY_OUTPUT_TOKEN_LIMIT", output_tokens, self.max_output_tokens_per_day),
             )
             for blocked, reason, used, limit in checks:
