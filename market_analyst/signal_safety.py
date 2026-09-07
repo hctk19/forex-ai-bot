@@ -244,10 +244,10 @@ def assess_signal_safety(analysis: MarketAnalysis) -> SignalSafetyAssessment:
     timeframe_trends = context.get("timeframe_trends")
     timeframe_trends = timeframe_trends if isinstance(timeframe_trends, Mapping) else {}
     expected_trend = "bullish" if direction == "BUY" else "bearish"
-    h1_trend = _enum_value(timeframe_trends.get("1h"))
-    m15_trend = _enum_value(timeframe_trends.get("15m"))
-    m5_trend = _enum_value(timeframe_trends.get("5m"))
-    h4_trend = _enum_value(timeframe_trends.get("4h"))
+    h1_trend = _trend_direction_value(timeframe_trends.get("1h"))
+    m15_trend = _trend_direction_value(timeframe_trends.get("15m"))
+    m5_trend = _trend_direction_value(timeframe_trends.get("5m"))
+    h4_trend = _trend_direction_value(timeframe_trends.get("4h"))
     strict_intraday_bridge = (
         h1_trend == expected_trend
         and m15_trend == expected_trend
@@ -642,6 +642,20 @@ def _indicator(indicators: Sequence[object], name: str) -> Mapping[str, object]:
             return item
     return {}
 
+
+
+def _trend_direction_value(value: object) -> str:
+    """Normalize review_context timeframe trend payloads.
+
+    Production review_context stores each timeframe as an ``asdict`` payload
+    (for example ``{"direction": "bullish", ...}``), while several older
+    tests/fixtures use a plain string.  Safety gates must accept both forms;
+    otherwise a fully aligned runtime setup is misread as an opaque dict and
+    can never qualify for the controlled AI bridge.
+    """
+    if isinstance(value, Mapping):
+        return _enum_value(value.get("direction"))
+    return _enum_value(value)
 
 def _enum_value(value: object) -> str:
     if isinstance(value, Enum):
