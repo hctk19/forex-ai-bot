@@ -267,7 +267,7 @@ def test_1200_randomized_default_trade_plan_outputs_match_authorized_baseline():
     assert hashlib.sha256(source.read_bytes()).hexdigest() == (
             # Updated after every asset class planning/final-safety stop floor
             # was aligned; targets stay fixed and RR is always recomputed.
-            "7f4518b85682e73eaf919a34d6eb56c06a558513fb93934f4861650ace053b5d"
+            "0a6824e9c8b2ebb097ec9a00a84e6a212b299d984fdddfdc8c2dd02681f24994"
     )
     rng = random.Random(20260821)
     digest = hashlib.sha256()
