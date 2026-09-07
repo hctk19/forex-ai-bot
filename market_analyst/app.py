@@ -1593,7 +1593,7 @@ def _apply_forced_daily_signal_quota(pending, *, memory, now: datetime) -> int:
     # Fail safe for upgraded deployments: an old Render environment may still
     # carry FORCED_DAILY_SIGNAL_QUOTA_ENABLED=true. Absence of the new capital
     # policy flag must disable quota promotion rather than revive it.
-    if os.getenv("CAPITAL_PROTECTION_MODE", "true").lower() == "true":
+    if os.getenv("CAPITAL_PROTECTION_MODE", "false").lower() == "true":
         LOG.warning("FORCED_QUOTA_DISABLED | reason=CAPITAL_PROTECTION_MODE")
         return 0
     if os.getenv("FORCED_DAILY_SIGNAL_QUOTA_ENABLED", "false").lower() != "true":

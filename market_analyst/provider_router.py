@@ -598,11 +598,109 @@ class HybridMarketDataProvider:
                 )
             raise MarketDataUnavailable(validation_reason)
         except (MarketDataUnavailable, TypeError) as exc:
+            # Yahoo can have a deep, valid historical cache while its newest
+            # theoretical candle is absent (holiday/session boundary).  When
+            # the live IG CHART stream is current, use Yahoo only as older
+            # backfill and let completed IG M5 candles own the live tail.
+            # This never fabricates candles and never treats stale Yahoo data
+            # itself as current.
+            hybrid, hybrid_reason = self._commodity_hybrid_history(
+                symbol, timeframe, limit, **kwargs,
+            )
+            if hybrid is not None:
+                return self._accept_commodity_series(
+                    symbol, timeframe, limit, hybrid, self.ig, kwargs,
+                    requested_points=0, received_points=len(hybrid), persisted=0,
+                    provider_reason=hybrid_reason,
+                    source_timeframe=Timeframe.M5, resampled=timeframe != Timeframe.M5,
+                )
             raise MarketDataUnavailable(
                 "ALL_MARKET_DATA_PROVIDERS_UNAVAILABLE | "
                 f"symbol={symbol} | timeframe={timeframe.value} | "
-                f"twelvedata={td_reason} | ig={ig_reason} | yfinance={exc}"
+                f"twelvedata={td_reason} | ig={ig_reason} | yfinance={exc}; "
+                f"hybrid={hybrid_reason}"
             ) from exc
+
+    def _commodity_hybrid_history(self, symbol, timeframe, limit, **kwargs):
+        """Stitch stale Yahoo backfill to a fresh completed IG M5 tail.
+
+        Safety contract: Yahoo supplies history only; freshness comes solely
+        from the broker stream.  A bounded price-family scale is required, and
+        the final series must still contain the full requested history.
+        """
+        if symbol not in IG_COMMODITY_ASSETS or timeframe not in {
+            Timeframe.M5, Timeframe.M15, Timeframe.H1, Timeframe.H4,
+        }:
+            return None, "NOT_APPLICABLE"
+        factor = {Timeframe.M5: 1, Timeframe.M15: 3, Timeframe.H1: 12, Timeframe.H4: 48}[timeframe]
+        m5_target = max(48, factor * 6)
+        recent_m5, recent_reason = self._persistent_ig_m5(
+            symbol, m5_target, minimum_required=max(3, factor), **kwargs,
+        )
+        if recent_m5 is None:
+            return None, f"IG_M5_TAIL_UNAVAILABLE:{recent_reason}"
+        now = _market_data.datetime.now(UTC)
+        if timeframe == Timeframe.M5:
+            recent = tuple(recent_m5)
+        else:
+            recent = tuple(aggregate_complete_candles(
+                recent_m5, Timeframe.M5, timeframe, now=now,
+            ))
+        if not recent:
+            return None, "IG_M5_RESAMPLE_EMPTY"
+        try:
+            native = self.yfinance.cached_candles(
+                symbol, timeframe, limit, allow_stale=True,
+                minimum_refresh_seconds=kwargs.get("minimum_refresh_seconds"),
+            )
+        except (AttributeError, TypeError):
+            native = None
+        native = tuple(native or ())
+        if not native:
+            return None, "YFINANCE_STALE_BACKFILL_UNAVAILABLE"
+
+        # Prefer common timestamps for normalization. If the holiday/session
+        # gap leaves no overlap, use only the adjacent boundary ratio.
+        native_by_ts = {c.timestamp.astimezone(UTC): c for c in native}
+        ratios = [
+            c.close / native_by_ts[c.timestamp.astimezone(UTC)].close
+            for c in recent
+            if c.timestamp.astimezone(UTC) in native_by_ts
+            and native_by_ts[c.timestamp.astimezone(UTC)].close > 0
+        ]
+        if ratios:
+            scale = float(median(ratios))
+            scale_source = "OVERLAP_MEDIAN"
+        else:
+            older = tuple(c for c in native if c.timestamp < recent[0].timestamp)
+            if not older or older[-1].close <= 0:
+                return None, "PRICE_FAMILY_ANCHOR_UNAVAILABLE"
+            scale = float(recent[0].open / older[-1].close)
+            scale_source = "ADJACENT_BOUNDARY"
+        if not 0.80 <= scale <= 1.20:
+            return None, f"PRICE_FAMILY_SCALE_INVALID:{scale:.6f}"
+
+        first_recent = recent[0].timestamp
+        backfill = tuple(Candle(
+            c.timestamp, c.open * scale, c.high * scale,
+            c.low * scale, c.close * scale, c.volume,
+        ) for c in native if c.timestamp < first_recent)
+        by_ts = {c.timestamp: c for c in backfill}
+        by_ts.update({c.timestamp: c for c in recent})
+        stitched = tuple(sorted(by_ts.values(), key=lambda c: c.timestamp))[-limit:]
+        if len(stitched) < limit:
+            return None, f"HYBRID_HISTORY_INSUFFICIENT:{len(stitched)}/{limit}"
+        valid, reason = self._valid_commodity_history(
+            symbol, timeframe, stitched, limit, **kwargs,
+        )
+        if not valid:
+            return None, f"HYBRID_VALIDATION_FAILED:{reason}"
+        LOG.info(
+            "COMMODITY_HISTORY_STITCH | symbol=%s | timeframe=%s | result=SUCCESS | "
+            "yahoo_backfill_rows=%s | ig_tail_rows=%s | rows=%s | scale=%.6f | scale_source=%s",
+            symbol, timeframe.value, len(backfill), len(recent), len(stitched), scale, scale_source,
+        )
+        return stitched, "YFINANCE_BACKFILL_IG_M5_LIVE_TAIL"
 
     def _commodity_bootstrap_target(self, limit: int) -> int:
         """Use the production bootstrap depth without burdening test adapters."""
