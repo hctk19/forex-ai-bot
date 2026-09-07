@@ -8,6 +8,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from dataclasses import dataclass
 import logging
+import os
 from typing import Callable, Mapping, Sequence
 
 from .analyst import analyze_market
@@ -134,14 +135,39 @@ def build_provider_snapshot(
                 else provider.__class__.__name__
             )
             series[timeframe] = CandleSeries(symbol, timeframe, candles, effective_provider, fetched_at)
-    missing = [timeframe.value for timeframe in requested_timeframes if timeframe not in series]
-    if missing:
+    missing_timeframes = [
+        timeframe for timeframe in requested_timeframes if timeframe not in series
+    ]
+    # The V2 execution thesis is M5/M15 primary with H1 confirmation; H4 is
+    # contextual.  A temporary H4-only outage must not erase an otherwise
+    # fresh commodity scalp snapshot when IG historical allowance is closed.
+    # We never relax M5/M15/H1, D1 or W1 and never fabricate an H4 candle.
+    optional_h4_only = bool(
+        is_commodity
+        and os.getenv("COMMODITY_H4_CONTEXT_OPTIONAL", "true").lower() == "true"
+        and missing_timeframes == [Timeframe.H4]
+        and all(
+            timeframe in series
+            for timeframe in (
+                Timeframe.M5, Timeframe.M15, Timeframe.H1,
+                Timeframe.DAILY, Timeframe.WEEKLY,
+            )
+        )
+    )
+    if missing_timeframes and not optional_h4_only:
+        missing = [timeframe.value for timeframe in missing_timeframes]
         detail = " || ".join(
             f"{timeframe.value}={reason}" for timeframe, reason in unavailable.items()
         )
         raise MarketDataUnavailable(
             f"{symbol} incomplete snapshot; missing {', '.join(missing)}"
             + (f" | detail={detail}" if detail else "")
+        )
+    if optional_h4_only:
+        LOG.info(
+            "COMMODITY_H4_CONTEXT_OPTIONAL | symbol=%s | action=ANALYZE_WITHOUT_H4 | "
+            "required_primary=M5,M15,H1 | context=D1,W1",
+            symbol,
         )
     snapshot = MultiTimeframeData(symbol, series, fetched_at)
     if is_commodity:

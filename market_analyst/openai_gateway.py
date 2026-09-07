@@ -186,6 +186,17 @@ class OpenAIGateway:
             else:
                 input_limit = max(0, self.max_input_tokens_per_day - self.final_input_reserve)
                 reserve_reason = "FINAL_TRADE_INPUT_RESERVE"
+            output_limit = self.max_output_tokens_per_day
+            output_reserve_reason = "DAILY_OUTPUT_TOKEN_LIMIT"
+            if stage == OpenAIStage.WEB_RESEARCH:
+                # Web research must never consume the final output budget that
+                # the paired Trade AI decision needs.  This is a reservation,
+                # not a higher daily cap.
+                trade_output_guarantee = _limit(
+                    "OPENAI_TRADE_FINAL_OUTPUT_GUARANTEE", 6000,
+                )
+                output_limit = max(0, output_limit - trade_output_guarantee)
+                output_reserve_reason = "FINAL_TRADE_OUTPUT_RESERVE"
             checks = (
                 (calls >= self.max_calls_per_day, "DAILY_CALL_LIMIT", calls, self.max_calls_per_day),
                 (
@@ -196,6 +207,11 @@ class OpenAIGateway:
                 ),
                 (input_tokens >= input_limit, "DAILY_INPUT_TOKEN_LIMIT", input_tokens, input_limit),
                 (output_tokens >= self.max_output_tokens_per_day, "DAILY_OUTPUT_TOKEN_LIMIT", output_tokens, self.max_output_tokens_per_day),
+                (
+                    stage == OpenAIStage.WEB_RESEARCH
+                    and output_tokens >= output_limit,
+                    output_reserve_reason, output_tokens, output_limit,
+                ),
             )
             for blocked, reason, used, limit in checks:
                 if blocked:

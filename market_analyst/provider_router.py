@@ -659,34 +659,43 @@ class HybridMarketDataProvider:
         if not native:
             return None, "YFINANCE_STALE_BACKFILL_UNAVAILABLE"
 
-        # Prefer common timestamps for normalization. If the holiday/session
-        # gap leaves no overlap, use only the adjacent boundary ratio.
+        # Keep Yahoo in the analytical currency family and normalize only the
+        # broker-native IG tail.  IG commodities use known contract units
+        # (XAG/WTI/BRENT ~100x, NATGAS ~1000x); arbitrary numerical fitting is
+        # deliberately forbidden by infer_ig_commodity_price_scale().
         native_by_ts = {c.timestamp.astimezone(UTC): c for c in native}
-        ratios = [
-            c.close / native_by_ts[c.timestamp.astimezone(UTC)].close
+        overlap_pairs = [
+            (c, native_by_ts[c.timestamp.astimezone(UTC)])
             for c in recent
             if c.timestamp.astimezone(UTC) in native_by_ts
             and native_by_ts[c.timestamp.astimezone(UTC)].close > 0
         ]
-        if ratios:
-            scale = float(median(ratios))
-            scale_source = "OVERLAP_MEDIAN"
+        if overlap_pairs:
+            raw_anchor = float(median([pair[0].close for pair in overlap_pairs]))
+            analytical_anchor = float(median([pair[1].close for pair in overlap_pairs]))
+            scale_source = "OVERLAP_MEDIAN_ALLOWLIST"
         else:
             older = tuple(c for c in native if c.timestamp < recent[0].timestamp)
             if not older or older[-1].close <= 0:
                 return None, "PRICE_FAMILY_ANCHOR_UNAVAILABLE"
-            scale = float(recent[0].open / older[-1].close)
-            scale_source = "ADJACENT_BOUNDARY"
-        if not 0.80 <= scale <= 1.20:
-            return None, f"PRICE_FAMILY_SCALE_INVALID:{scale:.6f}"
+            raw_anchor = float(recent[0].open)
+            analytical_anchor = float(older[-1].close)
+            scale_source = "ADJACENT_BOUNDARY_ALLOWLIST"
+        scale = infer_ig_commodity_price_scale(
+            symbol, raw_anchor, analytical_anchor,
+        )
+        if scale is None:
+            ratio = raw_anchor / analytical_anchor if analytical_anchor > 0 else 0.0
+            return None, f"PRICE_FAMILY_SCALE_INVALID:{ratio:.6f}"
 
-        first_recent = recent[0].timestamp
-        backfill = tuple(Candle(
+        normalized_recent = tuple(Candle(
             c.timestamp, c.open * scale, c.high * scale,
             c.low * scale, c.close * scale, c.volume,
-        ) for c in native if c.timestamp < first_recent)
+        ) for c in recent)
+        first_recent = normalized_recent[0].timestamp
+        backfill = tuple(c for c in native if c.timestamp < first_recent)
         by_ts = {c.timestamp: c for c in backfill}
-        by_ts.update({c.timestamp: c for c in recent})
+        by_ts.update({c.timestamp: c for c in normalized_recent})
         stitched = tuple(sorted(by_ts.values(), key=lambda c: c.timestamp))[-limit:]
         if len(stitched) < limit:
             return None, f"HYBRID_HISTORY_INSUFFICIENT:{len(stitched)}/{limit}"
@@ -698,7 +707,7 @@ class HybridMarketDataProvider:
         LOG.info(
             "COMMODITY_HISTORY_STITCH | symbol=%s | timeframe=%s | result=SUCCESS | "
             "yahoo_backfill_rows=%s | ig_tail_rows=%s | rows=%s | scale=%.6f | scale_source=%s",
-            symbol, timeframe.value, len(backfill), len(recent), len(stitched), scale, scale_source,
+            symbol, timeframe.value, len(backfill), len(normalized_recent), len(stitched), scale, scale_source,
         )
         return stitched, "YFINANCE_BACKFILL_IG_M5_LIVE_TAIL"
 
@@ -1387,8 +1396,12 @@ class HybridMarketDataProvider:
         current_bucket_available = (
             latest_derived is not None and latest_derived >= expected
         )
+        minimum_recent = {
+            Timeframe.M5: 3, Timeframe.M15: 2,
+            Timeframe.H1: 1, Timeframe.H4: 1,
+        }[timeframe]
         if (
-            len(recent) < 4
+            len(recent) < minimum_recent
             or not (current_bucket_available or delayed_boundary_valid)
         ):
             LOG.info(
@@ -1416,14 +1429,24 @@ class HybridMarketDataProvider:
             delta = abs((nearest.timestamp - ig_candle.timestamp).total_seconds())
             if delta <= tolerance and nearest.close > 0:
                 ratios.append(ig_candle.close / nearest.close)
-        if len(ratios) < 5:
-            LOG.info(
-                "INDEX_INTRADAY_HISTORY_STITCH | symbol=%s | timeframe=%s | "
-                "result=FAILED | reason=PRICE_FAMILY_OVERLAP_INSUFFICIENT | overlap=%s",
-                symbol, timeframe.value, len(ratios),
-            )
-            return native, False
-        scale = float(median(ratios))
+        if len(ratios) >= 2:
+            scale = float(median(ratios))
+            scale_source = "OVERLAP_MEDIAN"
+        else:
+            # Around weekend/session transitions Yahoo can have zero common
+            # intraday timestamps while IG's CFD stream is already trading.
+            # Use only the adjacent boundary and still require the two price
+            # families to be within the strict 20% index tolerance.
+            older = tuple(item for item in native_sorted if item.timestamp < recent[0].timestamp)
+            if not older or older[-1].close <= 0 or recent[0].open <= 0:
+                LOG.info(
+                    "INDEX_INTRADAY_HISTORY_STITCH | symbol=%s | timeframe=%s | "
+                    "result=FAILED | reason=PRICE_FAMILY_ANCHOR_UNAVAILABLE | overlap=%s",
+                    symbol, timeframe.value, len(ratios),
+                )
+                return native, False
+            scale = float(recent[0].open / older[-1].close)
+            scale_source = "ADJACENT_BOUNDARY"
         if not 0.80 <= scale <= 1.20:
             LOG.warning(
                 "INDEX_INTRADAY_HISTORY_STITCH | symbol=%s | timeframe=%s | "
@@ -1450,12 +1473,12 @@ class HybridMarketDataProvider:
         LOG.info(
             "INDEX_INTRADAY_HISTORY_STITCH | symbol=%s | timeframe=%s | "
             "result=%s | yahoo_backfill_rows=%s | ig_derived_rows=%s | "
-            "rows=%s | latest=%s | scale=%.6f | m5_gap_seconds=%s | "
+            "rows=%s | latest=%s | scale=%.6f | scale_source=%s | m5_gap_seconds=%s | "
             "target_gap_seconds=%s",
             symbol, timeframe.value,
             "SUCCESS_DELAYED_BOUNDARY" if delayed_boundary_valid else "SUCCESS",
             len(backfill), len(recent), len(stitched),
-            stitched[-1].timestamp.isoformat(), scale, m5_gap_seconds,
+            stitched[-1].timestamp.isoformat(), scale, scale_source, m5_gap_seconds,
             target_gap_seconds,
         )
         return stitched, True
@@ -2337,13 +2360,30 @@ class HybridMarketDataProvider:
             reference_ready = reference is not None
             integrity = dict(self._commodity_integrity.get(symbol, {}))
             integrity_ready = bool(integrity.get("passed", True))
+            optional_h4_only = bool(
+                os.getenv("COMMODITY_H4_CONTEXT_OPTIONAL", "true").lower() == "true"
+                and missing == (Timeframe.H4.value,)
+                and not stale
+                and all(
+                    timeframes[item]["usable"]
+                    for item in (
+                        Timeframe.WEEKLY, Timeframe.DAILY, Timeframe.H1,
+                        Timeframe.M15, Timeframe.M5,
+                    )
+                )
+            )
             usable_for_analysis = (
-                not missing and not stale and reference_ready
-                and all(timeframes[item]["usable"] for item in COMMODITY_TIMEFRAMES)
-                and integrity_ready
+                reference_ready and integrity_ready
+                and (
+                    (not missing and not stale and all(
+                        timeframes[item]["usable"] for item in COMMODITY_TIMEFRAMES
+                    ))
+                    or optional_h4_only
+                )
             )
             reason = (
-                "READY" if usable_for_analysis
+                "READY_H4_CONTEXT_OPTIONAL" if usable_for_analysis and optional_h4_only
+                else "READY" if usable_for_analysis
                 else "PRICE_FAMILY_INTEGRITY_BLOCK" if not integrity_ready
                 else "MISSING_TIMEFRAMES:" + ",".join(missing) if missing
                 else "STALE_TIMEFRAMES:" + ",".join(stale) if stale

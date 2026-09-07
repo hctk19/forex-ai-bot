@@ -313,8 +313,12 @@ def aggregate_complete_candles(
 ) -> tuple[Candle, ...]:
     """Aggregate only full, contiguous and already-completed source buckets."""
     now = (now or datetime.now(UTC)).astimezone(UTC)
-    if source_timeframe == Timeframe.M5 and target_timeframe in {Timeframe.M15, Timeframe.H1}:
-        factor = 3 if target_timeframe == Timeframe.M15 else 12
+    if source_timeframe == Timeframe.M5 and target_timeframe in {
+        Timeframe.M15, Timeframe.H1, Timeframe.H4,
+    }:
+        factor = {
+            Timeframe.M15: 3, Timeframe.H1: 12, Timeframe.H4: 48,
+        }[target_timeframe]
         source_seconds = 300
         target_seconds = source_seconds * factor
         return _aggregate_fixed(candles, factor, source_seconds, target_seconds, now)
