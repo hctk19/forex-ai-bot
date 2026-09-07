@@ -469,6 +469,7 @@ def test_final_trade_stages_can_use_bounded_overflow_after_legacy_budget_exhaust
 def test_final_trade_overflow_remains_hard_bounded(tmp_path, monkeypatch):
     monkeypatch.setenv("OPENAI_MAX_INPUT_TOKENS_PER_DAY", "300000")
     monkeypatch.setenv("OPENAI_FINAL_INPUT_TOKEN_OVERFLOW", "60000")
+    monkeypatch.setenv("OPENAI_TRADE_FINAL_INPUT_OVERFLOW", "60000")
     monkeypatch.setenv("OPENAI_TRADE_ESTIMATED_INPUT_RESERVE", "15000")
     gateway = OpenAIGateway(tmp_path / "state.db")
     with closing(sqlite3.connect(gateway.database_path)) as connection, connection:
@@ -481,3 +482,27 @@ def test_final_trade_overflow_remains_hard_bounded(tmp_path, monkeypatch):
     with pytest.raises(OpenAIBudgetBlocked):
         _gateway_request(gateway, OpenAIStage.TRADE_AI, "gpt-5.6-luna", client)
     assert create.call_count == 0
+
+
+def test_trade_ai_survives_realistic_large_web_call_after_nominal_budget(tmp_path, monkeypatch):
+    monkeypatch.setenv("OPENAI_MAX_INPUT_TOKENS_PER_DAY", "300000")
+    monkeypatch.setenv("OPENAI_MAX_OUTPUT_TOKENS_PER_DAY", "60000")
+    monkeypatch.setenv("OPENAI_WEB_FINAL_INPUT_OVERFLOW", "90000")
+    monkeypatch.setenv("OPENAI_TRADE_FINAL_INPUT_OVERFLOW", "120000")
+    monkeypatch.setenv("OPENAI_TRADE_FINAL_INPUT_GUARANTEE", "25000")
+    monkeypatch.setenv("OPENAI_WEB_ESTIMATED_INPUT_RESERVE", "45000")
+    monkeypatch.setenv("OPENAI_TRADE_ESTIMATED_INPUT_RESERVE", "15000")
+    gateway = OpenAIGateway(tmp_path / "state.db")
+    with closing(sqlite3.connect(gateway.database_path)) as connection, connection:
+        connection.execute(
+            "INSERT INTO openai_request_budget VALUES(?,?,?,?)",
+            (date.today().isoformat(), 12, 309474, 30340),
+        )
+    gateway.begin_scan("instance", "real-log-budget")
+    web_client, web_create = _client(_response(input_tokens=40131, output_tokens=3021))
+    _gateway_request(gateway, OpenAIStage.WEB_RESEARCH, "gpt-5.6-luna", web_client)
+    trade_client, trade_create = _client(_response(input_tokens=15000, output_tokens=1500))
+    _gateway_request(gateway, OpenAIStage.TRADE_AI, "gpt-5.6-luna", trade_client)
+    assert web_create.call_count == 1
+    assert trade_create.call_count == 1
+    assert gateway.stage_blocks(OpenAIStage.TRADE_AI) == 0
