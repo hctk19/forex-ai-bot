@@ -2360,8 +2360,21 @@ class HybridMarketDataProvider:
             reference_ready = reference is not None
             integrity = dict(self._commodity_integrity.get(symbol, {}))
             integrity_ready = bool(integrity.get("passed", True))
+            optional_htf_context = bool(
+                os.getenv("COMMODITY_HTF_CONTEXT_OPTIONAL", "true").lower() == "true"
+                and bool(missing)
+                and set(missing).issubset({Timeframe.H1.value, Timeframe.H4.value})
+                and not stale
+                and all(
+                    timeframes[item]["usable"]
+                    for item in (
+                        Timeframe.WEEKLY, Timeframe.DAILY, Timeframe.M15, Timeframe.M5,
+                    )
+                )
+            )
             optional_h4_only = bool(
-                os.getenv("COMMODITY_H4_CONTEXT_OPTIONAL", "true").lower() == "true"
+                not optional_htf_context
+                and os.getenv("COMMODITY_H4_CONTEXT_OPTIONAL", "true").lower() == "true"
                 and missing == (Timeframe.H4.value,)
                 and not stale
                 and all(
@@ -2378,11 +2391,12 @@ class HybridMarketDataProvider:
                     (not missing and not stale and all(
                         timeframes[item]["usable"] for item in COMMODITY_TIMEFRAMES
                     ))
-                    or optional_h4_only
+                    or optional_htf_context or optional_h4_only
                 )
             )
             reason = (
-                "READY_H4_CONTEXT_OPTIONAL" if usable_for_analysis and optional_h4_only
+                "READY_HTF_CONTEXT_OPTIONAL" if usable_for_analysis and optional_htf_context
+                else "READY_H4_CONTEXT_OPTIONAL" if usable_for_analysis and optional_h4_only
                 else "READY" if usable_for_analysis
                 else "PRICE_FAMILY_INTEGRITY_BLOCK" if not integrity_ready
                 else "MISSING_TIMEFRAMES:" + ",".join(missing) if missing

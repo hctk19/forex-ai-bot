@@ -138,12 +138,25 @@ def build_provider_snapshot(
     missing_timeframes = [
         timeframe for timeframe in requested_timeframes if timeframe not in series
     ]
-    # The V2 execution thesis is M5/M15 primary with H1 confirmation; H4 is
-    # contextual.  A temporary H4-only outage must not erase an otherwise
-    # fresh commodity scalp snapshot when IG historical allowance is closed.
-    # We never relax M5/M15/H1, D1 or W1 and never fabricate an H4 candle.
-    optional_h4_only = bool(
+    # The V2 execution thesis is M5/M15 primary. H1/H4 are context.  When IG
+    # historical allowance is unavailable, do not erase an otherwise fresh
+    # commodity scalp snapshot merely because context has not accumulated yet.
+    # M5 and M15 remain mandatory; no H1/H4 candle is ever fabricated.
+    optional_context = bool(
         is_commodity
+        and os.getenv("COMMODITY_HTF_CONTEXT_OPTIONAL", "true").lower() == "true"
+        and set(missing_timeframes).issubset({Timeframe.H1, Timeframe.H4})
+        and bool(missing_timeframes)
+        and all(
+            timeframe in series
+            for timeframe in (
+                Timeframe.M5, Timeframe.M15, Timeframe.DAILY, Timeframe.WEEKLY,
+            )
+        )
+    )
+    optional_h4_only = bool(
+        not optional_context
+        and is_commodity
         and os.getenv("COMMODITY_H4_CONTEXT_OPTIONAL", "true").lower() == "true"
         and missing_timeframes == [Timeframe.H4]
         and all(
@@ -154,7 +167,7 @@ def build_provider_snapshot(
             )
         )
     )
-    if missing_timeframes and not optional_h4_only:
+    if missing_timeframes and not (optional_context or optional_h4_only):
         missing = [timeframe.value for timeframe in missing_timeframes]
         detail = " || ".join(
             f"{timeframe.value}={reason}" for timeframe, reason in unavailable.items()
@@ -163,7 +176,13 @@ def build_provider_snapshot(
             f"{symbol} incomplete snapshot; missing {', '.join(missing)}"
             + (f" | detail={detail}" if detail else "")
         )
-    if optional_h4_only:
+    if optional_context:
+        LOG.info(
+            "COMMODITY_HTF_CONTEXT_OPTIONAL | symbol=%s | action=ANALYZE_WITHOUT_MISSING_HTF | "
+            "missing=%s | required_primary=M5,M15 | context=D1,W1",
+            symbol, ",".join(item.value for item in missing_timeframes),
+        )
+    elif optional_h4_only:
         LOG.info(
             "COMMODITY_H4_CONTEXT_OPTIONAL | symbol=%s | action=ANALYZE_WITHOUT_H4 | "
             "required_primary=M5,M15,H1 | context=D1,W1",

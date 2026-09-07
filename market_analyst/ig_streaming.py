@@ -52,6 +52,7 @@ class IGStreamHealth:
     chart_connected: bool = False
     last_price_at: datetime | None = None
     last_completed_m5_at: datetime | None = None
+    last_price_fallback_m5_at: datetime | None = None
     last_bid: float | None = None
     last_offer: float | None = None
     last_mid: float | None = None
@@ -372,6 +373,45 @@ class IGStreamingManager:
             state.last_offer = offer
             state.last_mid = (bid + offer) / 2.0
             state.timestamp_source = timestamp_source
+            last_chart_m5 = state.last_completed_m5_at
+
+        # Production CHART is the preferred M5 source.  If that stream is
+        # connected but its last completed candle has gone stale, keep a
+        # fail-safe M5 builder alive from the independent real PRICE ticks.
+        # No candles are fabricated: a fallback candle exists only when real
+        # bid/offer updates were observed, and normal execution/session gates
+        # still decide whether a new trade is allowed.  A later CHART candle
+        # for the same timestamp overwrites this less-complete IG_STREAM row.
+        fallback_after = max(300, int(os.getenv(
+            "IG_CHART_PRICE_TICK_FALLBACK_AFTER_SEC", "600",
+        )))
+        chart_stale = (
+            last_chart_m5 is None
+            or (received_at - (last_chart_m5 + timedelta(minutes=5))).total_seconds()
+            > fallback_after
+        )
+        if (
+            os.getenv("IG_PRICE_TICK_M5_FALLBACK", "true").lower() == "true"
+            and chart_stale
+            and is_dlg_market_active(dealing_flag)
+        ):
+            completed = self.builder.on_tick(
+                symbol, bid, offer, timestamp, received_at=received_at,
+            )
+            if completed is not None:
+                with self._lock:
+                    state = self._health[symbol]
+                    if (
+                        state.last_price_fallback_m5_at is None
+                        or completed.timestamp > state.last_price_fallback_m5_at
+                    ):
+                        state.last_price_fallback_m5_at = completed.timestamp
+                LOG.info(
+                    "IG_PRICE_TICK_M5_FALLBACK | symbol=%s | candle=%s | "
+                    "dealing_flag=%s | delayed_price=%s | result=PERSISTED",
+                    symbol, completed.timestamp.isoformat(), dealing_flag,
+                    str(delayed_price).lower(),
+                )
 
     def handle_chart_update(
         self, epic: str, values: Mapping[str, object],
@@ -451,9 +491,13 @@ class IGStreamingManager:
                 ),
                 "last_completed_m5_age_seconds": (
                     round(max(0.0, (
-                        now - (state.last_completed_m5_at + timedelta(minutes=5))
+                        now - (max(
+                            item for item in (
+                                state.last_completed_m5_at, state.last_price_fallback_m5_at,
+                            ) if item is not None
+                        ) + timedelta(minutes=5))
                     ).total_seconds()), 3)
-                    if state.last_completed_m5_at else None
+                    if (state.last_completed_m5_at or state.last_price_fallback_m5_at) else None
                 ),
                 "bid_available": state.last_bid is not None,
                 "offer_available": state.last_offer is not None,

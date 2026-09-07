@@ -2789,11 +2789,27 @@ def _evaluate_snapshot_freshness(
             )
         evaluations[timeframe] = evaluation
         metadata_by_timeframe[timeframe] = {**metadata, **evaluation.metadata()}
-    data_fresh = all(item.data_fresh for item in evaluations.values())
+    # M5/M15 are the execution truth for the scalp engine.  H1 is context for
+    # IG cash indices, and may be temporarily stale while the audited M5/M15
+    # stream remains current (notably after a deploy/session boundary).  Do
+    # not let stale context impersonate stale execution data.
+    h1_context_optional = bool(
+        symbol in IG_INDEX_INTRADAY_ASSETS
+        and os.getenv("INDEX_H1_CONTEXT_OPTIONAL", "true").lower() == "true"
+    )
+    required_freshness = (Timeframe.M5, Timeframe.M15) if h1_context_optional else ordered
+    data_fresh = all(evaluations[item].data_fresh for item in required_freshness)
     reference_timeframe = next(
-        (item for item in ordered if not evaluations[item].data_fresh),
+        (item for item in required_freshness if not evaluations[item].data_fresh),
         Timeframe.M5,
     )
+    if h1_context_optional and not evaluations[Timeframe.H1].data_fresh:
+        LOG.info(
+            "INDEX_H1_CONTEXT_OPTIONAL | symbol=%s | action=IGNORE_H1_FOR_EXECUTION_FRESHNESS | "
+            "m5_fresh=%s | m15_fresh=%s | h1_fresh=false",
+            symbol, str(evaluations[Timeframe.M5].data_fresh).lower(),
+            str(evaluations[Timeframe.M15].data_fresh).lower(),
+        )
     reference = dict(metadata_by_timeframe[reference_timeframe])
     reference["data_fresh"] = data_fresh
     reference["timeframe"] = reference_timeframe.value

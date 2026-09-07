@@ -93,7 +93,7 @@ class OpenAITradeReviewer:
                 request_kwargs={
                     "model": self.model,
                     "max_output_tokens": max(700, int(os.getenv(
-                        "OPENAI_TRADE_MAX_OUTPUT_TOKENS_PER_CALL", "2000",
+                        "OPENAI_TRADE_MAX_OUTPUT_TOKENS_PER_CALL", "2500",
                     ))),
                     "input": build_trade_review_prompt(snapshot),
                     "store": False,

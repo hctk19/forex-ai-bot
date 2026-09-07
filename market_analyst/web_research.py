@@ -98,7 +98,7 @@ class OpenAITradeWebResearcher:
                 request_kwargs={
                     "model": self.model,
                     "max_output_tokens": max(800, int(os.getenv(
-                        "OPENAI_WEB_MAX_OUTPUT_TOKENS_PER_CALL", "3000",
+                        "OPENAI_WEB_MAX_OUTPUT_TOKENS_PER_CALL", "4500",
                     ))),
                     "tools": [{
                         "type": "web_search",
