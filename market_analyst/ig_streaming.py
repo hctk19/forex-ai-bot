@@ -18,7 +18,10 @@ from .models import Candle, Timeframe
 
 LOG = logging.getLogger("market_analyst.ig_stream")
 IG_COMMODITY_STREAM_SYMBOLS = ("XAU/USD", "XAG/USD", "WTI", "BRENT", "NATGAS")
-IG_INDEX_STREAM_SYMBOLS = ("GER40", "UK100", "US30", "NAS100", "SPX500")
+IG_INDEX_STREAM_SYMBOLS = (
+    "GER40", "UK100", "US30", "NAS100", "SPX500",
+    "JPN225", "FRA40", "EU50", "AUS200", "HK50",
+)
 IG_STREAM_SYMBOLS = (
     IG_COMMODITY_STREAM_SYMBOLS + IG_INDEX_STREAM_SYMBOLS
     if os.getenv("IG_INDEX_INTRADAY_ENABLED", "true").strip().lower() == "true"

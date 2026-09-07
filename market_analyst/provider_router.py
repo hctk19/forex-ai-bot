@@ -297,7 +297,7 @@ class HybridMarketDataProvider:
             if (
                 provider is self.yfinance
                 and symbol in IG_INDEX_STREAM_SYMBOLS
-                and timeframe in {Timeframe.M15, Timeframe.H1}
+                and timeframe in {Timeframe.M5, Timeframe.M15, Timeframe.H1, Timeframe.H4}
             ):
                 candles, index_history_stitched = self._stitch_index_intraday_history(
                     symbol, timeframe, candles, limit,
@@ -1304,7 +1304,7 @@ class HybridMarketDataProvider:
         used solely to validate/normalize the price family.
         """
         native = tuple(native)
-        if timeframe not in {Timeframe.M15, Timeframe.H1} or not native:
+        if timeframe not in {Timeframe.M5, Timeframe.M15, Timeframe.H1, Timeframe.H4} or not native:
             return native, False
         status = self.ig.stream.dealing_status(symbol)
         if not (
@@ -1324,7 +1324,7 @@ class HybridMarketDataProvider:
         store = getattr(self.ig, "candle_store", None)
         if store is None:
             return native, False
-        factor = 3 if timeframe == Timeframe.M15 else 12
+        factor = {Timeframe.M5: 1, Timeframe.M15: 3, Timeframe.H1: 12, Timeframe.H4: 48}[timeframe]
         requested_m5 = limit * factor + factor
         aliases = list(IG_PERSISTED_SYMBOL_ALIASES.get(symbol, ()))
         mt5_symbol = IG_MT5_SYMBOLS.get(symbol)
@@ -1350,9 +1350,13 @@ class HybridMarketDataProvider:
             candle for candle in source
             if candle.timestamp.astimezone(UTC) + timedelta(minutes=5) <= now
         )
-        recent = tuple(aggregate_complete_candles(
-            completed, Timeframe.M5, timeframe, now=now,
-        ))
+        recent = (
+            completed
+            if timeframe == Timeframe.M5
+            else tuple(aggregate_complete_candles(
+                completed, Timeframe.M5, timeframe, now=now,
+            ))
+        )
         latest_derived = (
             recent[-1].timestamp.astimezone(UTC) if recent else None
         )
