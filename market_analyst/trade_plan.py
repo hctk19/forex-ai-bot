@@ -719,7 +719,25 @@ def _scalp_primary_target_selection(
             min(100, int(os.getenv("SCALP_MICRO_HARD_BLOCK_STRENGTH", "70"))),
         )
         if zone.strength >= hard_barrier_strength:
-            return None
+            # A confirmed broken-pivot/retest zone is frequently emitted with
+            # strength=75 even though price has already broken that structure.
+            # Treat it as bypassable only for the existing strong-setup
+            # authorization path; ordinary pivots or non-retest strength>=70
+            # remain authoritative barriers.
+            label = str(getattr(zone, "label", "")).casefold()
+            retest_barrier = (
+                "kırılmış pivot retest" in label
+                or "broken pivot retest" in label
+            )
+            retest_max_atr = max(0.0, float(os.getenv(
+                "SCALP_STRONG_RETEST_BYPASS_MAX_DISTANCE_ATR", "1.20"
+            )))
+            if not (
+                allow_htf_bridge
+                and retest_barrier
+                and distance_atr <= retest_max_atr
+            ):
+                return None
         bypassed_low_tf += 1
         # Strong pre-authorized setups keep the tighter cap. Normal scalp setups
         # may inspect a few more ordinary pivots so the selector can reach the

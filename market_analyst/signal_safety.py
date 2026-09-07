@@ -266,7 +266,32 @@ def assess_signal_safety(analysis: MarketAnalysis) -> SignalSafetyAssessment:
         and m5_trend in {expected_trend, "neutral", ""}
         and _number(context.get("trend_opposing_weight")) in {None, 0.0}
     )
-    bridge_intraday_trend_ok = strict_intraday_bridge or scalp_neutral_bridge
+    # High-dominance normal-confirmation bridge: a valid A/A+ scalp plan that
+    # has passed stop/target/RR/quality gates must not be removed from the AI
+    # pipeline solely because its current M5 reference sits inside an H1
+    # opposing zone.  This is *not* an auto-entry permission: it only turns the
+    # timing problem into mandatory web + Trade-AI review.  Require exceptional
+    # intraday agreement and zero opposing trend weight so mixed setups remain
+    # fail-closed.
+    dominant_value = _number(context.get("trend_dominant_weight"))
+    opposing_value = _number(context.get("trend_opposing_weight"))
+    normal_h1_zone_ai_bridge = (
+        analysis.setup_quality in {SetupQuality.A, SetupQuality.A_PLUS}
+        and str(context.get("confirmation_tier", "")) in {
+            "NORMAL_CONFIRMATION", "STRONG_CONFIRMATION",
+        }
+        and h1_trend == expected_trend
+        and h4_trend in {expected_trend, "neutral", ""}
+        and m15_trend == expected_trend
+        and m5_trend in {expected_trend, "neutral", ""}
+        and (dominant_value is not None and dominant_value >= _env_float(
+            "AI_OPPOSING_ZONE_BRIDGE_MIN_DOMINANT_WEIGHT", 85.0
+        ))
+        and opposing_value in {None, 0.0}
+    )
+    bridge_intraday_trend_ok = (
+        strict_intraday_bridge or scalp_neutral_bridge or normal_h1_zone_ai_bridge
+    )
     bridge_confidence_ok = analysis.confidence >= (
         absolute_minimum_confidence - _env_float("AI_NEAR_MISS_CONFIDENCE_GRACE", 1.0)
     )
@@ -274,6 +299,8 @@ def assess_signal_safety(analysis: MarketAnalysis) -> SignalSafetyAssessment:
     if "OPPOSING_ZONE_ENTRY" in hard_codes:
         zone_tf = str((opposing_zone or {}).get("timeframe") or "").casefold()
         bridge_zone_ok = zone_tf in {"5m", "15m", "1h"}
+        if normal_h1_zone_ai_bridge:
+            bridge_zone_ok = zone_tf == "1h"
     near_miss_bridge = bool(
         bridge_enabled
         and hard_codes
