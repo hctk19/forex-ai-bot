@@ -537,3 +537,47 @@ def test_index_intraday_route_can_be_disabled(monkeypatch):
 
     assert router.get_completed_candles("SPX500", Timeframe.M5, 260) == expected
     ig.get_completed_candles.assert_not_called()
+
+
+def test_all_configured_cash_indexes_are_in_stream_recovery_universe():
+    expected = {"GER40", "UK100", "US30", "NAS100", "SPX500", "JPN225", "FRA40", "EU50", "AUS200", "HK50"}
+    assert expected <= set(IG_INDEX_STREAM_SYMBOLS)
+    assert expected <= IG_INDEX_INTRADAY_ASSETS
+
+
+def test_index_m5_yahoo_backfill_can_be_stitched_to_fresh_ig_tail():
+    twelve, yahoo, ig = Mock(), Mock(), Mock(configured=True)
+    router = HybridMarketDataProvider(twelve, yahoo, ig)
+    now = datetime(2026, 9, 7, 14, 0, tzinfo=UTC)
+    # Yahoo owns deep history; the broker owns the current completed M5 tail.
+    native = _flat_candles(now - timedelta(minutes=5 * 265), 260, 300, 100.0)
+    tail = _flat_candles(now - timedelta(minutes=5 * 40), 40, 300, 101.0)
+    ig.stream.dealing_status.return_value = {
+        "price_connected": True, "new_entry_allowed": True, "delayed_price": True,
+    }
+    ig.candle_store.completed_candles.return_value = tail
+    clock = Mock(wraps=datetime)
+    clock.now.return_value = now
+    with patch("market_analyst.provider_router._market_data.datetime", clock):
+        stitched, ok = router._stitch_index_intraday_history("NAS100", Timeframe.M5, native, 260)
+    assert ok is True
+    assert len(stitched) >= 200
+    assert stitched[-1].timestamp == tail[-1].timestamp
+
+
+def test_index_h4_stitch_fails_closed_without_enough_real_ig_m5_history():
+    twelve, yahoo, ig = Mock(), Mock(), Mock(configured=True)
+    router = HybridMarketDataProvider(twelve, yahoo, ig)
+    now = datetime(2026, 9, 7, 14, 0, tzinfo=UTC)
+    native = _flat_candles(now - timedelta(hours=4 * 260), 260, 14400, 100.0)
+    tail = _flat_candles(now - timedelta(minutes=5 * 40), 40, 300, 101.0)
+    ig.stream.dealing_status.return_value = {
+        "price_connected": True, "new_entry_allowed": True, "delayed_price": True,
+    }
+    ig.candle_store.completed_candles.return_value = tail
+    clock = Mock(wraps=datetime)
+    clock.now.return_value = now
+    with patch("market_analyst.provider_router._market_data.datetime", clock):
+        stitched, ok = router._stitch_index_intraday_history("GER40", Timeframe.H4, native, 260)
+    assert ok is False
+    assert stitched == native
