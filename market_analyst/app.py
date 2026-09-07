@@ -803,6 +803,7 @@ def _finalize_pending_analyses(
             loss_streak, max_losses,
         )
     cooldown_blocked: dict[int, object] = {}
+    ai_rejection_dedup_blocked: set[int] = set()
     eligible_candidates = []
     for item in candidates:
         status = _cooldown_status_for_decision(
@@ -829,19 +830,19 @@ def _finalize_pending_analyses(
                 is_recent_repeat = memory.recent_ai_rejection_matches(
                     analysis,
                     now=item["now"],
-                    lookback_minutes=int(os.getenv("AI_REJECTION_DEDUP_MINUTES", "90")),
-                    atr_tolerance=float(os.getenv("AI_REJECTION_DEDUP_ATR", "0.75")),
+                    lookback_minutes=int(os.getenv("AI_REJECTION_DEDUP_MINUTES", "30")),
+                    atr_tolerance=float(os.getenv("AI_REJECTION_DEDUP_ATR", "0.35")),
                 )
             except Exception:
                 LOG.exception("AI_REJECTION_DEDUP_CHECK_FAILED | symbol=%s", analysis.asset)
                 is_recent_repeat = False
             if is_recent_repeat:
-                cooldown_blocked[id(item)] = type("AIRejectCooldown", (), {"remaining_seconds": 0})()
+                ai_rejection_dedup_blocked.add(id(item))
                 LOG.info(
                     "AI_REJECTION_DEDUP_SKIP | symbol=%s | direction=%s | "
                     "lookback_minutes=%s | action=SKIP_WEB_AND_TRADE_AI",
                     analysis.asset, analysis.decision.value,
-                    os.getenv("AI_REJECTION_DEDUP_MINUTES", "90"),
+                    os.getenv("AI_REJECTION_DEDUP_MINUTES", "30"),
                 )
                 continue
             deduped_candidates.append(item)
@@ -878,6 +879,7 @@ def _finalize_pending_analyses(
         "forced_quota_ai_advisory_passed": 0,
         "telegram_attempted": 0, "telegram_sent": 0, "telegram_failed": 0,
         "cooldown_pre_ai_skips": len(cooldown_blocked),
+        "ai_rejection_dedup_skips": len(ai_rejection_dedup_blocked),
         "web_budget_blocks": 0, "trade_ai_budget_blocks": 0,
         "live_execution_blocks": 0, "loss_streak_blocks": 0,
     }
@@ -1296,7 +1298,7 @@ def _finalize_pending_analyses(
         "web_passed=%s | trade_ai_approved=%s | forced_quota_ai_advisory_passed=%s | "
         "telegram_attempted=%s | "
         "telegram_sent=%s | telegram_failed=%s | cooldown_pre_ai_skips=%s | "
-        "web_budget_blocks=%s | trade_ai_budget_blocks=%s | "
+        "ai_rejection_dedup_skips=%s | web_budget_blocks=%s | trade_ai_budget_blocks=%s | "
         "live_execution_blocks=%s | loss_streak_blocks=%s",
         "OPENAI_REVIEW" if ai_enabled else "DETERMINISTIC_STRICT",
         pipeline["deterministic_actionable"], pipeline["deterministic_strict"],
@@ -1305,6 +1307,7 @@ def _finalize_pending_analyses(
         pipeline["forced_quota_ai_advisory_passed"],
         pipeline["telegram_attempted"], pipeline["telegram_sent"],
         pipeline["telegram_failed"], pipeline["cooldown_pre_ai_skips"],
+        pipeline.get("ai_rejection_dedup_skips", 0),
         pipeline["web_budget_blocks"], pipeline["trade_ai_budget_blocks"],
         pipeline["live_execution_blocks"], pipeline["loss_streak_blocks"],
     )

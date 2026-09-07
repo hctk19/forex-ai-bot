@@ -71,7 +71,13 @@ class OpenAIGateway:
         # already-running deployment recover on the same day after older code
         # has consumed the nominal cap; it cannot be used by news.
         self.final_input_reserve = _limit("OPENAI_FINAL_INPUT_TOKEN_RESERVE", 60_000)
-        self.final_input_overflow = _limit("OPENAI_FINAL_INPUT_TOKEN_OVERFLOW", 60_000)
+        legacy_overflow_env = os.getenv("OPENAI_FINAL_INPUT_TOKEN_OVERFLOW")
+        legacy_final_overflow = _limit("OPENAI_FINAL_INPUT_TOKEN_OVERFLOW", 60_000)
+        web_default = legacy_final_overflow if legacy_overflow_env is not None else 90_000
+        trade_default = legacy_final_overflow if legacy_overflow_env is not None else 120_000
+        self.web_final_input_overflow = _limit("OPENAI_WEB_FINAL_INPUT_OVERFLOW", web_default)
+        self.trade_final_input_overflow = _limit("OPENAI_TRADE_FINAL_INPUT_OVERFLOW", trade_default)
+        self.trade_final_input_guarantee = _limit("OPENAI_TRADE_FINAL_INPUT_GUARANTEE", 25_000)
         self.instance_id = "unavailable"
         self.scan_id: object = "unavailable"
         self._lock = threading.Lock()
@@ -171,12 +177,11 @@ class OpenAIGateway:
             ).fetchone()
             calls, input_tokens, output_tokens = (0, 0, 0) if row is None else map(int, row)
             estimated_reserve = _estimated_input_reserve(stage)
-            final_stage = stage in {OpenAIStage.WEB_RESEARCH, OpenAIStage.TRADE_AI}
-            if final_stage:
-                # WEB_RESEARCH/TRADE_AI own the protected reserve and may use a
-                # bounded final-only overflow. This prevents a day of cheap news
-                # interpretation from making the actual trade decision impossible.
-                input_limit = self.max_input_tokens_per_day + self.final_input_overflow
+            if stage == OpenAIStage.WEB_RESEARCH:
+                input_limit = max(0, self.max_input_tokens_per_day + self.web_final_input_overflow - self.trade_final_input_guarantee)
+                reserve_reason = "ESTIMATED_FINAL_INPUT_TOKEN_RESERVE"
+            elif stage == OpenAIStage.TRADE_AI:
+                input_limit = self.max_input_tokens_per_day + self.trade_final_input_overflow
                 reserve_reason = "ESTIMATED_FINAL_INPUT_TOKEN_RESERVE"
             else:
                 input_limit = max(0, self.max_input_tokens_per_day - self.final_input_reserve)
@@ -329,7 +334,7 @@ def _value(value: int | None) -> str:
 def _estimated_input_reserve(stage: OpenAIStage) -> int:
     mapping = {
         OpenAIStage.NEWS_AI: ("OPENAI_NEWS_ESTIMATED_INPUT_RESERVE", 5000),
-        OpenAIStage.WEB_RESEARCH: ("OPENAI_WEB_ESTIMATED_INPUT_RESERVE", 20000),
+        OpenAIStage.WEB_RESEARCH: ("OPENAI_WEB_ESTIMATED_INPUT_RESERVE", 45000),
         OpenAIStage.TRADE_AI: ("OPENAI_TRADE_ESTIMATED_INPUT_RESERVE", 15000),
         OpenAIStage.LEGACY: ("OPENAI_LEGACY_ESTIMATED_INPUT_RESERVE", 5000),
     }
