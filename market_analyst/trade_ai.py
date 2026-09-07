@@ -8,7 +8,7 @@ import logging
 import os
 import sqlite3
 from contextlib import closing
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, timedelta
 from enum import Enum
 from pathlib import Path
@@ -104,6 +104,7 @@ class OpenAITradeReviewer:
             self._usage.record(response)
             payload = json.loads(response.output_text)
             review = _review_from_payload(payload, self.model, analysis.web_research)
+            review = calibrate_trade_review(analysis, review)
             self._write_cache(fingerprint, review)
         except Exception as exc:
             api_called = self.gateway.stage_calls(OpenAIStage.TRADE_AI) > before
@@ -343,47 +344,173 @@ def build_trade_review_prompt(snapshot: Mapping[str, object]) -> str:
     return (
         "Respond in Turkish. Never invent news, prices, indicators or events. "
         "Do not invent or infer unnamed support/resistance levels. "
-        "Türkçe yanıt ver ve kısa, profesyonel işlem dili kullan. Sen bir onay makinesi değil, "
-        "şüpheci ve gerçekçi bir son risk değerlendiricisisin. Yalnızca sağlanan kanıtı kullan; "
+        "Türkçe yanıt ver ve kısa, profesyonel işlem dili kullan. Sen deterministik filtrelerden "
+        "geçmiş A/A+ bir scalp/intraday adayının SON işlem değerlendiricisisin. Görevin kusursuz "
+        "setup aramak değildir; verilen adayın şu anda işlem yapılabilir yeterli bir edge taşıyıp "
+        "taşımadığını ayırmaktır. Deterministik hard güvenlik kapılarını yeniden icat etme veya "
+        "normal piyasa kusurlarını ikinci kez hard veto yapma. Yalnızca sağlanan kanıtı kullan; "
         "haber, fiyat, gösterge, destek/direnç veya olay uydurma. Entry, SL ve TP seviyelerini "
         "değiştirme veya yeni fiyat seviyesi uydurma; yön oluşturma ya da tersine çevirme. Verilen "
         "entry/SL/TP seviyelerini bir trader gibi yorumla: ne zaman girileceğini, hangi mevcut hedefe "
-        "kadar tutulacağını, ne zaman beklenmesi veya çıkılması gerektiğini açıkça anlat. Deterministik hard güvenlik kapıları "
-        "sana ait değildir ve asla aşılamaz.\n\n"
+        "kadar tutulacağını, ne zaman beklenmesi veya çıkılması gerektiğini açıkça anlat.\n\n"
+        "Karar sözleşmesi üç durumdur: "
+        "(A) APPROVE + timing=ENTER_NOW = APPROVE_NOW; "
+        "(B) NO_OPINION + timing=WAIT_RETEST = geçici WAIT_RETEST; "
+        "(C) REJECT + timing=AVOID = gerçek veto. REJECT'i yalnız materyal veto olduğunda kullan. "
+        "WAIT_RETEST ile REJECT'i birbirine karıştırma.\n\n"
         "Bu inceleme canlı broker yürütme kontrolünden ÖNCE yapılır. Bu aşamada bid/ask veya "
         "spread bulunmaması tek başına REJECT, NO_OPINION, AVOID ya da "
         "session_execution_acceptable=false nedeni değildir. Gerçek bid/ask, spread, fiyat yaşı, "
         "giriş bandı ve final RR hemen sonra zorunlu deterministik IG kapısında kontrol edilir. "
-        "Elindeki kapanmış mum verisi gerçekten bayatsa veya seans/piyasa uygun değilse bunu yine "
-        "reddet; yalnız gelecekteki broker kontrolünün henüz yapılmamış olmasını veri hatası sayma.\n\n"
-        "Kararı şu sırayla ve birlikte değerlendir: "
-        "(1) veri kaynağı/tazelik/ölçek bütünlüğü, "
-        "(2) M5-M15-H1-H4 giriş zamanlaması ile D1-W1 ana bağlamı, "
-        "(3) piyasa yapısı, gerçek bölgeler ve invalidasyon, "
-        "(4) Bollinger/RSI/MACD/ADX uzaması ve hareketin zaten fiyatlanıp fiyatlanmadığı, "
-        "(5) volatilite, likidite, seans ve girişin kaçırılıp kaçırılmadığı; canlı spread daha "
-        "sonraki zorunlu broker kapısına aittir, "
-        "(6) ekonomik takvim, güncel haber/web araştırması, merkez bankası ve jeopolitik risk, "
-        "(7) korelasyonlar ve risk iştahı, "
-        "(8) Entry-SL-TP yapısal mantığı ve gerçek RR. Teknik göstergeler tek başına APPROVE "
-        "nedeni değildir. Eksik haber nötr haber değildir; yetersiz kanıtta NO_OPINION ver. "
-        "Tek bir zayıf başlık teknik yapıyı otomatik bozmaz; ancak taze, doğrudan ilgili ve "
-        "yüksek etkili karşıt kanıt reddetme nedenidir.\n\n"
-        "APPROVE yalnızca timing=ENTER_NOW, veri/olay/korelasyon/seans-yürütme kontrollerinin "
-        "tamamı kabul edilebilir, seviyeler makul, risk kabul edilebilir ve kanıt dengesi "
-        "SUPPORTS olduğunda verilmelidir. Kanıt dengesi MIXED ise ancak belirgin üstünlük ve "
-        "yüksek güven varsa APPROVE düşünülebilir. Giriş uzamışsa WAIT_RETEST; açık çelişki, "
-        "veri sorunu veya uygunsuz olay riski varsa AVOID/REJECT kullan. holistic_assessment "
-        "alanında teknik, makro-haber, korelasyon, zamanlama ve riski tek bir gerçekçi sonuçta "
-        "birleştir. entry_instruction alanında ENTER_NOW ise mevcut entry bandında giriş şartını; "
-        "WAIT_RETEST ise mevcut verilerde adı geçen seviye/bölgeyi bekleme şartını yaz. hold_instruction "
-        "alanında yalnız verilen TP seviyelerinden hangisine kadar taşınabileceğini, exit_instruction "
-        "alanında kâr alma/erken çıkış mantığını, invalidation_instruction alanında mevcut SL ve verilen "
-        "yapısal invalidasyonları, rr_assessment alanında da mevcut RR'nin scalp için neden kabul edilebilir "
-        "veya edilemez olduğunu açıkla. Yeni fiyat seviyesi UYDURMA.\n\n"
+        "Elindeki kapanmış mum verisi gerçekten bayatsa veya seans/piyasa uygun değilse bunu veto et; "
+        "yalnız gelecekteki broker kontrolünün henüz yapılmamış olmasını veri hatası sayma.\n\n"
+        "Gerçek REJECT/AVOID veto örnekleri: işlem yönüne açık ve materyal M15/H1/H4 yapı çatışması; "
+        "geçersiz veya mantıksız Entry-SL-TP; minimum RR'nin fiilen sağlanmaması; ciddi veri/tazelik "
+        "sorunu; doğrudan ilgili yüksek etkili yaklaşan olay riski; güçlü ve güncel web/makro "
+        "contradiction; belirgin korelasyon çatışması; piyasa/seans yürütmesinin gerçekten uygunsuz "
+        "olması; setup'ın zaten invalid olması. Bunlardan biri varsa structured boolean alanında da "
+        "ilgili kabul edilebilirlik değerini false yap ve REJECT+AVOID ver.\n\n"
+        "Tek başına hard veto OLMAYAN olağan kusurlar: M5'in nötr olması; H1/H4 yönle uyumluyken "
+        "daha yüksek bağlamın nötr olması; doğrudan karşıt olmayan MIXED/NEUTRAL web haberi; minimum "
+        "RR sağlanıyorsa RR'nin 1.20-1.30 gibi mütevazı olması; normal bir momentum uyarısı; soft "
+        "CHASE_BOLLINGER uyarısı; safety bridge tarafından soft flag'e çevrilmiş opposing-zone yakınlığı; "
+        "mikro direnç/destek yakınlığı. Bunları toplam kanıtla tart, fakat tek başına REJECT nedeni yapma.\n\n"
+        "Özellikle quality=A+ + STRONG_CONFIRMATION + trend_path=STRICT + opposing_weight=0 + "
+        "geçerli RR + geçerli stop/target + ciddi event/web contradiction yok kombinasyonunda varsayılan "
+        "soru 'mükemmel mi?' değil 'şimdi işlem için yeterli edge var mı?' olmalıdır. Materyal veto "
+        "yoksa ve timing gerçekten uygunsa APPROVE_NOW vermekten kaçınma. A quality setup'ta da aynı "
+        "mantığı uygula fakat daha ihtiyatlı ol.\n\n"
+        "WAIT_RETEST yalnız mevcut kanıtta adı geçen gerçek bir retest/entry şartı varsa kullanılmalı. "
+        "Belirsiz 'biraz daha teyit bekle' ifadesi WAIT_RETEST için yeterli değildir. Eğer WAIT_RETEST "
+        "seçersen hangi mevcut seviye/bölge/kapalı mum koşulunun beklendiğini entry_instruction içinde "
+        "açıkça yaz; yeni fiyat seviyesi UYDURMA. Materyal veto yok ve böyle somut bir bekleme şartı da "
+        "yoksa iyi A/A+ adayı gereksiz yere WAIT'e atma.\n\n"
+        "Kararı birlikte değerlendir: (1) veri/tazelik/ölçek, (2) M5-M15-H1-H4 giriş zamanlaması ile "
+        "D1-W1 bağlamı, (3) piyasa yapısı ve invalidasyon, (4) Bollinger/RSI/MACD/ADX uzaması ve hareketin zaten fiyatlanıp fiyatlanmadığı, "
+        "(5) volatilite/likidite/seans, (6) ekonomik takvim + güncel haber/web, (7) korelasyon, "
+        "(8) Entry-SL-TP ve gerçek RR. Teknik göstergeler tek başına APPROVE nedeni değildir; aynı "
+        "şekilde tek bir zayıf gösterge veya nötr haber de tek başına REJECT nedeni değildir.\n\n"
+        "APPROVE için levels_plausible, risk_acceptable, data_quality_acceptable, "
+        "event_risk_acceptable, correlation_consistent ve session_execution_acceptable alanlarının "
+        "tamamı true olmalı. evidence_balance SUPPORTS olabilir; MIXED ise yalnız karşıt kanıt materyal "
+        "değilse ve toplam edge belirginse APPROVE düşünülebilir. CONTRADICTS/INSUFFICIENT ise APPROVE "
+        "verme. holistic_assessment alanında teknik, makro-haber, korelasyon, zamanlama ve riski tek "
+        "sonuçta birleştir. hold_instruction alanında yalnız verilen TP'lerden hangisine kadar "
+        "taşınacağını, exit_instruction alanında erken çıkış mantığını, invalidation_instruction "
+        "alanında mevcut SL/yapısal invalidasyonu, rr_assessment alanında mevcut RR'yi açıkla.\n\n"
         "Deterministic trade candidate JSON:\n"
         + json.dumps(snapshot, default=_json_default, ensure_ascii=False, sort_keys=True)
     )
+
+
+def _safe_int(value: object, default: int) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def calibrate_trade_review(analysis: MarketAnalysis, review: TradeAIReview) -> TradeAIReview:
+    """Reconcile internally inconsistent AI verdicts without bypassing real vetoes.
+
+    The deterministic pipeline already owns hard safety. This layer never turns a
+    true data/event/session/level/risk/web contradiction into a trade. It only
+    prevents a text-level preference for perfection from masquerading as REJECT.
+    """
+    if not review.available:
+        return review
+
+    context = analysis.review_context if isinstance(analysis.review_context, Mapping) else {}
+    validation = analysis.trade_plan_validation
+    try:
+        actual_rr = float(validation.tp_rr_values[0]) if validation and validation.tp_rr_values else 0.0
+        minimum_rr = float(validation.minimum_rr) if validation else 999.0
+    except (TypeError, ValueError, IndexError):
+        actual_rr, minimum_rr = 0.0, 999.0
+
+    web = review.web_research
+    try:
+        web_floor = int(os.getenv("AI_WEB_CONTRADICTION_MIN_CONFIDENCE", "60"))
+    except ValueError:
+        web_floor = 60
+    strong_web_veto = bool(
+        web is not None
+        and web.overall_web_bias == TradeWebBias.CONTRADICTS
+        and int(getattr(web, "confidence", 0) or 0) >= max(0, min(100, web_floor))
+    )
+    balance = str(getattr(review, "evidence_balance", "INSUFFICIENT")).upper()
+    timing = str(getattr(review, "timing", "AVOID")).upper()
+    material_veto = any((
+        not bool(review.levels_plausible),
+        not bool(review.risk_acceptable),
+        not bool(getattr(review, "data_quality_acceptable", True)),
+        not bool(getattr(review, "event_risk_acceptable", True)),
+        not bool(getattr(review, "correlation_consistent", True)),
+        not bool(getattr(review, "session_execution_acceptable", True)),
+        balance in {"CONTRADICTS", "INSUFFICIENT"},
+        strong_web_veto,
+        actual_rr + 1e-9 < minimum_rr,
+    ))
+
+    # A real veto is sacred. Normalize its timing so downstream semantics stay clear.
+    if review.verdict == TradeAIVerdict.REJECT and material_veto:
+        if timing != "AVOID":
+            return replace(review, timing="AVOID")
+        return review
+
+    # REJECT + WAIT_RETEST without a material veto is not a permanent rejection.
+    # Reclassify it as a temporary wait, which also prevents rejection-dedup from
+    # treating a potentially valid retest setup as dead for the whole window.
+    if review.verdict == TradeAIVerdict.REJECT and not material_veto and timing == "WAIT_RETEST":
+        LOG.info(
+            "AI_DECISION_RECONCILED | symbol=%s | from=REJECT | to=NO_OPINION | "
+            "timing=WAIT_RETEST | reason=NO_MATERIAL_VETO",
+            analysis.asset,
+        )
+        return replace(
+            review, verdict=TradeAIVerdict.NO_OPINION,
+            summary=f"WAIT_RETEST: {review.summary}",
+            decision_reason=f"WAIT_RETEST_NO_MATERIAL_VETO: {review.decision_reason}",
+        )
+
+    strong_setup = bool(
+        analysis.setup_quality == SetupQuality.A_PLUS
+        and str(context.get("confirmation_tier", "")) == "STRONG_CONFIRMATION"
+        and str(context.get("trend_path", "")) == "STRICT"
+        and _safe_int(context.get("trend_opposing_weight"), 999) == 0
+        and context.get("price_action_contradiction") is not True
+        and str(context.get("regime_gate_actual", "")) not in {"manipulation", "unknown", "news_driven"}
+        and actual_rr + 1e-9 >= minimum_rr
+    )
+    try:
+        reconcile_conf = int(os.getenv("AI_A_PLUS_RECONCILE_MIN_CONFIDENCE", "72"))
+    except ValueError:
+        reconcile_conf = 72
+    reconcile_conf = max(60, min(95, reconcile_conf))
+
+    # Only repair an internally contradictory verdict: the model says ENTER_NOW,
+    # all structured safety fields are acceptable, evidence is SUPPORTS/MIXED, yet
+    # labels the same setup REJECT. This is not an override of genuine caution.
+    if (
+        review.verdict == TradeAIVerdict.REJECT
+        and strong_setup
+        and not material_veto
+        and timing == "ENTER_NOW"
+        and balance in {"SUPPORTS", "MIXED"}
+        and int(review.confidence) >= reconcile_conf
+    ):
+        LOG.warning(
+            "AI_DECISION_RECONCILED | symbol=%s | from=REJECT | to=APPROVE | "
+            "quality=A+ | confidence=%s | rr=%.2f | reason=STRUCTURED_FIELDS_SUPPORT_ENTRY",
+            analysis.asset, review.confidence, actual_rr,
+        )
+        return replace(
+            review, verdict=TradeAIVerdict.APPROVE, timing="ENTER_NOW",
+            summary=f"APPROVE_NOW: {review.summary}",
+            decision_reason=f"STRUCTURED_APPROVAL_RECONCILIATION: {review.decision_reason}",
+        )
+
+    return review
 
 
 def _fingerprint(snapshot: Mapping[str, object]) -> str:
