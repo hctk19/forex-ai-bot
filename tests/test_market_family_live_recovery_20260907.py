@@ -230,3 +230,75 @@ def test_web_and_trade_defaults_leave_headroom_for_strict_json_schema():
     trade = Path("market_analyst/trade_ai.py").read_text()
     assert '"OPENAI_WEB_MAX_OUTPUT_TOKENS_PER_CALL", "4500"' in web
     assert '"OPENAI_TRADE_MAX_OUTPUT_TOKENS_PER_CALL", "2500"' in trade
+
+
+def test_index_snapshot_allows_h4_context_outage_when_execution_and_daily_context_are_real(monkeypatch):
+    from market_analyst.market_data import MarketDataUnavailable
+    from market_analyst.runner import build_provider_snapshot
+
+    monkeypatch.setenv("INDEX_H4_CONTEXT_OPTIONAL", "true")
+    start = datetime(2026, 8, 1, 0, 0, tzinfo=UTC)
+
+    class Provider:
+        def is_commodity_symbol(self, symbol):
+            return False
+        def is_index_symbol(self, symbol):
+            return symbol == "NAS100"
+        def get_completed_candles(self, symbol, timeframe, limit, **kwargs):
+            if timeframe == Timeframe.H4:
+                raise MarketDataUnavailable("IG H4 context unavailable")
+            seconds = {
+                Timeframe.M5: 300, Timeframe.M15: 900, Timeframe.H1: 3600,
+                Timeframe.DAILY: 86400, Timeframe.WEEKLY: 604800,
+            }[timeframe]
+            return _flat(start, limit, seconds, 25000.0)
+        def record_analyzer_rows(self, symbol, rows):
+            pass
+        def effective_provider_name(self, symbol, timeframe=None):
+            return "yfinance"
+
+    snapshot = build_provider_snapshot("NAS100", Provider())
+    assert Timeframe.M5 in snapshot.series
+    assert Timeframe.M15 in snapshot.series
+    assert Timeframe.H1 in snapshot.series
+    assert Timeframe.DAILY in snapshot.series
+    assert Timeframe.WEEKLY in snapshot.series
+    assert Timeframe.H4 not in snapshot.series
+
+
+def test_index_resampled_metadata_uses_ig_dealing_truth_not_yahoo_session(monkeypatch):
+    from market_analyst.provider_router import HybridMarketDataProvider
+
+    twelve, yahoo, ig = Mock(), Mock(), Mock(configured=True)
+    ig.stream.dealing_status.return_value = {
+        "price_connected": True,
+        "new_entry_allowed": True,
+        "delayed_price": True,
+        "dealing_flag": "DEAL",
+    }
+    router = HybridMarketDataProvider(twelve, yahoo, ig)
+    now = datetime(2026, 9, 8, 17, 51, tzinfo=UTC)
+    latest = now - timedelta(minutes=10)
+    router._derived_series[("GER40", Timeframe.M15)] = _flat(latest, 1, 900, 24000.0)
+    router._effective_sources[("GER40", Timeframe.M15)] = "ig_persistent_yfinance_backfill"
+
+    base = {
+        "authoritative_data_fresh": False,
+        "latest_candle_timestamp": latest,
+        "expected_latest_completed_candle": latest,
+        "candle_age_seconds": 600.0,
+        "freshness_limit_seconds": 1800,
+        "market_open": False,
+        "refresh_result": "TEST",
+        "freshness_reason": "YAHOO_SESSION_CLOSED",
+    }
+    yahoo.freshness_metadata.return_value = dict(base)
+    router._routes["GER40"] = yahoo
+
+    with patch("market_analyst.provider_router._yahoo_market_is_open", return_value=False):
+        metadata = router.freshness_metadata(
+            "GER40", Timeframe.M15, 1, freshness_limit_seconds=1800,
+        )
+
+    assert metadata["market_open"] is True
+    assert metadata["authoritative_data_fresh"] is True
