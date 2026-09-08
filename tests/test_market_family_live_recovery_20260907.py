@@ -192,6 +192,38 @@ def test_commodity_snapshot_allows_h1_h4_context_outage_when_m5_m15_are_real(tmp
     assert Timeframe.H4 not in snapshot.series
 
 
+
+def test_commodity_snapshot_allows_d1_h4_context_outage_when_m5_m15_h1_w1_are_real(tmp_path, monkeypatch):
+    from market_analyst.market_data import MarketDataUnavailable
+    from market_analyst.runner import build_provider_snapshot
+
+    monkeypatch.setenv("COMMODITY_D1_H4_CONTEXT_OPTIONAL", "true")
+    start = datetime(2026, 8, 1, 0, 0, tzinfo=UTC)
+
+    class Provider:
+        def is_commodity_symbol(self, symbol):
+            return symbol == "XAU/USD"
+        def get_completed_candles(self, symbol, timeframe, limit, **kwargs):
+            if timeframe in {Timeframe.DAILY, Timeframe.H4}:
+                raise MarketDataUnavailable("context unavailable")
+            seconds = {
+                Timeframe.M5: 300, Timeframe.M15: 900,
+                Timeframe.H1: 3600, Timeframe.WEEKLY: 604800,
+            }[timeframe]
+            return _flat(start, limit, seconds, 2500.0)
+        def record_analyzer_rows(self, symbol, rows):
+            pass
+        def effective_provider_name(self, symbol, timeframe=None):
+            return "ig" if timeframe in {Timeframe.M5, Timeframe.M15, Timeframe.H1} else "yfinance"
+
+    snapshot = build_provider_snapshot("XAU/USD", Provider())
+    assert Timeframe.M5 in snapshot.series
+    assert Timeframe.M15 in snapshot.series
+    assert Timeframe.H1 in snapshot.series
+    assert Timeframe.WEEKLY in snapshot.series
+    assert Timeframe.DAILY not in snapshot.series
+    assert Timeframe.H4 not in snapshot.series
+
 def test_web_and_trade_defaults_leave_headroom_for_strict_json_schema():
     from pathlib import Path
     web = Path("market_analyst/web_research.py").read_text()
