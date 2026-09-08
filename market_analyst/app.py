@@ -922,8 +922,23 @@ def _finalize_pending_analyses(
             elif id(item) in selected_candidate_ids:
                 ai_audit = item["ai_review_audit"]
                 web_research = None
+                # Spend current-web calls where they add the most value. A+
+                # finalists keep mandatory web validation; ordinary A setups
+                # use the already-built macro/news context and final Trade AI
+                # unless AI_WEB_RESEARCH_REQUIRED_FOR_A is explicitly enabled.
+                candidate_web_required = bool(
+                    web_required and (
+                        analysis.setup_quality == SetupQuality.A_PLUS
+                        or os.getenv("AI_WEB_RESEARCH_REQUIRED_FOR_A", "false").lower() == "true"
+                    )
+                )
+                run_optional_web = bool(
+                    analysis.setup_quality == SetupQuality.A_PLUS
+                    or os.getenv("AI_WEB_RESEARCH_FOR_A", "false").lower() == "true"
+                )
                 if researcher is not None and (
-                    web_required or researcher.should_research(analysis)
+                    candidate_web_required
+                    or (run_optional_web and researcher.should_research(analysis))
                 ):
                     web_blocks_before = _component_stage_blocks(
                         researcher, OpenAIStage.WEB_RESEARCH,
@@ -942,7 +957,7 @@ def _finalize_pending_analyses(
                             "web_confidence": web_research.confidence,
                             "web_summary": web_research.summary,
                         })
-                required_web_unavailable = web_required and (
+                required_web_unavailable = candidate_web_required and (
                     (capital_protection and web_research is None)
                     or (
                         web_research is not None
@@ -1349,7 +1364,8 @@ def _select_ai_review_candidate(candidates):
         # setup first. Contextual soft flags are for the final AI to judge;
         # they must not make a lower-confidence candidate consume the only
         # review slot while stronger A+ candidates are skipped.
-        return (-quality, -analysis.confidence, soft_risk_count, -actual_rr, analysis.asset)
+        commodity_priority = 0 if analysis.asset in {"XAU/USD", "XAG/USD", "WTI", "BRENT", "NATGAS"} else 1
+        return (-quality, -analysis.confidence, commodity_priority, soft_risk_count, -actual_rr, analysis.asset)
 
     return sorted(candidates, key=selection_key)[0]
 
@@ -4026,9 +4042,9 @@ def _log_ai_status() -> None:
         "WEB_RESEARCH_STATUS | enabled=%s | required=%s | for_a=%s | for_a_plus=%s | cache_seconds=%s",
         str(features_enabled and os.getenv("AI_WEB_RESEARCH_ENABLED", "true").lower() == "true").lower(),
         str(features_enabled and os.getenv("AI_WEB_RESEARCH_REQUIRED", "true").lower() == "true").lower(),
-        os.getenv("AI_WEB_RESEARCH_FOR_A", "true").lower(),
+        os.getenv("AI_WEB_RESEARCH_FOR_A", "false").lower(),
         os.getenv("AI_WEB_RESEARCH_FOR_A_PLUS", "true").lower(),
-        os.getenv("AI_WEB_RESEARCH_CACHE_SEC", "600"),
+        os.getenv("AI_WEB_RESEARCH_CACHE_SEC", "1800"),
     )
     LOG.info(
         "HOLISTIC_AI_POLICY | review_min_confidence=%s | "

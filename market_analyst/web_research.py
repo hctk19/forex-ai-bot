@@ -48,7 +48,7 @@ class OpenAITradeWebResearcher:
         self.enabled = _enabled("AI_WEB_RESEARCH_ENABLED", True)
         self.for_a = _enabled("AI_WEB_RESEARCH_FOR_A", True)
         self.for_a_plus = _enabled("AI_WEB_RESEARCH_FOR_A_PLUS", True)
-        self.cache_seconds = max(1, int(os.getenv("AI_WEB_RESEARCH_CACHE_SEC", "600")))
+        self.cache_seconds = max(1, int(os.getenv("AI_WEB_RESEARCH_CACHE_SEC", "1800")))
         self._client_override = client
         self._standalone_gateway = gateway is None
         self.gateway = gateway or OpenAIGateway(self.database_path)

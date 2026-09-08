@@ -48,7 +48,7 @@ class OpenAITradeReviewer:
         self.api_key = api_key if api_key is not None else os.getenv("OPENAI_API_KEY", "").strip()
         self.model = model or os.getenv("OPENAI_TRADE_REVIEW_MODEL", "gpt-5")
         self.enabled = os.getenv("AI_TRADE_REVIEW_ENABLED", "true").lower() == "true"
-        self.cache_seconds = max(1, int(os.getenv("AI_TRADE_REVIEW_CACHE_SEC", "900")))
+        self.cache_seconds = max(1, int(os.getenv("AI_TRADE_REVIEW_CACHE_SEC", "1800")))
         self._client_override = client
         self._standalone_gateway = gateway is None
         self.gateway = gateway or OpenAIGateway(self.database_path)

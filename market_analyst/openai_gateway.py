@@ -13,6 +13,7 @@ from datetime import UTC, date, datetime
 from enum import Enum
 from pathlib import Path
 from typing import Mapping
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .openai_usage import TokenUsage
 
@@ -63,6 +64,7 @@ class OpenAIGateway:
             OpenAIStage.LEGACY: _limit("LEGACY_MAX_CALLS_PER_SCAN", 1),
         }
         self.max_calls_per_day = _limit("OPENAI_MAX_CALLS_PER_DAY", 30)
+        self.budget_timezone = os.getenv("OPENAI_BUDGET_TIMEZONE", "Europe/Istanbul").strip() or "Europe/Istanbul"
         self.max_input_tokens_per_day = _limit("OPENAI_MAX_INPUT_TOKENS_PER_DAY", 100_000)
         self.max_output_tokens_per_day = _limit("OPENAI_MAX_OUTPUT_TOKENS_PER_DAY", 30_000)
         # Keep a protected slice of the daily input budget for the only stages
@@ -168,7 +170,7 @@ class OpenAIGateway:
             return self._request_seq
 
     def _reserve_daily(self, stage: OpenAIStage) -> tuple[str | None, int, int]:
-        today = date.today().isoformat()
+        today = self._budget_day().isoformat()
         with closing(sqlite3.connect(self.database_path, timeout=30)) as connection:
             connection.execute("BEGIN IMMEDIATE")
             row = connection.execute(
@@ -232,7 +234,7 @@ class OpenAIGateway:
                 connection.execute(
                     "UPDATE openai_request_budget SET input_tokens_used=input_tokens_used+?, "
                     "output_tokens_used=output_tokens_used+? WHERE usage_date=?",
-                    (int(usage.input_tokens or 0), int(usage.output_tokens or 0), date.today().isoformat()),
+                    (int(usage.input_tokens or 0), int(usage.output_tokens or 0), self._budget_day().isoformat()),
                 )
         with self._lock:
             model_state = self._model_usage.setdefault(model, {
@@ -246,6 +248,26 @@ class OpenAIGateway:
                 model_state["input_tokens"] = int(model_state["input_tokens"]) + int(usage.input_tokens or 0)
                 model_state["cached_input_tokens"] = int(model_state["cached_input_tokens"]) + int(usage.cached_input_tokens or 0)
                 model_state["output_tokens"] = int(model_state["output_tokens"]) + int(usage.output_tokens or 0)
+
+    def _budget_day(self, now: datetime | None = None) -> date:
+        """Return the configured local calendar day for daily OpenAI budgets.
+
+        Render commonly runs in UTC, while the trading operation is based in
+        Europe/Istanbul.  Persisted rows are keyed by this explicit trading-day
+        date so a process restart cannot carry yesterday's quota into today.
+        """
+        current = now or datetime.now(UTC)
+        if current.tzinfo is None:
+            current = current.replace(tzinfo=UTC)
+        try:
+            zone = ZoneInfo(self.budget_timezone)
+        except ZoneInfoNotFoundError:
+            LOG.warning(
+                "OPENAI_BUDGET_TIMEZONE_INVALID | configured=%s | fallback=UTC",
+                self.budget_timezone,
+            )
+            zone = UTC
+        return current.astimezone(zone).date()
 
     def _block(self, stage: OpenAIStage, reason: str, used: int, limit: int) -> None:
         self._stage_blocks[stage] += 1
@@ -279,7 +301,7 @@ class OpenAIGateway:
         return result
 
     def budget_status(self, day: date | None = None) -> OpenAIBudgetStatus:
-        day = day or date.today()
+        day = day or self._budget_day()
         with closing(sqlite3.connect(self.database_path)) as connection:
             row = connection.execute(
                 "SELECT calls_used,input_tokens_used,output_tokens_used "
