@@ -101,8 +101,12 @@ def build_provider_snapshot(
         hasattr(provider, "is_commodity_symbol")
         and provider.is_commodity_symbol(symbol)
     )
+    is_index = bool(
+        hasattr(provider, "is_index_symbol")
+        and provider.is_index_symbol(symbol)
+    )
     requested_timeframes = tuple(timeframes)
-    if is_commodity:
+    if is_commodity or is_index:
         bootstrap_priority = {
             Timeframe.M5: 0, Timeframe.M15: 1, Timeframe.H1: 2,
             Timeframe.H4: 3, Timeframe.DAILY: 4, Timeframe.WEEKLY: 5,
@@ -116,10 +120,12 @@ def build_provider_snapshot(
             kwargs = {"minimum_refresh_seconds": refresh_seconds[timeframe]} if refresh_seconds and timeframe in refresh_seconds else {}
             candles = tuple(provider.get_completed_candles(symbol, timeframe, requested_limit, **kwargs))[-requested_limit:]
         except MarketDataUnavailable as exc:
-            if not is_commodity:
+            if not (is_commodity or is_index):
                 raise
-            # Complete the five-commodity coverage audit for this scan, but do
-            # not pass a partial snapshot to the analyzer.
+            # Commodity/index scalp families can tolerate explicitly optional
+            # higher-timeframe context outages. Collect the outage first and
+            # validate the completed snapshot after all primary timeframes are
+            # fetched; never fabricate a missing candle.
             unavailable[timeframe] = str(exc)
             continue
         except Exception as exc:
@@ -167,6 +173,19 @@ def build_provider_snapshot(
             )
         )
     )
+    optional_index_h4_context = bool(
+        is_index
+        and os.getenv("INDEX_H4_CONTEXT_OPTIONAL", "true").lower() == "true"
+        and bool(missing_timeframes)
+        and set(missing_timeframes).issubset({Timeframe.H4})
+        and all(
+            timeframe in series
+            for timeframe in (
+                Timeframe.M5, Timeframe.M15, Timeframe.H1,
+                Timeframe.DAILY, Timeframe.WEEKLY,
+            )
+        )
+    )
     optional_h4_only = bool(
         not optional_context
         and not optional_d1_h4_context
@@ -181,7 +200,10 @@ def build_provider_snapshot(
             )
         )
     )
-    if missing_timeframes and not (optional_context or optional_d1_h4_context or optional_h4_only):
+    if missing_timeframes and not (
+        optional_context or optional_d1_h4_context or optional_h4_only
+        or optional_index_h4_context
+    ):
         missing = [timeframe.value for timeframe in missing_timeframes]
         detail = " || ".join(
             f"{timeframe.value}={reason}" for timeframe, reason in unavailable.items()
@@ -205,6 +227,12 @@ def build_provider_snapshot(
     elif optional_h4_only:
         LOG.info(
             "COMMODITY_H4_CONTEXT_OPTIONAL | symbol=%s | action=ANALYZE_WITHOUT_H4 | "
+            "required_primary=M5,M15,H1 | context=D1,W1",
+            symbol,
+        )
+    elif optional_index_h4_context:
+        LOG.info(
+            "INDEX_H4_CONTEXT_OPTIONAL | symbol=%s | action=ANALYZE_WITHOUT_H4 | "
             "required_primary=M5,M15,H1 | context=D1,W1",
             symbol,
         )

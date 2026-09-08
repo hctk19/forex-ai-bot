@@ -135,6 +135,10 @@ class HybridMarketDataProvider:
     def is_commodity_symbol(symbol: str) -> bool:
         return symbol in IG_COMMODITY_ASSETS
 
+    @staticmethod
+    def is_index_symbol(symbol: str) -> bool:
+        return symbol in IG_INDEX_INTRADAY_ASSETS
+
     def startup(self) -> None:
         if self._started:
             return
@@ -1606,9 +1610,19 @@ class HybridMarketDataProvider:
             now = _market_data.datetime.now(UTC)
             latest = derived[-1].timestamp
             expected = _expected_latest_completed_candle(symbol, timeframe, now)
+            index_status = (
+                self.ig.stream.dealing_status(symbol)
+                if symbol in IG_INDEX_STREAM_SYMBOLS and getattr(self.ig, "stream", None) is not None
+                else None
+            )
+            derived_market_open = (
+                bool(index_status.get("new_entry_allowed"))
+                if isinstance(index_status, dict) and index_status.get("price_connected")
+                else _yahoo_market_is_open(symbol, now)
+            )
             evaluation = evaluate_freshness(
                 latest, expected, freshness_limit_seconds,
-                _yahoo_market_is_open(symbol, now), "M5_RESAMPLE_SUCCESS", False,
+                derived_market_open, "M5_RESAMPLE_SUCCESS", False,
                 now=now,
                 # Resampled candle timestamps are bucket-open timestamps. The
                 # usable age begins when the exact bucket closes, not when it
