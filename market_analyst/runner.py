@@ -154,8 +154,22 @@ def build_provider_snapshot(
             )
         )
     )
+    optional_d1_h4_context = bool(
+        not optional_context
+        and is_commodity
+        and os.getenv("COMMODITY_D1_H4_CONTEXT_OPTIONAL", "true").lower() == "true"
+        and bool(missing_timeframes)
+        and set(missing_timeframes).issubset({Timeframe.DAILY, Timeframe.H4})
+        and all(
+            timeframe in series
+            for timeframe in (
+                Timeframe.M5, Timeframe.M15, Timeframe.H1, Timeframe.WEEKLY,
+            )
+        )
+    )
     optional_h4_only = bool(
         not optional_context
+        and not optional_d1_h4_context
         and is_commodity
         and os.getenv("COMMODITY_H4_CONTEXT_OPTIONAL", "true").lower() == "true"
         and missing_timeframes == [Timeframe.H4]
@@ -167,7 +181,7 @@ def build_provider_snapshot(
             )
         )
     )
-    if missing_timeframes and not (optional_context or optional_h4_only):
+    if missing_timeframes and not (optional_context or optional_d1_h4_context or optional_h4_only):
         missing = [timeframe.value for timeframe in missing_timeframes]
         detail = " || ".join(
             f"{timeframe.value}={reason}" for timeframe, reason in unavailable.items()
@@ -180,6 +194,12 @@ def build_provider_snapshot(
         LOG.info(
             "COMMODITY_HTF_CONTEXT_OPTIONAL | symbol=%s | action=ANALYZE_WITHOUT_MISSING_HTF | "
             "missing=%s | required_primary=M5,M15 | context=D1,W1",
+            symbol, ",".join(item.value for item in missing_timeframes),
+        )
+    elif optional_d1_h4_context:
+        LOG.info(
+            "COMMODITY_D1_H4_CONTEXT_OPTIONAL | symbol=%s | action=ANALYZE_WITHOUT_D1_H4 | "
+            "missing=%s | required_primary=M5,M15,H1 | context=W1",
             symbol, ",".join(item.value for item in missing_timeframes),
         )
     elif optional_h4_only:

@@ -2372,8 +2372,22 @@ class HybridMarketDataProvider:
                     )
                 )
             )
+            optional_d1_h4_context = bool(
+                not optional_htf_context
+                and os.getenv("COMMODITY_D1_H4_CONTEXT_OPTIONAL", "true").lower() == "true"
+                and bool(missing)
+                and set(missing).issubset({Timeframe.DAILY.value, Timeframe.H4.value})
+                and not stale
+                and all(
+                    timeframes[item]["usable"]
+                    for item in (
+                        Timeframe.WEEKLY, Timeframe.H1, Timeframe.M15, Timeframe.M5,
+                    )
+                )
+            )
             optional_h4_only = bool(
                 not optional_htf_context
+                and not optional_d1_h4_context
                 and os.getenv("COMMODITY_H4_CONTEXT_OPTIONAL", "true").lower() == "true"
                 and missing == (Timeframe.H4.value,)
                 and not stale
@@ -2391,11 +2405,12 @@ class HybridMarketDataProvider:
                     (not missing and not stale and all(
                         timeframes[item]["usable"] for item in COMMODITY_TIMEFRAMES
                     ))
-                    or optional_htf_context or optional_h4_only
+                    or optional_htf_context or optional_d1_h4_context or optional_h4_only
                 )
             )
             reason = (
                 "READY_HTF_CONTEXT_OPTIONAL" if usable_for_analysis and optional_htf_context
+                else "READY_D1_H4_CONTEXT_OPTIONAL" if usable_for_analysis and optional_d1_h4_context
                 else "READY_H4_CONTEXT_OPTIONAL" if usable_for_analysis and optional_h4_only
                 else "READY" if usable_for_analysis
                 else "PRICE_FAMILY_INTEGRITY_BLOCK" if not integrity_ready
