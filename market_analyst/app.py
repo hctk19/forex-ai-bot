@@ -2725,9 +2725,13 @@ def _candidate_diagnostic(
     blocked_at = _candidate_blocker(analysis)
     reason = _candidate_reason(analysis)
     freshness = freshness or {}
-    market_open = freshness.get("market_open")
+    # Execution tradability is authoritative for the candidate trace whenever
+    # the broker/router resolved it. Freshness market_open describes the
+    # analytical candle/session and can disagree with broker DLG state (for
+    # example Brent EDIT vs fresh Yahoo candles).
+    market_open = getattr(execution, "market_open", None)
     if market_open is None:
-        market_open = getattr(execution, "market_open", None)
+        market_open = freshness.get("market_open")
     central_fresh = freshness.get("data_fresh")
     data_fresh = (
         bool(central_fresh) if central_fresh is not None

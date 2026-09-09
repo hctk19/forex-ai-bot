@@ -388,7 +388,7 @@ def decide(
         audit_symbol=symbol,
         allow_isolated_m5_bypass=allow_m5_bypass,
         confirmed_target_breakouts=confirmed_target_breakouts,
-        scalp_target_mode=str(reference_price_source).upper().startswith("M5"),
+        scalp_target_mode=_is_m5_reference_source(reference_price_source),
         allow_scalp_continuation_target=allow_m5_bypass,
     )
     if idea is None:
@@ -919,6 +919,18 @@ def _env_float(name: str, default: float) -> float:
     except (TypeError, ValueError):
         value = default
     return value if isfinite(value) else default
+
+
+
+def _is_m5_reference_source(value: object) -> bool:
+    """Recognize completed five-minute references regardless of provider label style.
+
+    Providers historically emitted both ``M5 kapanmış mum`` and ``5m kapanmış mum``.
+    Treating only the former as scalp mode silently restored the higher asset-profile
+    RR floor for commodities and some fallback routes.
+    """
+    text = str(value or "").strip().casefold().replace(" ", "")
+    return text.startswith("m5") or text.startswith("5m")
 
 
 def _strong_structure_contradiction(trend, structure) -> bool:
