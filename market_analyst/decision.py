@@ -10,7 +10,7 @@ import os
 import logging
 from typing import Mapping, Sequence
 
-from .assets import AssetProfile
+from .assets import AssetClass, AssetProfile
 from .context import ContextAssessment
 from .contextual_evidence import CorrelationAssessment, SessionAssessment
 from .market_regime import RegimeAssessment
@@ -171,7 +171,7 @@ def decide(
         review_context.update(decision_diagnostics)
         return replace(result, review_context=review_context)
 
-    direction = _direction(trend, structure)
+    direction = _direction(trend, structure, profile=profile)
     adx = assess_regime_adx(technical, regime, price_action, setup_direction=direction)
     confirmation = assess_confirmation(
         direction=direction, trend=trend, structure=structure, regime=regime,
@@ -301,7 +301,7 @@ def decide(
             direction=direction, price_action=price_action,
             trend_path=trend_path, confirmation=confirmation,
             regime=regime, technical=technical, adx=adx,
-            candidate_confidence=candidate_confidence,
+            candidate_confidence=candidate_confidence, profile=profile,
         )
         decision_diagnostics["price_action_supporting"] = supporting
         decision_diagnostics["price_action_opposing"] = opposing
@@ -717,13 +717,36 @@ def _reasons(trend, structure, regime, context, execution, technical=None, price
     return positive, negative
 
 
-def _direction(trend, structure):
+def _direction(trend, structure, *, profile: AssetProfile | None = None):
     intraday = _intraday_setup_direction(trend)
     candidate = intraday or trend.direction
     if candidate == TrendDirection.BULLISH and structure.bias == StructureBias.BULLISH:
         return TrendDirection.BULLISH
     if candidate == TrendDirection.BEARISH and structure.bias == StructureBias.BEARISH:
         return TrendDirection.BEARISH
+
+    # M5/M15 are the execution-direction engines for the scalp families.  IG
+    # outages can leave H1 unavailable/stale while Yahoo still has two fresh,
+    # completed lower-timeframe candles.  Previously that produced NO_DIRECTION
+    # even when M5 + M15 + structure agreed.  Keep this escape hatch scoped to
+    # indices/metals/energy; the working FX direction path is unchanged.
+    if (
+        profile is not None
+        and profile.asset_class in {AssetClass.INDEX, AssetClass.METAL, AssetClass.ENERGY}
+        and os.getenv("SCALP_FAMILY_M5_M15_DIRECTION_ENABLED", "true").lower() == "true"
+    ):
+        assessments = trend.assessments
+        m5 = assessments.get(Timeframe.M5)
+        m15 = assessments.get(Timeframe.M15)
+        if (
+            m5 is not None and m15 is not None
+            and m5.direction == m15.direction
+            and m5.direction in {TrendDirection.BULLISH, TrendDirection.BEARISH}
+        ):
+            if m5.direction == TrendDirection.BULLISH and structure.bias == StructureBias.BULLISH:
+                return TrendDirection.BULLISH
+            if m5.direction == TrendDirection.BEARISH and structure.bias == StructureBias.BEARISH:
+                return TrendDirection.BEARISH
     return None
 
 
@@ -1061,7 +1084,7 @@ def _price_action_contradiction(direction, price_action) -> bool:
 
 def _price_action_rejection_ai_path(
     *, direction, price_action, trend_path, confirmation, regime, technical, adx,
-    candidate_confidence=0,
+    candidate_confidence=0, profile: AssetProfile | None = None,
 ) -> tuple[bool, str]:
     """Route one isolated candle contradiction to mandatory AI review.
 
@@ -1088,6 +1111,41 @@ def _price_action_rejection_ai_path(
     )
     if not strong_opposite:
         return False, "NO_STRONG_OPPOSITE_SIGNAL"
+
+    # Strong index/metal/energy continuation setups should not be killed by a
+    # single noisy lower-TF price-action cluster.  This does NOT approve the
+    # trade: it only routes the contradiction to the mandatory AI last-mile
+    # reviewer while all stop/target/RR/live-execution gates remain intact.
+    family_ai_bridge = bool(
+        profile is not None
+        and profile.asset_class in {AssetClass.INDEX, AssetClass.METAL, AssetClass.ENERGY}
+        and os.getenv("SCALP_FAMILY_STRONG_TREND_PA_AI_BRIDGE", "true").lower() == "true"
+        and trend_path.path == TrendPath.STRICT
+        and trend_path.alignment_score >= _env_float("SCALP_FAMILY_PA_MIN_ALIGNMENT", 95.0)
+        and trend_path.opposing_weight <= _env_float("SCALP_FAMILY_PA_MAX_OPPOSING_WEIGHT", 0.0)
+        and candidate_confidence >= _env_float("SCALP_FAMILY_PA_MIN_CONFIDENCE", 72.0)
+        and confirmation.confirmations >= 6
+        and confirmation.contradictions <= 1
+        and regime.regime in {MarketRegime.STRONG_TREND, MarketRegime.BREAKOUT, MarketRegime.EXPANSION}
+        and technical is not None
+        and not technical.serious_contradiction
+        and technical.adx >= _env_float("SCALP_FAMILY_PA_MIN_ADX", 30.0)
+    )
+    if family_ai_bridge:
+        expected = (
+            EvidenceDirection.BULLISH
+            if direction == TrendDirection.BULLISH else EvidenceDirection.BEARISH
+        )
+        opposing_score = (
+            price_action.bearish_score
+            if direction == TrendDirection.BULLISH else price_action.bullish_score
+        )
+        if (
+            technical.dominant_direction == expected
+            and opposing_score <= _env_float("SCALP_FAMILY_PA_MAX_OPPOSING_SCORE", 55.0)
+        ):
+            return True, "SCALP_FAMILY_STRONG_TREND_PRICE_ACTION_AI_REVIEW"
+
     allowed_kinds = {"rejection_wick", "false_breakout"}
     if any(signal.kind.casefold() not in allowed_kinds for signal in strong_opposite):
         return False, "STRUCTURAL_PRICE_ACTION_CONTRADICTION"

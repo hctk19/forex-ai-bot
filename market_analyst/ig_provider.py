@@ -169,6 +169,8 @@ class IGMarketDataProvider:
         self._lightstreamer_endpoint = ""
         self._account_id = ""
         self._authenticated = False
+        self._auth_cooldown_until = 0.0
+        self._auth_cooldown_last_log = 0.0
         self._markets: dict[str, IGMarket | None] = {}
         self._discovery_failures: dict[str, str] = {}
         self._auth_failure_reason = "MISSING_CREDENTIALS" if not self.configured else None
@@ -309,6 +311,20 @@ class IGMarketDataProvider:
     def authenticate(self, *, force: bool = False) -> bool:
         if self._authenticated and not force:
             return True
+        now_mono = time.monotonic()
+        if now_mono < self._auth_cooldown_until:
+            remaining = max(0.0, self._auth_cooldown_until - now_mono)
+            # Log at most once per 30s so one failed account does not flood every
+            # symbol/timeframe route while Yahoo fallback remains available.
+            if now_mono - self._auth_cooldown_last_log >= 30.0:
+                self._auth_cooldown_last_log = now_mono
+                LOG.warning(
+                    "IG_AUTH_CIRCUIT_OPEN | remaining_seconds=%.1f | action=SKIP_AUTH_AND_FALLBACK",
+                    remaining,
+                )
+            self._authenticated = False
+            self._auth_failure_reason = "AUTH_COOLDOWN"
+            return False
         if not self.configured:
             self._authenticated = False
             self._auth_failure_reason = "MISSING_CREDENTIALS"
@@ -330,6 +346,9 @@ class IGMarketDataProvider:
             self._cst = str(headers.get("CST", ""))
             self._security_token = str(headers.get("X-SECURITY-TOKEN", ""))
             self._authenticated = bool(self._cst and self._security_token)
+            if self._authenticated:
+                self._auth_cooldown_until = 0.0
+                self._auth_cooldown_last_log = 0.0
             self._lightstreamer_endpoint = str(session_payload.get("lightstreamerEndpoint") or "")
             self._account_id = str(
                 session_payload.get("currentAccountId")
@@ -351,6 +370,15 @@ class IGMarketDataProvider:
             secrets = (self.api_key, self.identifier, self.password, self._cst, self._security_token)
             self._auth_provider_code = _safe_diagnostic(provider_code, secrets)
             self._auth_provider_message = _safe_diagnostic(provider_message, secrets)
+            if exc.code in {401, 403}:
+                cooldown_seconds = max(30, _env_int("IG_AUTH_FAILURE_COOLDOWN_SEC", 300))
+                self._auth_cooldown_until = max(
+                    self._auth_cooldown_until, time.monotonic() + cooldown_seconds,
+                )
+                LOG.warning(
+                    "IG_AUTH_CIRCUIT_OPENED | status=%s | cooldown_seconds=%s | action=FALLBACK",
+                    exc.code, cooldown_seconds,
+                )
             LOG.warning("IG_AUTH_HTTP | status=%s | success=false", exc.code)
         except Exception as exc:
             self._authenticated = False
