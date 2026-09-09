@@ -277,7 +277,7 @@ def test_index_resampled_metadata_uses_ig_dealing_truth_not_yahoo_session(monkey
         "dealing_flag": "DEAL",
     }
     router = HybridMarketDataProvider(twelve, yahoo, ig)
-    now = datetime(2026, 9, 8, 17, 51, tzinfo=UTC)
+    now = datetime.now(UTC)
     latest = now - timedelta(minutes=10)
     router._derived_series[("GER40", Timeframe.M15)] = _flat(latest, 1, 900, 24000.0)
     router._effective_sources[("GER40", Timeframe.M15)] = "ig_persistent_yfinance_backfill"
