@@ -186,21 +186,32 @@ class AnalysisMemory:
         self, analysis: MarketAnalysis, *, now: datetime,
         lookback_minutes: int = 90, atr_tolerance: float = 0.75,
     ) -> bool:
-        """Return True only for a materially unchanged recent AI rejection.
+        """Suppress only a materially unchanged recent AI rejection.
 
-        Matching uses symbol + direction plus reference-price proximity scaled
-        by setup ATR.  A meaningful price move therefore unlocks a fresh review.
+        A fresh review is unlocked by a meaningful reference/stop move, a
+        >=5-point confidence change, confirmation-tier change, or a changed
+        structure/price-action signature (BOS, sweep, retest, breakout, etc.).
         """
         since = now.astimezone(UTC) - timedelta(minutes=max(5, int(lookback_minutes)))
         validation = analysis.trade_plan_validation
-        if validation is None:
+        idea = analysis.trade_idea
+        if validation is None or idea is None:
             return False
         try:
             current_reference = float(validation.reference_price)
             current_atr = max(1e-12, float(validation.setup_atr))
+            current_stop = float(idea.invalidation)
         except (TypeError, ValueError):
             return False
-        tolerance = max(0.10, min(3.0, float(atr_tolerance)))
+        current_context = analysis.review_context if isinstance(analysis.review_context, dict) else {}
+        current_tier = str(current_context.get("confirmation_tier") or "")
+        current_signature = _ai_setup_change_signature(current_context)
+        ref_tol = max(0.10, min(3.0, float(atr_tolerance)))
+        try:
+            stop_tol = max(0.05, min(2.0, float(os.getenv("AI_REJECTION_DEDUP_STOP_ATR", "0.20"))))
+            conf_delta = max(1, min(25, int(os.getenv("AI_REJECTION_DEDUP_CONFIDENCE_DELTA", "5"))))
+        except ValueError:
+            stop_tol, conf_delta = 0.20, 5
         with closing(sqlite3.connect(self.database_path)) as connection:
             rows = connection.execute(
                 """SELECT payload FROM trade_ai_reviews
@@ -213,12 +224,27 @@ class AnalysisMemory:
                 payload = json.loads(row[0])
                 candidate = payload.get("candidate", {})
                 previous_validation = candidate.get("trade_plan_validation") or {}
+                previous_idea = candidate.get("trade_idea") or {}
+                previous_context = candidate.get("review_context") or {}
                 previous_reference = float(previous_validation.get("reference_price"))
                 previous_atr = float(previous_validation.get("setup_atr") or current_atr)
+                previous_stop = float(previous_idea.get("invalidation"))
+                previous_confidence = int(candidate.get("confidence") or 0)
+                previous_tier = str(previous_context.get("confirmation_tier") or "")
+                previous_signature = _ai_setup_change_signature(previous_context)
             except (TypeError, ValueError, json.JSONDecodeError, AttributeError):
                 continue
             scale = max(current_atr, previous_atr, 1e-12)
-            if abs(current_reference - previous_reference) <= tolerance * scale:
+            materially_changed = any((
+                abs(current_reference - previous_reference) > 0.25 * scale,
+                abs(current_stop - previous_stop) > stop_tol * scale,
+                abs(int(analysis.confidence) - previous_confidence) >= conf_delta,
+                current_tier != previous_tier,
+                current_signature != previous_signature,
+            ))
+            if materially_changed:
+                continue
+            if abs(current_reference - previous_reference) <= ref_tol * scale:
                 return True
         return False
 
@@ -1299,3 +1325,21 @@ def _web_columns(research) -> tuple[object, ...]:
         json.dumps([asdict(item) for item in research.source_items], default=str, ensure_ascii=False),
         research.researched_at.isoformat(),
     )
+
+
+def _ai_setup_change_signature(context: object) -> str:
+    """Stable subset that changes when a new structural setup appears."""
+    if not isinstance(context, dict):
+        return ""
+    payload = {
+        "trend_path": context.get("trend_path"),
+        "confirmation_tier": context.get("confirmation_tier"),
+        "market_structure": context.get("market_structure"),
+        "price_action": context.get("price_action"),
+        "decision_soft_penalties": context.get("decision_soft_penalties"),
+        "confirmed_setup_watches": context.get("confirmed_setup_watches"),
+    }
+    try:
+        return json.dumps(payload, sort_keys=True, default=str, ensure_ascii=False)
+    except Exception:
+        return str(payload)

@@ -855,9 +855,7 @@ def _finalize_pending_analyses(
             # independent AI/web review. Provider and AI budgets fail closed.
             selected_candidates = list(eligible_candidates)
         else:
-            selected = _select_ai_review_candidate(eligible_candidates)
-            if selected is not None:
-                selected_candidates = [selected]
+            selected_candidates = _select_ai_review_candidates(eligible_candidates)
     selected_candidate_ids = {id(item) for item in selected_candidates}
     for item in selected_candidates:
         candidate_analysis = item["analysis"]
@@ -883,7 +881,10 @@ def _finalize_pending_analyses(
         "web_budget_blocks": 0, "trade_ai_budget_blocks": 0,
         "live_execution_blocks": 0, "loss_streak_blocks": 0,
     }
-    for item in pending:
+    processing_pending = list(selected_candidates) + [
+        item for item in pending if id(item) not in selected_candidate_ids
+    ]
+    for item in processing_pending:
         profile = item["profile"]
         analysis = item["analysis"]
         news_macro = item["news_macro"]
@@ -1344,30 +1345,37 @@ def _component_stage_blocks(component, stage: OpenAIStage) -> int:
     return int(gateway.stage_blocks(stage))
 
 
-def _select_ai_review_candidate(candidates):
+def _ai_review_selection_key(item):
+    analysis = item["analysis"]
+    quality = 2 if analysis.setup_quality == SetupQuality.A_PLUS else 1
+    safety = (
+        analysis.review_context.get("signal_safety", {})
+        if isinstance(analysis.review_context, dict) else {}
+    )
+    soft_risk_count = (
+        len(safety.get("soft_flags", ())) if isinstance(safety, dict) else 0
+    )
+    validation = analysis.trade_plan_validation
+    actual_rr = _primary_target_rr(validation, require_valid=True)
+    commodity_priority = 0 if analysis.asset in {"XAU/USD", "XAG/USD", "WTI", "BRENT", "NATGAS"} else 1
+    return (-quality, -analysis.confidence, commodity_priority, soft_risk_count, -actual_rr, analysis.asset)
+
+
+def _select_ai_review_candidates(candidates, limit: int | None = None):
     if not candidates:
-        return None
+        return []
+    if limit is None:
+        try:
+            limit = int(os.getenv("AI_MAX_CANDIDATES_PER_SCAN", "5"))
+        except ValueError:
+            limit = 5
+    limit = max(1, min(5, int(limit)))
+    return sorted(candidates, key=_ai_review_selection_key)[:limit]
 
-    def selection_key(item):
-        analysis = item["analysis"]
-        quality = 2 if analysis.setup_quality == SetupQuality.A_PLUS else 1
-        safety = (
-            analysis.review_context.get("signal_safety", {})
-            if isinstance(analysis.review_context, dict) else {}
-        )
-        soft_risk_count = (
-            len(safety.get("soft_flags", ())) if isinstance(safety, dict) else 0
-        )
-        validation = analysis.trade_plan_validation
-        actual_rr = _primary_target_rr(validation, require_valid=True)
-        # Among equally high-quality finalists, prefer the stronger market
-        # setup first. Contextual soft flags are for the final AI to judge;
-        # they must not make a lower-confidence candidate consume the only
-        # review slot while stronger A+ candidates are skipped.
-        commodity_priority = 0 if analysis.asset in {"XAU/USD", "XAG/USD", "WTI", "BRENT", "NATGAS"} else 1
-        return (-quality, -analysis.confidence, commodity_priority, soft_risk_count, -actual_rr, analysis.asset)
 
-    return sorted(candidates, key=selection_key)[0]
+def _select_ai_review_candidate(candidates):
+    selected = _select_ai_review_candidates(candidates, limit=1)
+    return selected[0] if selected else None
 
 
 def _near_miss_ai_bridge_candidate(analysis) -> bool:

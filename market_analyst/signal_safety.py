@@ -98,7 +98,12 @@ def assess_signal_safety(analysis: MarketAnalysis) -> SignalSafetyAssessment:
             )
 
     minimum_confidence = _env_float("STRICT_MIN_CONFIDENCE", 64.0)
-    absolute_minimum_confidence = _env_float("STRICT_ABSOLUTE_MIN_CONFIDENCE", 55.0)
+    if analysis.setup_quality == SetupQuality.A_PLUS:
+        absolute_minimum_confidence = _env_float("A_PLUS_ABSOLUTE_MIN_CONFIDENCE", 52.0)
+    elif analysis.setup_quality == SetupQuality.A:
+        absolute_minimum_confidence = _env_float("A_ABSOLUTE_MIN_CONFIDENCE", 50.0)
+    else:
+        absolute_minimum_confidence = _env_float("B_ABSOLUTE_MIN_CONFIDENCE", 60.0)
     if analysis.confidence < absolute_minimum_confidence:
         hard_blockers.append(
             f"CONFIDENCE_HARD_FLOOR: güven %{analysis.confidence}; mutlak minimum "
@@ -108,6 +113,16 @@ def assess_signal_safety(analysis: MarketAnalysis) -> SignalSafetyAssessment:
         soft_flags.append(
             f"LOW_CONFIDENCE: güven %{analysis.confidence}; sıkı mod minimumu %{minimum_confidence:.0f}."
         )
+
+    execution_context = context.get("execution")
+    if isinstance(execution_context, Mapping):
+        spread_state = str(execution_context.get("spread_state") or "").casefold()
+        spread_known = execution_context.get("spread_is_acceptable") is not None
+        if spread_state == "unknown" or not spread_known:
+            warnings.append(
+                "UNKNOWN_SPREAD_FINAL_LIVE_CHECK_REQUIRED: ön incelemede spread bilinmiyor; "
+                "bu tek başına blok değildir, final broker yürütme kapısında doğrulanmalıdır."
+            )
 
     dominant = _number(context.get("trend_dominant_weight"))
     opposing = _number(context.get("trend_opposing_weight"))

@@ -856,6 +856,25 @@ def assess_trend_path_directions(
                 opposing_weight, "SCALP_M5_M15_HIERARCHY",
             )
 
+    if os.getenv("SCALP_H1_M15_PRIMARY_TREND_ENABLED", "true").lower() == "true":
+        scalp_h1_m15_max_opposing = _env_int(
+            "SCALP_H1_M15_MAX_OPPOSING_WEIGHT", 50, 0, 100,
+        )
+        scalp_h1_m15_min_dominant = _env_int(
+            "SCALP_H1_M15_MIN_DOMINANT_WEIGHT", 25, 0, 100,
+        )
+        if (
+            normalized[Timeframe.H1] == direction
+            and normalized[Timeframe.M15] == direction
+            and normalized[Timeframe.M5] in {direction, TrendDirection.NEUTRAL}
+            and dominant_weight >= scalp_h1_m15_min_dominant
+            and opposing_weight <= scalp_h1_m15_max_opposing
+        ):
+            return TrendPathAssessment(
+                TrendPath.PULLBACK_CONTINUATION, alignment_score, dominant_weight,
+                opposing_weight, "SCALP_H1_M15_PRIMARY_HIERARCHY",
+            )
+
     if os.getenv("INTRADAY_TREND_HIERARCHY_ENABLED", "true").lower() == "true":
         intraday_max_opposing = _env_int(
             "INTRADAY_TREND_MAX_OPPOSING_WEIGHT", 50, 0, 100,

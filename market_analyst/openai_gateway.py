@@ -59,7 +59,7 @@ class OpenAIGateway:
         self.max_calls_per_scan = max(3, _limit("OPENAI_MAX_CALLS_PER_SCAN", 3))
         self.stage_limits = {
             OpenAIStage.NEWS_AI: max(1, _limit("NEWS_AI_MAX_CALLS_PER_SCAN", 1)),
-            OpenAIStage.TRADE_AI: _limit("TRADE_AI_MAX_CALLS_PER_SCAN", 1),
+            OpenAIStage.TRADE_AI: _limit("TRADE_AI_MAX_CALLS_PER_SCAN", 5),
             OpenAIStage.WEB_RESEARCH: _limit("WEB_RESEARCH_MAX_CALLS_PER_SCAN", 1),
             OpenAIStage.LEGACY: _limit("LEGACY_MAX_CALLS_PER_SCAN", 1),
         }

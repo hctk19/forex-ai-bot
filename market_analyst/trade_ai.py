@@ -303,6 +303,18 @@ def trade_review_snapshot(analysis: MarketAnalysis) -> dict[str, object]:
     compact_context["economic_calendar_events"] = list(compact_context.get("economic_calendar_events") or ())[:4]
     compact_context["macro_observations"] = list(compact_context.get("macro_observations") or ())[:4]
     compact_context["news_macro_narrative"] = _bounded(compact_context.get("news_macro_narrative"), 600)
+    validation_rr = 0.0
+    try:
+        validation_rr = float(validation.tp_rr_values[0]) if validation.tp_rr_values else 0.0
+    except (TypeError, ValueError, IndexError):
+        validation_rr = 0.0
+    strong_confirmation_lane = bool(
+        analysis.setup_quality in {SetupQuality.A, SetupQuality.A_PLUS}
+        and str(context.get("confirmation_tier", "")) == "STRONG_CONFIRMATION"
+        and str(context.get("trend_path", "")) in {"STRICT", "PULLBACK_CONTINUATION"}
+        and context.get("price_action_contradiction") is not True
+        and validation_rr + 1e-9 >= float(validation.minimum_rr)
+    )
     return {
         "symbol": analysis.asset,
         "candidate_created_at": analysis.created_at.isoformat(),
@@ -334,6 +346,7 @@ def trade_review_snapshot(analysis: MarketAnalysis) -> dict[str, object]:
         "reasons_against": [asdict(item) for item in analysis.reasons_against[:4]],
         "data_quality_notes": [_bounded(item, 240) for item in analysis.data_quality_notes[:4]],
         "web_research": asdict(analysis.web_research) if analysis.web_research else None,
+        "review_scope": "MACRO_EXECUTION_ONLY" if strong_confirmation_lane else "HOLISTIC_LAST_MILE",
         "execution_contract": {
             "live_bid_ask_and_spread_checked_after_ai": True,
             "missing_pre_review_bid_ask_is_not_a_rejection_reason": True,
@@ -356,6 +369,11 @@ def build_trade_review_prompt(snapshot: Mapping[str, object]) -> str:
         "değiştirme veya yeni fiyat seviyesi uydurma; yön oluşturma ya da tersine çevirme. Verilen "
         "entry/SL/TP seviyelerini bir trader gibi yorumla: ne zaman girileceğini, hangi mevcut hedefe "
         "kadar tutulacağını, ne zaman beklenmesi veya çıkılması gerektiğini açıkça anlat.\n\n"
+        "Eğer candidate JSON içindeki review_scope=MACRO_EXECUTION_ONLY ise deterministik teknik kararlar "
+        "(trend, yapı, stop, target, minimum RR ve price-action pass) zaten kabul edilmiştir. Bu durumda "
+        "teknik göstergeleri yeniden veto üretmek için kullanma; yalnız veri/tazelik, gerçek event-haber-makro, "
+        "korelasyon, seans/likidite ve yürütme riski materyal veto oluşturabilir. technical_assessment, "
+        "structure_assessment ve level_assessment alanlarını verilen deterministik sonucu özetlemek için doldur.\n\n"
         "Karar sözleşmesi üç durumdur: "
         "(A) APPROVE + timing=ENTER_NOW = APPROVE_NOW; "
         "(B) NO_OPINION + timing=WAIT_RETEST = geçici WAIT_RETEST; "
@@ -477,10 +495,9 @@ def calibrate_trade_review(analysis: MarketAnalysis, review: TradeAIReview) -> T
         )
 
     strong_setup = bool(
-        analysis.setup_quality == SetupQuality.A_PLUS
+        analysis.setup_quality in {SetupQuality.A, SetupQuality.A_PLUS}
         and str(context.get("confirmation_tier", "")) == "STRONG_CONFIRMATION"
-        and str(context.get("trend_path", "")) == "STRICT"
-        and _safe_int(context.get("trend_opposing_weight"), 999) == 0
+        and str(context.get("trend_path", "")) in {"STRICT", "PULLBACK_CONTINUATION"}
         and context.get("price_action_contradiction") is not True
         and str(context.get("regime_gate_actual", "")) not in {"manipulation", "unknown", "news_driven"}
         and actual_rr + 1e-9 >= minimum_rr
@@ -490,6 +507,27 @@ def calibrate_trade_review(analysis: MarketAnalysis, review: TradeAIReview) -> T
     except ValueError:
         reconcile_conf = 72
     reconcile_conf = max(60, min(95, reconcile_conf))
+
+    # In the strong-confirmation lane, deterministic technical safety already passed.
+    # A model-side technical preference cannot become a second hard gate. Real
+    # macro/event/data/session/correlation/level/risk vetoes remain sacred.
+    if (
+        review.verdict == TradeAIVerdict.REJECT
+        and strong_setup
+        and not material_veto
+        and timing == "ENTER_NOW"
+        and balance in {"SUPPORTS", "MIXED"}
+    ):
+        LOG.warning(
+            "AI_STRONG_CONFIRMATION_TECHNICAL_VETO_SUPPRESSED | symbol=%s | "
+            "quality=%s | confidence=%s | rr=%.2f",
+            analysis.asset, analysis.setup_quality.value, review.confidence, actual_rr,
+        )
+        return replace(
+            review, verdict=TradeAIVerdict.APPROVE, timing="ENTER_NOW",
+            summary=f"APPROVE_NOW_STRONG_CONFIRMATION: {review.summary}",
+            decision_reason=f"MACRO_EXECUTION_ONLY_RECONCILIATION: {review.decision_reason}",
+        )
 
     # Only repair an internally contradictory verdict: the model says ENTER_NOW,
     # all structured safety fields are acceptable, evidence is SUPPORTS/MIXED, yet
