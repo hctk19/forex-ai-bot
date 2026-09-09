@@ -323,7 +323,7 @@ def test_estimated_stage_reserve_blocks_before_http_and_is_not_real_usage(tmp_pa
     with closing(sqlite3.connect(gateway.database_path)) as connection, connection:
         connection.execute(
             "INSERT INTO openai_request_budget VALUES(?,?,?,?)",
-            (date.today().isoformat(), 0, 81, 0),
+            (gateway._budget_day().isoformat(), 0, 81, 0),
         )
     gateway.begin_scan("instance", 1)
     client = SimpleNamespace(responses=SimpleNamespace(create=Mock()))

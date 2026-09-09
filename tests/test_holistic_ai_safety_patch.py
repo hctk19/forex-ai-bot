@@ -56,7 +56,7 @@ def test_contextual_safety_flags_reach_required_ai_but_hard_math_does_not():
     assert not tight_stop.passed
     assert "STOP_TOO_TIGHT" in _codes(tight_stop.hard_blockers)
 
-    below_floor = assess_signal_safety(_analysis(confidence=54))
+    below_floor = assess_signal_safety(_analysis(confidence=49))
     assert not below_floor.passed
     assert "CONFIDENCE_HARD_FLOOR" in _codes(below_floor.hard_blockers)
 

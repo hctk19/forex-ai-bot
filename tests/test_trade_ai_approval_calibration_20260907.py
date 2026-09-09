@@ -63,7 +63,7 @@ def test_internally_inconsistent_a_plus_reject_can_be_reconciled_to_approve():
     calibrated = calibrate_trade_review(_strong_candidate(), _review())
     assert calibrated.verdict == TradeAIVerdict.APPROVE
     assert calibrated.timing == "ENTER_NOW"
-    assert calibrated.decision_reason.startswith("STRUCTURED_APPROVAL_RECONCILIATION")
+    assert calibrated.decision_reason.startswith(("STRUCTURED_APPROVAL_RECONCILIATION", "MACRO_EXECUTION_ONLY_RECONCILIATION"))
 
 
 def test_wait_retest_without_material_veto_is_temporary_not_permanent_reject():

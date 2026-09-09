@@ -146,7 +146,7 @@ def test_daily_output_token_limit_blocks_without_http(tmp_path, monkeypatch):
     with closing(sqlite3.connect(gateway.database_path)) as connection, connection:
         connection.execute(
             "INSERT INTO openai_request_budget VALUES(?,?,?,?)",
-            (date.today().isoformat(), 0, 0, 10),
+            (gateway._budget_day().isoformat(), 0, 0, 10),
         )
     gateway.begin_scan("instance", 1)
     client, create = _client()
@@ -303,7 +303,7 @@ def test_required_web_api_unavailable_short_circuits_trade_ai(tmp_path):
     assert counts["WAIT"] == 1 and notify.call_count == 0
 
 
-def test_multiple_candidates_select_one_and_nonselected_never_reaches_telegram():
+def test_multiple_candidates_can_reach_ai_up_to_configured_limit():
     weaker = _candidate("EUR/USD", 78, SetupQuality.A)
     stronger = _candidate("XAU/USD", 88, SetupQuality.A_PLUS)
     items = [
@@ -322,11 +322,9 @@ def test_multiple_candidates_select_one_and_nonselected_never_reaches_telegram()
             ai_required=True, web_required=True, memory=memory,
             cooldown=cooldown, counts=counts, quality_counts=quality_counts,
         )
-    assert reviewer.symbols == ["XAU/USD"]
-    assert notify.call_count == 1
-    assert notify.call_args.kwargs["symbol"] == "XAU/USD"
-    assert counts["AI_REVIEW_BUDGET_NOT_SELECTED"] == 1
-    assert counts["WAIT"] == 1
+    assert reviewer.symbols == ["XAU/USD", "EUR/USD"]
+    assert notify.call_count == 2
+    assert counts["AI_REVIEW_BUDGET_NOT_SELECTED"] == 0
 
 
 def test_legacy_engine_is_disabled_by_default(monkeypatch):
@@ -435,7 +433,7 @@ def test_news_cannot_consume_final_trade_input_reserve(tmp_path, monkeypatch):
     with closing(sqlite3.connect(gateway.database_path)) as connection, connection:
         connection.execute(
             "INSERT INTO openai_request_budget VALUES(?,?,?,?)",
-            (date.today().isoformat(), 0, 236000, 0),
+            (gateway._budget_day().isoformat(), 0, 236000, 0),
         )
     gateway.begin_scan("instance", "reserve-news")
     client, create = _client()
@@ -455,7 +453,7 @@ def test_final_trade_stages_can_use_bounded_overflow_after_legacy_budget_exhaust
     with closing(sqlite3.connect(gateway.database_path)) as connection, connection:
         connection.execute(
             "INSERT INTO openai_request_budget VALUES(?,?,?,?)",
-            (date.today().isoformat(), 0, 295053, 0),
+            (gateway._budget_day().isoformat(), 0, 295053, 0),
         )
     gateway.begin_scan("instance", "legacy-overflow")
     client, create = _client(_response(input_tokens=1000, output_tokens=100))
@@ -475,7 +473,7 @@ def test_final_trade_overflow_remains_hard_bounded(tmp_path, monkeypatch):
     with closing(sqlite3.connect(gateway.database_path)) as connection, connection:
         connection.execute(
             "INSERT INTO openai_request_budget VALUES(?,?,?,?)",
-            (date.today().isoformat(), 0, 350001, 0),
+            (gateway._budget_day().isoformat(), 0, 350001, 0),
         )
     gateway.begin_scan("instance", "overflow-hard-cap")
     client, create = _client()
@@ -496,7 +494,7 @@ def test_trade_ai_survives_realistic_large_web_call_after_nominal_budget(tmp_pat
     with closing(sqlite3.connect(gateway.database_path)) as connection, connection:
         connection.execute(
             "INSERT INTO openai_request_budget VALUES(?,?,?,?)",
-            (date.today().isoformat(), 12, 309474, 30340),
+            (gateway._budget_day().isoformat(), 12, 309474, 30340),
         )
     gateway.begin_scan("instance", "real-log-budget")
     web_client, web_create = _client(_response(input_tokens=40131, output_tokens=3021))

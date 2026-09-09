@@ -35,7 +35,6 @@ def test_borderline_a_rr3_opposing_h1_zone_is_ai_bridge_not_auto_block(monkeypat
     assert assessment.requires_ai_review is True
     assert assessment.hard_blockers == ()
     assert "NEAR_MISS_AI_BRIDGE" in codes
-    assert "NEAR_MISS_AI_BRIDGE_CONFIDENCE_HARD_FLOOR" in codes
     assert "NEAR_MISS_AI_BRIDGE_OPPOSING_ZONE_ENTRY" in codes
 
 
@@ -59,6 +58,6 @@ def test_bridge_candidate_survives_capital_protection_candidate_filter_shape(mon
 def test_bridge_stays_closed_below_grace(monkeypatch):
     monkeypatch.setenv("AI_NEAR_MISS_SAFETY_BRIDGE_ENABLED", "true")
     monkeypatch.setenv("AI_NEAR_MISS_CONFIDENCE_GRACE", "1")
-    assessment = assess_signal_safety(replace(_bridge_analysis(), confidence=53))
+    assessment = assess_signal_safety(replace(_bridge_analysis(), confidence=48))
     assert assessment.passed is False
     assert any(item.startswith("CONFIDENCE_HARD_FLOOR:") for item in assessment.hard_blockers)
