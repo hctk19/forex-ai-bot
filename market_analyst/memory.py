@@ -593,6 +593,76 @@ class AnalysisMemory:
             "outside_closes": row[5], "expires_at": row[6],
         } for row in confirmed)
 
+    def upsert_chase_pullback_watch(
+        self, *, symbol: str, direction: str, confidence: int,
+        reference_price: float, trigger_price: float, setup_atr: float,
+        now: datetime, ttl_minutes: int = 180,
+    ) -> None:
+        """Persist a strong CHASE setup until a closed-M5 pullback is reached."""
+        expires_at = now + timedelta(minutes=max(15, ttl_minutes))
+        with closing(sqlite3.connect(self.database_path)) as connection, connection:
+            connection.execute(
+                """INSERT INTO chase_pullback_watches
+                (symbol,direction,created_at,updated_at,expires_at,confidence,
+                reference_price,trigger_price,setup_atr,status,last_candle_at,last_price)
+                VALUES(?,?,?,?,?,?,?,?,?,'WATCHING',NULL,?)
+                ON CONFLICT(symbol,direction) DO UPDATE SET
+                updated_at=excluded.updated_at,expires_at=excluded.expires_at,
+                confidence=MAX(chase_pullback_watches.confidence,excluded.confidence),
+                reference_price=CASE WHEN chase_pullback_watches.status='WATCHING'
+                    THEN chase_pullback_watches.reference_price ELSE excluded.reference_price END,
+                trigger_price=CASE WHEN chase_pullback_watches.status='WATCHING'
+                    THEN chase_pullback_watches.trigger_price ELSE excluded.trigger_price END,
+                setup_atr=CASE WHEN chase_pullback_watches.status='WATCHING'
+                    THEN chase_pullback_watches.setup_atr ELSE excluded.setup_atr END,
+                status=CASE WHEN chase_pullback_watches.status='TRIGGERED'
+                    THEN 'TRIGGERED' ELSE 'WATCHING' END,
+                last_price=excluded.last_price""",
+                (symbol, direction, now.isoformat(), now.isoformat(), expires_at.isoformat(),
+                 int(confidence), float(reference_price), float(trigger_price),
+                 float(setup_atr), float(reference_price)),
+            )
+
+    def observe_chase_pullback_watches(
+        self, symbol: str, *, candle_at: datetime, high: float, low: float,
+        close: float, now: datetime,
+    ) -> tuple[dict[str, object], ...]:
+        """Return a watch once when the configured pullback was actually touched."""
+        with closing(sqlite3.connect(self.database_path)) as connection, connection:
+            connection.execute(
+                "UPDATE chase_pullback_watches SET status='EXPIRED',updated_at=? "
+                "WHERE status='WATCHING' AND expires_at<?",
+                (now.isoformat(), now.isoformat()),
+            )
+            rows = connection.execute(
+                """SELECT direction,trigger_price,last_candle_at,confidence,reference_price,setup_atr
+                FROM chase_pullback_watches WHERE symbol=? AND status='WATCHING' AND expires_at>=?""",
+                (symbol, now.isoformat()),
+            ).fetchall()
+            ready = []
+            for direction, trigger, last_candle_at, confidence, reference, setup_atr in rows:
+                if last_candle_at == candle_at.isoformat():
+                    continue
+                touched = low <= trigger if direction == 'BUY' else high >= trigger
+                connection.execute(
+                    "UPDATE chase_pullback_watches SET last_candle_at=?,last_price=?,updated_at=? "
+                    "WHERE symbol=? AND direction=?",
+                    (candle_at.isoformat(), close, now.isoformat(), symbol, direction),
+                )
+                if not touched:
+                    continue
+                connection.execute(
+                    "UPDATE chase_pullback_watches SET status='TRIGGERED',updated_at=?,last_price=? "
+                    "WHERE symbol=? AND direction=?",
+                    (now.isoformat(), close, symbol, direction),
+                )
+                ready.append({
+                    'direction': direction, 'trigger_price': trigger,
+                    'confidence': confidence, 'reference_price': reference,
+                    'setup_atr': setup_atr,
+                })
+        return tuple(ready)
+
     def upsert_rr_retest_watch(
         self, *, symbol: str, direction: str, confidence: int,
         current_rr: float, minimum_rr: float, reference_price: float,
@@ -1171,6 +1241,18 @@ class AnalysisMemory:
             connection.execute(
                 "CREATE INDEX IF NOT EXISTS setup_watches_status_expires "
                 "ON setup_watches(status,expires_at)"
+            )
+            connection.execute(
+                """CREATE TABLE IF NOT EXISTS chase_pullback_watches (
+                symbol TEXT NOT NULL,direction TEXT NOT NULL,created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,expires_at TEXT NOT NULL,confidence INTEGER NOT NULL,
+                reference_price REAL NOT NULL,trigger_price REAL NOT NULL,setup_atr REAL NOT NULL,
+                status TEXT NOT NULL,last_candle_at TEXT,last_price REAL,
+                PRIMARY KEY(symbol,direction))"""
+            )
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS chase_pullback_watches_status_expires "
+                "ON chase_pullback_watches(status,expires_at)"
             )
             connection.execute(
                 """CREATE TABLE IF NOT EXISTS rr_retest_watches (

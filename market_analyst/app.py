@@ -391,6 +391,9 @@ def _scan_once_impl(
             _observe_rr_retest_watches(
                 memory, profile.symbol, snapshot, now,
             )
+            _observe_chase_pullback_watches(
+                memory, profile.symbol, snapshot, now,
+            )
             confirmed_target_breakouts = _observe_target_breakout_watches(
                 memory, profile.symbol, snapshot, now,
             )
@@ -554,6 +557,10 @@ def _scan_once_impl(
                 ):
                     counts["SETUP_WATCH"] += 1
                 if _register_target_breakout_watch(
+                    memory, analysis, raw_direction, diagnostic, execution, now,
+                ):
+                    counts["SETUP_WATCH"] += 1
+                if _register_chase_pullback_watch(
                     memory, analysis, raw_direction, diagnostic, execution, now,
                 ):
                     counts["SETUP_WATCH"] += 1
@@ -3186,6 +3193,96 @@ def _observe_setup_watches(memory, symbol, snapshot, now: datetime):
         )
     return confirmed
 
+
+
+_CHASE_PULLBACK_MARKETS = frozenset({
+    "XAU/USD", "XAG/USD", "WTI", "BRENT", "NATGAS",
+    "NAS100", "US30", "SPX500", "GER40", "UK100", "FRA40", "EU50",
+    "JPN225", "HK50", "AUS200",
+})
+
+def _register_chase_pullback_watch(
+    memory, analysis, raw_direction, diagnostic, execution, now: datetime,
+) -> bool:
+    """Persist only exceptionally strong CHASE setups for a safer pullback.
+
+    This never converts CHASE into a signal.  A later closed M5 candle must retrace
+    by the configured ATR distance, after which the ordinary full pipeline runs
+    again with fresh trend/structure/RR/AI/live-execution checks.
+    """
+    if os.getenv("CHASE_PULLBACK_WATCH_ENABLED", "true").lower() != "true":
+        return False
+    if analysis.asset not in _CHASE_PULLBACK_MARKETS:
+        return False
+    if raw_direction not in {"BUY", "SELL"}:
+        return False
+    if diagnostic.get("blocked_at") != "CHASE_GATE":
+        return False
+    if getattr(execution, "market_open", None) is not True:
+        return False
+    context = analysis.review_context if isinstance(analysis.review_context, dict) else {}
+    if context.get("trend_path") != "STRICT":
+        return False
+    if context.get("confirmation_tier") != "STRONG_CONFIRMATION":
+        return False
+    if bool(context.get("price_action_contradiction")):
+        return False
+    try:
+        opposing = int(context.get("trend_opposing_weight", 100))
+        max_opposing = int(os.getenv("CHASE_PULLBACK_MAX_OPPOSING_WEIGHT", "5"))
+        min_confidence = int(os.getenv("CHASE_PULLBACK_MIN_CONFIDENCE", "68"))
+        technical = context.get("technical", {})
+        setup_atr = float(technical.get("setup_atr") or technical.get("atr") or 0.0)
+        latest = context.get("latest_closed_candles", {}).get("5m", {})
+        reference = float(latest.get("close"))
+        trigger_atr = float(os.getenv("CHASE_PULLBACK_TRIGGER_ATR", "0.35"))
+    except (TypeError, ValueError, AttributeError):
+        return False
+    if analysis.confidence < max(0, min(100, min_confidence)):
+        return False
+    if opposing > max(0, max_opposing) or setup_atr <= 0 or reference <= 0:
+        return False
+    trigger_atr = max(0.20, min(1.25, trigger_atr))
+    side = 1.0 if raw_direction == "BUY" else -1.0
+    trigger_price = reference - side * setup_atr * trigger_atr
+    ttl = max(15, int(os.getenv("CHASE_PULLBACK_WATCH_TTL_MINUTES", "180")))
+    memory.upsert_chase_pullback_watch(
+        symbol=analysis.asset, direction=raw_direction, confidence=analysis.confidence,
+        reference_price=reference, trigger_price=trigger_price, setup_atr=setup_atr,
+        now=now, ttl_minutes=ttl,
+    )
+    LOG.info(
+        "CHASE_PULLBACK_WATCH_REGISTERED | symbol=%s | direction=%s | "
+        "confidence=%s | reference=%s | trigger=%s | trigger_atr=%.2f | "
+        "opposing_weight=%s | ttl_minutes=%s | action=WAIT_FOR_PULLBACK",
+        analysis.asset, raw_direction, analysis.confidence, reference, trigger_price,
+        trigger_atr, opposing, ttl,
+    )
+    return True
+
+
+def _observe_chase_pullback_watches(memory, symbol, snapshot, now: datetime):
+    if os.getenv("CHASE_PULLBACK_WATCH_ENABLED", "true").lower() != "true":
+        return ()
+    try:
+        candle = snapshot.get(Timeframe.M5).latest
+        ready = memory.observe_chase_pullback_watches(
+            symbol, candle_at=candle.timestamp, high=candle.high, low=candle.low,
+            close=candle.close, now=now,
+        )
+    except Exception as exc:
+        LOG.warning(
+            "CHASE_PULLBACK_WATCH_RECHECK | symbol=%s | result=UNAVAILABLE | error=%s",
+            symbol, type(exc).__name__,
+        )
+        return ()
+    if ready:
+        LOG.info(
+            "CHASE_PULLBACK_WATCH_RECHECK | symbol=%s | result=PULLBACK_REACHED | "
+            "count=%s | directions=%s | action=FULL_PIPELINE_RECHECK",
+            symbol, len(ready), ",".join(str(item.get("direction")) for item in ready),
+        )
+    return ready
 
 def _register_rr_retest_watch(
     memory, analysis, raw_direction, diagnostic, execution, now: datetime,
