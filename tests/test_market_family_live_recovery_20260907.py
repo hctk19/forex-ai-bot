@@ -229,7 +229,7 @@ def test_web_and_trade_defaults_leave_headroom_for_strict_json_schema():
     web = Path("market_analyst/web_research.py").read_text()
     trade = Path("market_analyst/trade_ai.py").read_text()
     assert '"OPENAI_WEB_MAX_OUTPUT_TOKENS_PER_CALL", "4500"' in web
-    assert '"OPENAI_TRADE_MAX_OUTPUT_TOKENS_PER_CALL", "2500"' in trade
+    assert '"OPENAI_TRADE_MAX_OUTPUT_TOKENS_PER_CALL", "1600"' in trade
 
 
 def test_index_snapshot_allows_h4_context_outage_when_execution_and_daily_context_are_real(monkeypatch):
