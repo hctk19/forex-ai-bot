@@ -93,7 +93,7 @@ class OpenAITradeReviewer:
                 request_kwargs={
                     "model": self.model,
                     "max_output_tokens": max(700, int(os.getenv(
-                        "OPENAI_TRADE_MAX_OUTPUT_TOKENS_PER_CALL", "2500",
+                        "OPENAI_TRADE_MAX_OUTPUT_TOKENS_PER_CALL", "1600",
                     ))),
                     "input": build_trade_review_prompt(snapshot),
                     "store": False,
@@ -114,12 +114,21 @@ class OpenAITradeReviewer:
             if response is None and api_called:
                 self._metrics["openai_calls"] += 1
                 self._usage.record(None)
-            if not isinstance(exc, OpenAIBudgetBlocked):
+            if isinstance(exc, OpenAIBudgetBlocked):
+                LOG.info(
+                    "AI_TRADE_REVIEW_BUDGET_BLOCKED | stage=%s | reason=%s",
+                    exc.stage.value, exc.reason,
+                )
+                review = self._unavailable(
+                    f"AI_REVIEW_BUDGET_BLOCKED: OpenAI bütçe kapısı {exc.reason} nedeniyle "
+                    "bu adayı bu taramada incelemedi."
+                )
+            else:
                 LOG.warning(
                     "AI_TRADE_REVIEW_ERROR | error_type=%s | model=%s",
                     type(exc).__name__, self.model,
                 )
-            review = self._unavailable("OpenAI servisine ulaşılamadığı için AI son kontrolü tamamlanamadı.")
+                review = self._unavailable("OpenAI servisine ulaşılamadığı için AI son kontrolü tamamlanamadı.")
         self._count(review)
         return TradeReviewResult(
             review, False,
@@ -295,14 +304,13 @@ def trade_review_snapshot(analysis: MarketAnalysis) -> dict[str, object]:
             "market_structure", "price_action", "volatility",
             "news_macro_narrative", "economic_calendar_events",
             "macro_observations", "correlation_evidence", "session",
-            "closed_candle_timeframes",
-            "signal_safety", "data_integrity",
+            "closed_candle_timeframes", "signal_safety", "data_integrity",
         )
         if key in context
     }
-    compact_context["economic_calendar_events"] = list(compact_context.get("economic_calendar_events") or ())[:4]
-    compact_context["macro_observations"] = list(compact_context.get("macro_observations") or ())[:4]
-    compact_context["news_macro_narrative"] = _bounded(compact_context.get("news_macro_narrative"), 600)
+    compact_context["economic_calendar_events"] = list(compact_context.get("economic_calendar_events") or ())[:3]
+    compact_context["macro_observations"] = list(compact_context.get("macro_observations") or ())[:3]
+    compact_context["news_macro_narrative"] = _bounded(compact_context.get("news_macro_narrative"), 420)
     validation_rr = 0.0
     try:
         validation_rr = float(validation.tp_rr_values[0]) if validation.tp_rr_values else 0.0
@@ -315,6 +323,16 @@ def trade_review_snapshot(analysis: MarketAnalysis) -> dict[str, object]:
         and context.get("price_action_contradiction") is not True
         and validation_rr + 1e-9 >= float(validation.minimum_rr)
     )
+    if strong_confirmation_lane:
+        # Technical safety has already passed. Do not spend thousands of tokens
+        # resending the full indicator/structure tree to a macro/execution-only reviewer.
+        allowed = {
+            "asset_class", "reference_price", "reference_price_source",
+            "news_macro_narrative", "economic_calendar_events", "macro_observations",
+            "correlation_evidence", "session", "signal_safety", "data_integrity",
+        }
+        compact_context = {k: v for k, v in compact_context.items() if k in allowed}
+    compact_context = _compact_review_value(compact_context)
     return {
         "symbol": analysis.asset,
         "candidate_created_at": analysis.created_at.isoformat(),
@@ -342,9 +360,9 @@ def trade_review_snapshot(analysis: MarketAnalysis) -> dict[str, object]:
             "notes": list(validation.notes)[:4],
         },
         "evidence": compact_context,
-        "reasons_for": [asdict(item) for item in analysis.reasons_for[:4]],
-        "reasons_against": [asdict(item) for item in analysis.reasons_against[:4]],
-        "data_quality_notes": [_bounded(item, 240) for item in analysis.data_quality_notes[:4]],
+        "reasons_for": [_compact_review_value(asdict(item)) for item in analysis.reasons_for[:3]],
+        "reasons_against": [_compact_review_value(asdict(item)) for item in analysis.reasons_against[:3]],
+        "data_quality_notes": [_bounded(item, 180) for item in analysis.data_quality_notes[:3]],
         "web_research": asdict(analysis.web_research) if analysis.web_research else None,
         "review_scope": "MACRO_EXECUTION_ONLY" if strong_confirmation_lane else "HOLISTIC_LAST_MILE",
         "execution_contract": {
@@ -357,71 +375,50 @@ def trade_review_snapshot(analysis: MarketAnalysis) -> dict[str, object]:
 
 
 def build_trade_review_prompt(snapshot: Mapping[str, object]) -> str:
+    scope = str(snapshot.get("review_scope", "HOLISTIC_LAST_MILE"))
     return (
-        "Respond in Turkish. Never invent news, prices, indicators or events. "
-        "Do not invent or infer unnamed support/resistance levels. "
-        "Türkçe yanıt ver ve kısa, profesyonel işlem dili kullan. Sen deterministik filtrelerden "
-        "geçmiş A/A+ bir scalp/intraday adayının SON işlem değerlendiricisisin. Görevin kusursuz "
-        "setup aramak değildir; verilen adayın şu anda işlem yapılabilir yeterli bir edge taşıyıp "
-        "taşımadığını ayırmaktır. Deterministik hard güvenlik kapılarını yeniden icat etme veya "
-        "normal piyasa kusurlarını ikinci kez hard veto yapma. Yalnızca sağlanan kanıtı kullan; "
-        "haber, fiyat, gösterge, destek/direnç veya olay uydurma. Entry, SL ve TP seviyelerini "
-        "değiştirme veya yeni fiyat seviyesi uydurma; yön oluşturma ya da tersine çevirme. Verilen "
-        "entry/SL/TP seviyelerini bir trader gibi yorumla: ne zaman girileceğini, hangi mevcut hedefe "
-        "kadar tutulacağını, ne zaman beklenmesi veya çıkılması gerektiğini açıkça anlat.\n\n"
-        "Eğer candidate JSON içindeki review_scope=MACRO_EXECUTION_ONLY ise deterministik teknik kararlar "
-        "(trend, yapı, stop, target, minimum RR ve price-action pass) zaten kabul edilmiştir. Bu durumda "
-        "teknik göstergeleri yeniden veto üretmek için kullanma; yalnız veri/tazelik, gerçek event-haber-makro, "
-        "korelasyon, seans/likidite ve yürütme riski materyal veto oluşturabilir. technical_assessment, "
-        "structure_assessment ve level_assessment alanlarını verilen deterministik sonucu özetlemek için doldur.\n\n"
-        "Karar sözleşmesi üç durumdur: "
-        "(A) APPROVE + timing=ENTER_NOW = APPROVE_NOW; "
-        "(B) NO_OPINION + timing=WAIT_RETEST = geçici WAIT_RETEST; "
-        "(C) REJECT + timing=AVOID = gerçek veto. REJECT'i yalnız materyal veto olduğunda kullan. "
-        "WAIT_RETEST ile REJECT'i birbirine karıştırma.\n\n"
-        "Bu inceleme canlı broker yürütme kontrolünden ÖNCE yapılır. Bu aşamada bid/ask veya "
-        "spread bulunmaması tek başına REJECT, NO_OPINION, AVOID ya da "
-        "session_execution_acceptable=false nedeni değildir. Gerçek bid/ask, spread, fiyat yaşı, "
-        "giriş bandı ve final RR hemen sonra zorunlu deterministik IG kapısında kontrol edilir. "
-        "Elindeki kapanmış mum verisi gerçekten bayatsa veya seans/piyasa uygun değilse bunu veto et; "
-        "yalnız gelecekteki broker kontrolünün henüz yapılmamış olmasını veri hatası sayma.\n\n"
-        "Gerçek REJECT/AVOID veto örnekleri: işlem yönüne açık ve materyal M15/H1/H4 yapı çatışması; "
-        "geçersiz veya mantıksız Entry-SL-TP; minimum RR'nin fiilen sağlanmaması; ciddi veri/tazelik "
-        "sorunu; doğrudan ilgili yüksek etkili yaklaşan olay riski; güçlü ve güncel web/makro "
-        "contradiction; belirgin korelasyon çatışması; piyasa/seans yürütmesinin gerçekten uygunsuz "
-        "olması; setup'ın zaten invalid olması. Bunlardan biri varsa structured boolean alanında da "
-        "ilgili kabul edilebilirlik değerini false yap ve REJECT+AVOID ver.\n\n"
-        "Tek başına hard veto OLMAYAN olağan kusurlar: M5'in nötr olması; H1/H4 yönle uyumluyken "
-        "daha yüksek bağlamın nötr olması; doğrudan karşıt olmayan MIXED/NEUTRAL web haberi; minimum "
-        "RR sağlanıyorsa RR'nin 1.20-1.30 gibi mütevazı olması; normal bir momentum uyarısı; soft "
-        "CHASE_BOLLINGER uyarısı; safety bridge tarafından soft flag'e çevrilmiş opposing-zone yakınlığı; "
-        "mikro direnç/destek yakınlığı. Bunları toplam kanıtla tart, fakat tek başına REJECT nedeni yapma.\n\n"
-        "Özellikle quality=A+ + STRONG_CONFIRMATION + trend_path=STRICT + opposing_weight=0 + "
-        "geçerli RR + geçerli stop/target + ciddi event/web contradiction yok kombinasyonunda varsayılan "
-        "soru 'mükemmel mi?' değil 'şimdi işlem için yeterli edge var mı?' olmalıdır. Materyal veto "
-        "yoksa ve timing gerçekten uygunsa APPROVE_NOW vermekten kaçınma. A quality setup'ta da aynı "
-        "mantığı uygula fakat daha ihtiyatlı ol.\n\n"
-        "WAIT_RETEST yalnız mevcut kanıtta adı geçen gerçek bir retest/entry şartı varsa kullanılmalı. "
-        "Belirsiz 'biraz daha teyit bekle' ifadesi WAIT_RETEST için yeterli değildir. Eğer WAIT_RETEST "
-        "seçersen hangi mevcut seviye/bölge/kapalı mum koşulunun beklendiğini entry_instruction içinde "
-        "açıkça yaz; yeni fiyat seviyesi UYDURMA. Materyal veto yok ve böyle somut bir bekleme şartı da "
-        "yoksa iyi A/A+ adayı gereksiz yere WAIT'e atma.\n\n"
-        "Kararı birlikte değerlendir: (1) veri/tazelik/ölçek, (2) M5-M15-H1-H4 giriş zamanlaması ile "
-        "D1-W1 bağlamı, (3) piyasa yapısı ve invalidasyon, (4) Bollinger/RSI/MACD/ADX uzaması ve hareketin zaten fiyatlanıp fiyatlanmadığı, "
-        "(5) volatilite/likidite/seans, (6) ekonomik takvim + güncel haber/web, (7) korelasyon, "
-        "(8) Entry-SL-TP ve gerçek RR. Teknik göstergeler tek başına APPROVE nedeni değildir; aynı "
-        "şekilde tek bir zayıf gösterge veya nötr haber de tek başına REJECT nedeni değildir.\n\n"
-        "APPROVE için levels_plausible, risk_acceptable, data_quality_acceptable, "
-        "event_risk_acceptable, correlation_consistent ve session_execution_acceptable alanlarının "
-        "tamamı true olmalı. evidence_balance SUPPORTS olabilir; MIXED ise yalnız karşıt kanıt materyal "
-        "değilse ve toplam edge belirginse APPROVE düşünülebilir. CONTRADICTS/INSUFFICIENT ise APPROVE "
-        "verme. holistic_assessment alanında teknik, makro-haber, korelasyon, zamanlama ve riski tek "
-        "sonuçta birleştir. hold_instruction alanında yalnız verilen TP'lerden hangisine kadar "
-        "taşınacağını, exit_instruction alanında erken çıkış mantığını, invalidation_instruction "
-        "alanında mevcut SL/yapısal invalidasyonu, rr_assessment alanında mevcut RR'yi açıkla.\n\n"
-        "Deterministic trade candidate JSON:\n"
-        + json.dumps(snapshot, default=_json_default, ensure_ascii=False, sort_keys=True)
+        "Respond in Turkish. Never invent news, prices, indicators, events or levels. Do not invent or infer unnamed support/resistance levels. Türkçe ve kısa yanıt ver. Görevin kusursuz setup aramak değildir; bu aday deterministik A/A+ scalp/intraday filtresinden geçmiştir. "
+        "yön, entry, SL veya TP uydurma/değiştirme. Yalnız verilen kanıtı kullan. "
+        "Karar sözleşmesi: APPROVE + timing=ENTER_NOW = APPROVE_NOW; NO_OPINION + timing=WAIT_RETEST = WAIT_RETEST; REJECT + timing=AVOID = gerçek veto. Ekonomik takvim, haber/makro ve fiyatlanmış hareket riskini değerlendir. "
+        "NO_OPINION+WAIT_RETEST yalnız adı verilmiş somut retest/entry şartı varsa; "
+        "REJECT+AVOID yalnız gerçek veto varsa. Pre-review bid/ask veya spread bulunmaması tek başına veto değildir. Gerçek veto: bayat/bozuk veri, geçersiz seviye veya "
+        "RR, yüksek etkili yakın olay, güçlü güncel makro/web çatışması, ciddi korelasyon çatışması, "
+        "kapalı/uygunsuz seans ya da execution riski, setup invalidasyonu. Pre-review bid/ask veya "
+        "spread eksikliği tek başına veto değildir; final live broker gate sonra zorunlu deterministik IG kapısında çalışır. "
+        "M5'in nötr olması veya nötr haber tek başına hard veto değildir; minimum RR sağlanıyorsa RR'nin 1.20-1.30 olması da tek başına ret nedeni değildir. Her metin alanını en fazla 1 kısa cümleyle doldur; warnings en fazla 3 kısa madde olsun. "
+        "Yeni fiyat seviyesi üretme. "
+        + (
+            "review_scope=MACRO_EXECUTION_ONLY: trend/yapı/stop/target/RR/price-action teknik olarak "
+            "zaten PASS; teknik göstergelerden ikinci hard veto üretme, yalnız makro-event-korelasyon-"
+            "veri-seans-execution materyal riskini değerlendir. "
+            if scope == "MACRO_EXECUTION_ONLY" else
+            "review_scope=HOLISTIC_LAST_MILE: toplam kanıtı değerlendir fakat tek nötr/zayıf göstergeyi "
+            "tek başına hard veto yapma. M5'in nötr olması, H1/H4 uyumluyken daha yüksek bağlamın nötr olması veya nötr haber tek başına hard veto değildir. "
+        )
+        + "APPROVE için levels_plausible, risk_acceptable, data_quality_acceptable, "
+          "event_risk_acceptable, correlation_consistent ve session_execution_acceptable true olmalı. "
+          "hold/exit/invalidation/rr alanlarında yalnız mevcut planı açıkla.\nCandidate JSON:\n"
+        + json.dumps(snapshot, default=_json_default, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     )
+
+
+def _compact_review_value(value: object, *, depth: int = 0) -> object:
+    """Bound nested review evidence so one AI call cannot carry a 12k-token dump."""
+    if depth >= 4:
+        return _bounded(value, 180)
+    if isinstance(value, Mapping):
+        items = list(value.items())[:14]
+        return {
+            str(key): _compact_review_value(item, depth=depth + 1)
+            for key, item in items
+        }
+    if isinstance(value, (list, tuple)):
+        return [_compact_review_value(item, depth=depth + 1) for item in value[:6]]
+    if isinstance(value, str):
+        return _bounded(value, 260)
+    if isinstance(value, float):
+        return float(f"{value:.7g}")
+    return value
 
 
 def _safe_int(value: object, default: int) -> int:
