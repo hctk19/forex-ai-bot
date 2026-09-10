@@ -136,3 +136,11 @@ plan baştan hesaplanır. Sıradaki bölge de RR'yi engelliyorsa işlem hâlâ W
 kalır ve gerekirse yeni bölge ayrı ayrı izlenir. H4/D1/W1 bölgesi doğrudan mikro
 izleyiciye alınmaz; manipülasyon rejimi, fiyat hareketi/korelasyon çelişkisi,
 minimum RR, stop, kalite, AI ve son IG yürütme kapıları hiçbir aşamada atlanmaz.
+
+## Offline Research / Backtest V2
+
+Canlı eşikleri tahminle değiştirmek yerine `backtest_engine.py`, `research_engine.py`,
+`calibration_engine.py` ve `learning_engine.py` ile TP/SL/AMBIGUOUS/NOT_TRIGGERED
+outcome replay, expectancy, confidence calibration, asset/regime segmentasyonu ve
+threshold sweep yapılabilir. `learning_engine.py` yalnız öneri üretir; canlı ağırlıkları
+automatik değiştirmez. Ayrıntılar: `FIX_20260910_BACKTEST_V2_CALIBRATION_EXPECTANCY_RESEARCH.md`.

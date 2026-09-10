@@ -1,112 +1,57 @@
-import csv
+"""Evidence-based research recommendations for score weights.
+
+This module intentionally DOES NOT mutate live weights automatically.  It uses
+conditional expectancy lift and minimum-sample guards, producing a proposal that
+must be reviewed/approved before deployment.
+"""
+from __future__ import annotations
 import json
-import os
-
-PERFORMANCE_FILE = "performance.csv"
-OUTPUT_FILE = "ai_weights.json"
-
-
-DEFAULT_WEIGHTS = {
-    "RSI": 18,
-    "EMA": 8,
-    "MACD": 8,
-    "ATR": 10,
-    "MOMENTUM": 8,
-    "LIQUIDITY": 18,
-    "FALSE_BREAKOUT": 10,
-    "VOLATILITY": 8,
-    "SQUEEZE": 6,
-    "DISPLACEMENT": 16,
-    "PD_ZONE": 12,
-    "TREND_1H": 8,
-    "TREND_4H": 15,
-    "TREND_STRENGTH": 10
-}
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+from ai_score_engine import AI_SCORES
+from research_engine import feature_attribution, load_rows
 
 
-def initialize_weights():
+def recommend_weights(rows: Sequence[Mapping[str, Any]], *, min_samples: int = 30, max_step: int = 2) -> dict[str, Any]:
+    proposal: dict[str, dict[str, int]] = {regime: dict(weights) for regime, weights in AI_SCORES.items()}
+    evidence: list[dict[str, Any]] = []
+    all_attribution: dict[str, list[dict[str, Any]]] = {}
+    for regime, weights in proposal.items():
+        regime_rows = [r for r in rows if str(r.get("regime") or r.get("rejim") or "").upper().startswith(regime)]
+        if not regime_rows:
+            regime_rows = list(rows)
+        attribution = feature_attribution(regime_rows, min_samples=min_samples)
+        all_attribution[regime] = attribution
+        by_feature = {r["feature"].upper(): r for r in attribution}
+        for feature, old in list(weights.items()):
+            stat = by_feature.get(feature.upper())
+            if not stat or stat.get("expectancy_lift_r") is None:
+                continue
+            lift = float(stat["expectancy_lift_r"])
+            step = 0
+            if lift >= 0.20: step = max_step
+            elif lift >= 0.08: step = 1
+            elif lift <= -0.20: step = -max_step
+            elif lift <= -0.08: step = -1
+            new = max(0, min(30, int(old) + step))
+            if new != old:
+                weights[feature] = new
+                evidence.append({"regime": regime, "feature": feature, "old": old, "proposed": new,
+                                 "trades": stat["trades"], "expectancy_lift_r": lift})
+    return {"mode": "RECOMMENDATION_ONLY", "auto_apply": False, "proposed_weights": proposal,
+            "changes": evidence, "feature_attribution_by_regime": all_attribution}
 
-    if os.path.isfile(OUTPUT_FILE):
-        return
 
-    with open(OUTPUT_FILE, "w") as f:
-        json.dump(DEFAULT_WEIGHTS, f, indent=4)
-
-
-def load_weights():
-
-    initialize_weights()
-
-    with open(OUTPUT_FILE) as f:
-        return json.load(f)
-
-
-def save_weights(weights):
-
-    with open(OUTPUT_FILE, "w") as f:
-        json.dump(weights, f, indent=4)
-
-
-def train_weights():
-
-    initialize_weights()
-
-    if not os.path.isfile(PERFORMANCE_FILE):
-        return DEFAULT_WEIGHTS
-
-    with open(PERFORMANCE_FILE) as f:
-        rows = list(csv.DictReader(f))
-
-    if len(rows) < 30:
-        return load_weights()
-
-    tp = sum(1 for r in rows if r["result"] == "TP")
-    sl = sum(1 for r in rows if r["result"] == "SL")
-
-    total = tp + sl
-
-    if total == 0:
-        return load_weights()
-
-    winrate = tp / total
-
-    weights = load_weights()
-
-    if winrate >= 0.70:
-
-        factor = 1.05
-
-    elif winrate >= 0.60:
-
-        factor = 1.02
-
-    elif winrate >= 0.50:
-
-        factor = 1.00
-
+def train_weights(performance_file: str = "performance.csv", output_file: str = "ai_weights_proposal.json") -> dict[str, Any]:
+    path = Path(performance_file)
+    if not path.is_file():
+        result = {"mode": "RECOMMENDATION_ONLY", "auto_apply": False, "reason": "NO_PERFORMANCE_FILE",
+                  "proposed_weights": AI_SCORES, "changes": []}
     else:
-
-        factor = 0.97
-
-    for key in weights:
-
-        value = weights[key] * factor
-
-        value = max(4, min(25, round(value)))
-
-        weights[key] = value
-
-    save_weights(weights)
-
-    print("========== AI LEARNING ==========")
-    print(f"Trades   : {total}")
-    print(f"Win Rate : {winrate*100:.2f}%")
-    print("Yeni ağırlıklar kaydedildi.")
-    print("================================")
-
-    return weights
+        result = recommend_weights(load_rows(path))
+    Path(output_file).write_text(json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")
+    return result
 
 
 if __name__ == "__main__":
-
-    train_weights()
+    print(json.dumps(train_weights(), indent=2, ensure_ascii=False))
