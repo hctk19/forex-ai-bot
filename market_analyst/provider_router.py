@@ -1400,9 +1400,20 @@ class HybridMarketDataProvider:
         current_bucket_available = (
             latest_derived is not None and latest_derived >= expected
         )
+        # For M15 a single *current, fully completed* IG-derived bucket is
+        # sufficient to repair Yahoo's stale after-hours tail.  The older
+        # EMA/indicator history is supplied by normalized Yahoo backfill;
+        # requiring two live M15 buckets unnecessarily blocks the first
+        # 15-30 minutes after the persistent stream starts/reconnects even
+        # though the exact expected M15 candle is already reconstructable
+        # from three completed IG M5 constituents.  Keep the stricter two-
+        # bucket requirement for the delayed-boundary exception so one old
+        # bucket alone can never bless a stale series.
         minimum_recent = {
-            Timeframe.M5: 3, Timeframe.M15: 2,
-            Timeframe.H1: 1, Timeframe.H4: 1,
+            Timeframe.M5: 3,
+            Timeframe.M15: 1 if current_bucket_available else 2,
+            Timeframe.H1: 1,
+            Timeframe.H4: 1,
         }[timeframe]
         if (
             len(recent) < minimum_recent
