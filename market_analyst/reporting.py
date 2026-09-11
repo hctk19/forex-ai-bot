@@ -94,8 +94,10 @@ def _render_actionable_analysis(
     live = context.get("live_execution")
     live = live if isinstance(live, dict) else {}
     execution_mode = live.get("execution_mode")
+    delayed_stream_manual = execution_mode == "IG_DELAYED_STREAM_MANUAL_VERIFY"
     manual_m5 = execution_mode in {
         "IG_CLOSED_M5_MANUAL_VERIFY", "FX_CLOSED_M5_MANUAL_VERIFY",
+        "IG_DELAYED_STREAM_MANUAL_VERIFY",
     }
     fx_manual_m5 = execution_mode == "FX_CLOSED_M5_MANUAL_VERIFY"
     profile = get_asset_profile(analysis.asset)
@@ -126,7 +128,7 @@ def _render_actionable_analysis(
         "",
         f"Giriş: {_price(idea.entry_low, precision)} – {_price(idea.entry_high, precision)}",
         f"Referans: {_price(float(reference), precision)} | "
-        f"{'FX tamamlanmış M5 kapanışı' if fx_manual_m5 else 'IG tamamlanmış M5 kapanışı' if manual_m5 else 'IG canlı işlem fiyatı' if live else idea.reference_price_source}",
+        f"{'IG gecikmeli stream referansı' if delayed_stream_manual else 'FX tamamlanmış M5 kapanışı' if fx_manual_m5 else 'IG tamamlanmış M5 kapanışı' if manual_m5 else 'IG canlı işlem fiyatı' if live else idea.reference_price_source}",
         f"SL: {_price(idea.invalidation, precision)} | "
         f"{stop_distance / unit_size:.1f} {unit} | {stop_atr:.2f} ATR",
         "",
@@ -166,9 +168,16 @@ def _render_actionable_analysis(
                 "⚠️ IG CANLI KOTASYONU ALINAMADI"
                 if fx_manual_m5 else "⚠️ IG CANLI FİYATI GECİKMELİ"
             ),
-            "Bu referans yalnız tamamlanmış M5 kapanışıdır; canlı bid/ask veya spread teyidi değildir.",
+            (
+                "Bu referans gecikmeli IG PRICE stream orta fiyatıdır; güncel canlı bid/ask veya spread teyidi değildir."
+                if delayed_stream_manual else
+                "Bu referans yalnız tamamlanmış M5 kapanışıdır; canlı bid/ask veya spread teyidi değildir."
+            ),
             "İşlem açmadan önce IG ekranında güncel fiyatın giriş bandında olduğunu ve spreadi mutlaka doğrula.",
-            f"M5 kapanış yaşı: {float(quote_age):.1f} sn",
+            (
+                f"Gecikmeli stream referans yaşı: {float(quote_age):.1f} sn"
+                if delayed_stream_manual else f"M5 kapanış yaşı: {float(quote_age):.1f} sn"
+            ),
             "",
         ])
     elif live:

@@ -458,6 +458,42 @@ class IGStreamingManager:
                 "timestamp_source": state.timestamp_source,
             }
 
+    def delayed_manual_reference(
+        self, symbol: str, *, now: datetime | None = None,
+    ) -> Mapping[str, object] | None:
+        """Return a fresh IG delayed PRICE-stream reference for manual verification.
+
+        This deliberately does *not* pretend the delayed quote is executable/live.
+        It is only used when the REST quote endpoint is temporarily unavailable
+        after a setup has already passed deterministic + AI review.
+        """
+        now = (now or datetime.now(UTC)).astimezone(UTC)
+        try:
+            maximum_age = max(1.0, float(os.getenv(
+                "IG_DELAYED_INDEX_STREAM_MAX_AGE_SEC", "15",
+            )))
+        except ValueError:
+            maximum_age = 15.0
+        with self._lock:
+            state = self._health.get(symbol)
+            if state is None or state.last_price_at is None or state.last_mid is None:
+                return None
+            if not state.price_connected or state.delayed_price is not True:
+                return None
+            if not is_dlg_new_entry_allowed(state.dealing_flag):
+                return None
+            age = max(0.0, (now - state.last_price_at).total_seconds())
+            if age > maximum_age:
+                return None
+            return {
+                "bid": state.last_bid, "offer": state.last_offer,
+                "mid": state.last_mid, "timestamp": state.last_price_at,
+                "age_seconds": round(age, 3),
+                "dealing_flag": state.dealing_flag,
+                "delayed_price": True, "new_entry_allowed": True,
+                "timestamp_source": state.timestamp_source,
+            }
+
     def _log_reference_rejected(self, symbol: str, reason: str) -> None:
         key = (symbol, reason)
         if key in self._reference_rejection_logs:

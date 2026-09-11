@@ -1131,7 +1131,7 @@ def _finalize_pending_analyses(
                                 "CAPITAL_PROTECTION_ALLOW_DELAYED_INDEX_M5", "true",
                             ).lower() == "true"
                             and live.details.get("execution_mode")
-                            == "IG_CLOSED_M5_MANUAL_VERIFY"
+                            in {"IG_CLOSED_M5_MANUAL_VERIFY", "IG_DELAYED_STREAM_MANUAL_VERIFY"}
                         )
                         manual_reference_block = bool(
                             capital_protection

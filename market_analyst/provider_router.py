@@ -1787,6 +1787,12 @@ class HybridMarketDataProvider:
         try:
             quality = self.ig.execution_quality(snapshot, allow_http=True)
         except IGUnavailable as exc:
+            delayed_stream_manual = self._delayed_index_stream_execution_on_rest_error(
+                snapshot, exc,
+            )
+            if delayed_stream_manual is not None:
+                self._record_reference(snapshot.symbol, delayed_stream_manual)
+                return delayed_stream_manual
             fx_manual = self._fx_closed_m5_execution(snapshot)
             if fx_manual is None:
                 raise
@@ -1809,6 +1815,52 @@ class HybridMarketDataProvider:
                 quality = closed_m5
         self._record_reference(snapshot.symbol, quality)
         return quality
+
+    def _delayed_index_stream_execution_on_rest_error(
+        self, snapshot, error: Exception, *, now: datetime | None = None,
+    ):
+        """Manual-only final reference from IG delayed PRICE stream on REST outage.
+
+        The stream must still be connected, DEAL/new-entry allowed and fresh.
+        The quote remains explicitly delayed and therefore requires manual price
+        and spread verification before entry.  Only audited index assets qualify.
+        """
+        if not _environment_flag(os.getenv(
+            "IG_DELAYED_INDEX_STREAM_FALLBACK_ENABLED", "true",
+        )):
+            return None
+        if snapshot.symbol not in IG_INDEX_STREAM_SYMBOLS:
+            return None
+        stream = getattr(self.ig, "stream", None)
+        if stream is None or not hasattr(stream, "delayed_manual_reference"):
+            return None
+        ref = stream.delayed_manual_reference(snapshot.symbol, now=now)
+        if not ref:
+            return None
+        mid = ref.get("mid")
+        timestamp = ref.get("timestamp")
+        if mid is None or timestamp is None:
+            return None
+        flag = str(ref.get("dealing_flag") or "UNKNOWN")
+        LOG.warning(
+            "IG_FINAL_EXECUTION_DELAYED_STREAM_FALLBACK | symbol=%s | "
+            "result=MANUAL_VERIFY | ig_error=%s | reference=%s | "
+            "quote_age_seconds=%s | dealing_flag=%s | "
+            "manual_verification_required=true",
+            snapshot.symbol, type(error).__name__, mid,
+            ref.get("age_seconds", "unknown"), flag,
+        )
+        return ExecutionQuality(
+            70, None, True, (
+                "IG REST son kotasyonu alınamadı; gecikmeli IG PRICE stream yalnız manuel referans olarak kullanıldı. "
+                "İşlemden önce güncel fiyat ve spread IG ekranında doğrulanmalıdır.",
+            ),
+            float(mid), "IG gecikmeli PRICE stream orta fiyatı (manuel doğrulama gerekli)",
+            provider="ig_stream_delayed_manual",
+            quote_timestamp=timestamp,
+            proxy_type="ig_delayed_stream_manual_verification",
+            market_open=True, delayed_price=True, dealing_flag=flag,
+        )
 
     def _fx_closed_m5_execution(
         self, snapshot, *, now: datetime | None = None,

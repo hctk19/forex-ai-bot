@@ -391,14 +391,47 @@ def assess_live_execution(
     source = str(execution.reference_price_source or "")
     manual_m5 = execution.proxy_type == "closed_m5_manual_verification"
     fx_manual_m5 = execution.proxy_type == "fx_closed_m5_manual_verification"
-    manual_reference = manual_m5 or fx_manual_m5
+    delayed_stream_manual = execution.proxy_type == "ig_delayed_stream_manual_verification"
+    manual_reference = manual_m5 or fx_manual_m5 or delayed_stream_manual
     if (
         not fx_manual_m5
         and "ig" not in provider.casefold()
         and "ig" not in source.casefold()
     ):
         blockers.append("IG_QUOTE_REQUIRED: son fiyat IG kaynağından gelmedi.")
-    if fx_manual_m5:
+    if delayed_stream_manual:
+        if analysis.asset not in _DELAYED_INDEX_M5_FALLBACK_ASSETS:
+            blockers.append("IG_DELAYED_STREAM_SCOPE: yalnız denetlenmiş endekslerde kullanılabilir.")
+        if execution.delayed_price is not True:
+            blockers.append("IG_DELAYED_STREAM_INVALID: fallback yalnız gecikmeli IG stream için geçerlidir.")
+        if not _env_bool("IG_DELAYED_INDEX_STREAM_FALLBACK_ENABLED", True):
+            blockers.append("IG_DELAYED_STREAM_DISABLED: gecikmeli IG stream fallback kapalı.")
+        context = analysis.review_context if isinstance(analysis.review_context, dict) else {}
+        review = analysis.ai_review
+        review_verdict = (
+            str(getattr(getattr(review, "verdict", None), "value", ""))
+            if review is not None else ""
+        )
+        if review is None or not getattr(review, "available", False) or review_verdict != "APPROVE":
+            blockers.append("IG_DELAYED_STREAM_AI: zorunlu AI onayı bulunmuyor.")
+        min_ai_conf = int(_env_float("IG_DELAYED_INDEX_STREAM_MIN_AI_CONFIDENCE", 75.0))
+        ai_conf = int(getattr(review, "confidence", 0) or 0) if review is not None else 0
+        if ai_conf < min_ai_conf:
+            blockers.append(
+                f"IG_DELAYED_STREAM_AI_CONFIDENCE: AI güven %{ai_conf}; minimum %{min_ai_conf}."
+            )
+        min_signal_conf = int(_env_float("IG_DELAYED_INDEX_STREAM_MIN_SIGNAL_CONFIDENCE", 52.0))
+        if analysis.confidence < min_signal_conf:
+            blockers.append(
+                f"IG_DELAYED_STREAM_SIGNAL_CONFIDENCE: setup güven %{analysis.confidence}; minimum %{min_signal_conf}."
+            )
+        if analysis.setup_quality not in {SetupQuality.A, SetupQuality.A_PLUS}:
+            blockers.append("IG_DELAYED_STREAM_QUALITY: yalnız A/A+ endeks planı kullanılabilir.")
+        if context.get("trend_path") != "STRICT":
+            blockers.append("IG_DELAYED_STREAM_TREND: yalnız sıkı MTF trend yolu kullanılabilir.")
+        if context.get("confirmation_tier") != "STRONG_CONFIRMATION":
+            blockers.append("IG_DELAYED_STREAM_CONFIRMATION: güçlü teyit zorunludur.")
+    elif fx_manual_m5:
         if get_asset_profile(analysis.asset).asset_class != AssetClass.FOREX:
             blockers.append(
                 "FX_M5_FALLBACK_SCOPE: manuel FX M5 fallback yalnız döviz çiftlerinde kullanılabilir."
@@ -469,7 +502,9 @@ def assess_live_execution(
         quote_age = max(0.0, raw_quote_age)
         if raw_quote_age < -5.0:
             blockers.append("IG_QUOTE_TIME_INVALID: fiyat zamanı gelecekte görünüyor.")
-        if fx_manual_m5:
+        if delayed_stream_manual:
+            maximum_age = _env_float("IG_DELAYED_INDEX_STREAM_MAX_AGE_SEC", 15.0)
+        elif fx_manual_m5:
             maximum_age = _env_float("FX_MANUAL_M5_MAX_AGE_SEC", 900.0)
         elif manual_m5:
             maximum_age = _env_float(
@@ -534,7 +569,8 @@ def assess_live_execution(
         "dealing_flag": execution.dealing_flag,
         "delayed_price": execution.delayed_price,
         "execution_mode": (
-            "FX_CLOSED_M5_MANUAL_VERIFY" if fx_manual_m5
+            "IG_DELAYED_STREAM_MANUAL_VERIFY" if delayed_stream_manual
+            else "FX_CLOSED_M5_MANUAL_VERIFY" if fx_manual_m5
             else "IG_CLOSED_M5_MANUAL_VERIFY" if manual_m5
             else "IG_LIVE_BID_ASK"
         ),
