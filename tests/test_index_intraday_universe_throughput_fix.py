@@ -581,3 +581,72 @@ def test_index_h4_stitch_fails_closed_without_enough_real_ig_m5_history():
         stitched, ok = router._stitch_index_intraday_history("GER40", Timeframe.H4, native, 260)
     assert ok is False
     assert stitched == native
+
+
+def test_index_m15_stitch_accepts_single_current_completed_ig_bucket_after_reconnect():
+    """A current exact M15 bucket must not be rejected only because IG has <2 M15 buckets."""
+    now = datetime(2026, 9, 10, 23, 27, tzinfo=UTC)
+    native = _flat_candles(
+        datetime(2026, 9, 8, 3, 0, tzinfo=UTC), 260, 900, 1000.0,
+    )
+    # Simulates production after a stream reconnect: five completed M5 rows
+    # exist, enough for exactly one complete 23:00 M15 candle.  The 23:15
+    # bucket is intentionally incomplete and must not be used.
+    recent_m5 = _flat_candles(
+        datetime(2026, 9, 10, 23, 0, tzinfo=UTC), 5, 300, 1010.0,
+    )
+    twelve, yahoo, ig = Mock(), Mock(), Mock(configured=True)
+    ig.stream.dealing_status.return_value = {
+        "price_connected": True,
+        "new_entry_allowed": True,
+        "delayed_price": True,
+        "dealing_flag": "DEAL",
+    }
+    ig.candle_store.completed_candles.return_value = recent_m5
+    ig._markets = {}
+    router = HybridMarketDataProvider(twelve, yahoo, ig)
+    clock = Mock(wraps=datetime)
+    clock.now.return_value = now
+
+    with patch("market_analyst.provider_router._market_data.datetime", clock):
+        stitched, repaired = router._stitch_index_intraday_history(
+            "US30", Timeframe.M15, native, 260,
+        )
+
+    assert repaired is True
+    assert len(stitched) == 260
+    assert stitched[-1].timestamp == datetime(2026, 9, 10, 23, 0, tzinfo=UTC)
+    assert stitched[-1].close == pytest.approx(1010.0)
+    assert router._derived_series[("US30", Timeframe.M15)] == stitched
+
+
+def test_index_m15_single_old_bucket_is_not_accepted_as_delayed_boundary_repair():
+    """One derived M15 row may repair only the exact current bucket, never a stale prior bucket."""
+    now = datetime(2026, 9, 10, 23, 31, tzinfo=UTC)
+    native = _flat_candles(
+        datetime(2026, 9, 8, 3, 0, tzinfo=UTC), 260, 900, 1000.0,
+    )
+    # Only 23:00 can be completed; expected M15 is 23:15 at 23:31.
+    recent_m5 = _flat_candles(
+        datetime(2026, 9, 10, 23, 0, tzinfo=UTC), 4, 300, 1010.0,
+    )
+    twelve, yahoo, ig = Mock(), Mock(), Mock(configured=True)
+    ig.stream.dealing_status.return_value = {
+        "price_connected": True,
+        "new_entry_allowed": True,
+        "delayed_price": True,
+        "dealing_flag": "DEAL",
+    }
+    ig.candle_store.completed_candles.return_value = recent_m5
+    ig._markets = {}
+    router = HybridMarketDataProvider(twelve, yahoo, ig)
+    clock = Mock(wraps=datetime)
+    clock.now.return_value = now
+
+    with patch("market_analyst.provider_router._market_data.datetime", clock):
+        stitched, repaired = router._stitch_index_intraday_history(
+            "GER40", Timeframe.M15, native, 260,
+        )
+
+    assert repaired is False
+    assert stitched == native
