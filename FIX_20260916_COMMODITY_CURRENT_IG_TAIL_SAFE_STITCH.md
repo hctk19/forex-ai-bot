@@ -1,0 +1,9 @@
+# 16 Eylül 2026 — Emtia M5/M15 kısa IG kuyruğu güvenli birleştirme
+
+Render logunda NATGAS ve NAS100 için IG historical circuit açıkken 27/260 kapanmış M5 mumu görülüyor. 260 mum gereksinimi tek başına IG serisini reddediyor; Yahoo 260 bar sağlayabiliyor. 14:31:54 UTC taramasında IG'nin son M5 mumu 14:20, beklenen 14:25: bu örnekte IG **geride** ve yeni mantık bunu taze diye kabul **etmez**. HK50 SELL trend/RR/structure/confirmation kapılarından geçiyor; kesit final AI / canlı quote / Telegram sonucu içermediği için HK50'nin sinyal çıkmama sebebi bu dosyadan ispatlanamaz. XAU, XAG, BRENT, GER40 için kesitte adayın son blok kodu mevcut değildir.
+
+Değişiklik: NATGAS, BRENT, WTI, XAU/USD, XAG/USD'nin 5m/15m analitik tarihçesinde Yahoo serisi normal freshness politikasından geçmiş olsa bile, IG CHART kaydında yalnızca kısa bir M5 kuyruğu varsa ve **son beklenen tamamlanmış M5 mumu birebir mevcutsa**, broker DEAL ve price stream connected ise, eski Yahoo tarihçesi + yalnız doğrulanmış IG kuyruğu birleştirilebilir. Emtia sözleşme ölçekleri yalnız `infer_ig_commodity_price_scale()` allowlist'ine göre normalize edilir, tam 260 mum ve merkezi tarihçe tazeliği tekrar doğrulanır. Birleştirme yalnız seçilen tarihçeyi daha ileri taşıyorsa kullanılır. IG eksik son mumu, kapalı/EDIT piyasa, yanlış ölçek, eksik mumlar veya eksik EMA200 geçmişi otomatik PASS almaz. Bu yalnız analiz serisi iyileştirmesidir; final IG quote/spread, news, PA, trend, SL/TP ve RR ≥ 1.15 kontrolleri korunur.
+
+Log anahtarı: `COMMODITY_CURRENT_IG_TAIL_ROUTE`, sonucu ACCEPTED ya da eksik son mum için SKIPPED/MISSING_EXPECTED_COMPLETED_IG_M5.
+
+Testler: `PYTHONPATH=. pytest -q --ignore=tests/test_52_asset_budget_runtime.py` → 824 passed. Ağır 52-asset budget simülasyonu bu koşuda çalıştırılmadı. Forex 180 dakika yön-bağımsız cooldown önceki paketten korunmuştur. Bu paket, logda başka enstrümanlar için görünmeyen AI veya execution blocker'larını çözmüş olduğunu iddia etmez.
