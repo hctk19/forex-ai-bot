@@ -875,6 +875,42 @@ def assess_trend_path_directions(
                 opposing_weight, "SCALP_H1_M15_PRIMARY_HIERARCHY",
             )
 
+    # Neutral lower-timeframe bridge for the scalp lane. A neutral M5/M15 is
+    # absence of directional evidence, not an opposite signal. We therefore allow
+    # one neutral lower timeframe to reach the normal downstream structure/PA/RR/
+    # confirmation/AI gates when the other execution timeframe and H1 context agree.
+    # An actively opposite M5 or M15 is never bridged here.
+    if os.getenv("SCALP_NEUTRAL_TF_BRIDGE_ENABLED", "true").lower() == "true":
+        bridge_max_opposing = _env_int(
+            "SCALP_NEUTRAL_TF_BRIDGE_MAX_OPPOSING_WEIGHT", 25, 0, 100,
+        )
+        bridge_min_dominant = _env_int(
+            "SCALP_NEUTRAL_TF_BRIDGE_MIN_DOMINANT_WEIGHT", 20, 0, 100,
+        )
+        m5 = normalized[Timeframe.M5]
+        m15 = normalized[Timeframe.M15]
+        h1 = normalized[Timeframe.H1]
+        h4 = normalized[Timeframe.H4]
+        lower_tf_bridge = (
+            (m15 == direction and m5 == TrendDirection.NEUTRAL
+             and h1 in {direction, TrendDirection.NEUTRAL}
+             and h4 in {direction, TrendDirection.NEUTRAL}
+             and direction in {h1, h4})
+            or
+            (m5 == direction and m15 == TrendDirection.NEUTRAL
+             and h1 == direction
+             and h4 in {direction, TrendDirection.NEUTRAL})
+        )
+        if (
+            lower_tf_bridge
+            and dominant_weight >= bridge_min_dominant
+            and opposing_weight <= bridge_max_opposing
+        ):
+            return TrendPathAssessment(
+                TrendPath.PULLBACK_CONTINUATION, alignment_score, dominant_weight,
+                opposing_weight, "SCALP_NEUTRAL_TF_BRIDGE",
+            )
+
     if os.getenv("INTRADAY_TREND_HIERARCHY_ENABLED", "true").lower() == "true":
         intraday_max_opposing = _env_int(
             "INTRADAY_TREND_MAX_OPPOSING_WEIGHT", 50, 0, 100,

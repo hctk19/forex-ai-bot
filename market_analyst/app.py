@@ -309,7 +309,7 @@ def _scan_once_impl(
     _log_persistence_status(memory, database_path)
     openai_gateway = OpenAIGateway(database_path)
     openai_gateway.begin_scan(_instance_id, _scan_id)
-    cooldown = PersistentCooldown(database_path, int(os.getenv("SYMBOL_SIGNAL_COOLDOWN_MINUTES", "60")))
+    cooldown = PersistentCooldown(database_path, int(os.getenv("SYMBOL_SIGNAL_COOLDOWN_MINUTES", "180")))
     counts = _empty_scan_counts()
     quality_counts = {"A+": 0, "A": 0, "B": 0}
     candidate_blockers = {name: 0 for name in _CANDIDATE_BLOCKERS}

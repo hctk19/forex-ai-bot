@@ -595,6 +595,46 @@ class HybridMarketDataProvider:
                 symbol, timeframe, candles, limit, **kwargs,
             )
             if accepted:
+                # The historical IG allowance may be exhausted while the
+                # durable CHART:M5 feed has already collected a *complete*
+                # newer candle.  A short IG tail (e.g. 27/260 bars) must not
+                # become a standalone EMA history; join it to verified Yahoo
+                # history only when the broker owns the expected current M5
+                # bucket and advances the selected candle.  This is never a
+                # substitute for the final broker price/spread execution gate.
+                stream = getattr(self.ig, "stream", None)
+                dealing_status = getattr(stream, "dealing_status", None)
+                broker_status = dealing_status(symbol) if callable(dealing_status) else None
+                broker_ready = (
+                    isinstance(broker_status, dict)
+                    and broker_status.get("price_connected") is True
+                    and broker_status.get("new_entry_allowed") is True
+                    and broker_status.get("dealing_flag") == "DEAL"
+                )
+                if (
+                    broker_ready
+                    and isinstance(getattr(self.ig, "candle_store", None), CommodityCandleStore)
+                    and timeframe in {Timeframe.M5, Timeframe.M15}
+                ):
+                    hybrid, hybrid_reason = self._commodity_hybrid_history(
+                        symbol, timeframe, limit, native_history=candles,
+                        require_current_m5=True, **kwargs,
+                    )
+                    if hybrid is not None and hybrid[-1].timestamp > candles[-1].timestamp:
+                        LOG.info(
+                            "COMMODITY_CURRENT_IG_TAIL_ROUTE | symbol=%s | timeframe=%s | "
+                            "result=ACCEPTED | yahoo_latest=%s | ig_latest=%s | "
+                            "rows=%s | final_live_quote=REQUIRED",
+                            symbol, timeframe.value, candles[-1].timestamp.isoformat(),
+                            hybrid[-1].timestamp.isoformat(), len(hybrid),
+                        )
+                        return self._accept_commodity_series(
+                            symbol, timeframe, limit, hybrid, self.ig, kwargs,
+                            requested_points=0, received_points=len(hybrid), persisted=0,
+                            provider_reason=hybrid_reason,
+                            source_timeframe=Timeframe.M5,
+                            resampled=timeframe != Timeframe.M5,
+                        )
                 return self._accept_commodity_series(
                     symbol, timeframe, limit, candles, self.yfinance, kwargs,
                     requested_points=limit, received_points=len(candles), persisted=0,
@@ -625,7 +665,10 @@ class HybridMarketDataProvider:
                 f"hybrid={hybrid_reason}"
             ) from exc
 
-    def _commodity_hybrid_history(self, symbol, timeframe, limit, **kwargs):
+    def _commodity_hybrid_history(
+        self, symbol, timeframe, limit, *, native_history=None,
+        require_current_m5=False, **kwargs,
+    ):
         """Stitch stale Yahoo backfill to a fresh completed IG M5 tail.
 
         Safety contract: Yahoo supplies history only; freshness comes solely
@@ -644,6 +687,17 @@ class HybridMarketDataProvider:
         if recent_m5 is None:
             return None, f"IG_M5_TAIL_UNAVAILABLE:{recent_reason}"
         now = _market_data.datetime.now(UTC)
+        if require_current_m5:
+            expected_m5 = _expected_latest_completed_candle(symbol, Timeframe.M5, now)
+            if expected_m5 is None or recent_m5[-1].timestamp.astimezone(UTC) < expected_m5:
+                LOG.info(
+                    "COMMODITY_CURRENT_IG_TAIL_ROUTE | symbol=%s | timeframe=%s | "
+                    "result=SKIPPED | reason=MISSING_EXPECTED_COMPLETED_IG_M5 | "
+                    "ig_latest=%s | expected=%s | ig_rows=%s",
+                    symbol, timeframe.value, recent_m5[-1].timestamp.isoformat(),
+                    expected_m5.isoformat() if expected_m5 else "unknown", len(recent_m5),
+                )
+                return None, "MISSING_EXPECTED_COMPLETED_IG_M5"
         if timeframe == Timeframe.M5:
             recent = tuple(recent_m5)
         else:
@@ -652,14 +706,17 @@ class HybridMarketDataProvider:
             ))
         if not recent:
             return None, "IG_M5_RESAMPLE_EMPTY"
-        try:
-            native = self.yfinance.cached_candles(
-                symbol, timeframe, limit, allow_stale=True,
-                minimum_refresh_seconds=kwargs.get("minimum_refresh_seconds"),
-            )
-        except (AttributeError, TypeError):
-            native = None
-        native = tuple(native or ())
+        if native_history is not None:
+            native = tuple(native_history)
+        else:
+            try:
+                native = self.yfinance.cached_candles(
+                    symbol, timeframe, limit, allow_stale=True,
+                    minimum_refresh_seconds=kwargs.get("minimum_refresh_seconds"),
+                )
+            except (AttributeError, TypeError):
+                native = None
+            native = tuple(native or ())
         if not native:
             return None, "YFINANCE_STALE_BACKFILL_UNAVAILABLE"
 
