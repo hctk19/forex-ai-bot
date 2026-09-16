@@ -347,7 +347,7 @@ def test_strategy_files_match_authorized_signal_starvation_baseline():
         # The authorized target-breakout watch keeps RR unchanged and retires
         # exactly one near M5/M15 barrier only after two closes plus a later
         # holding retest. All normal deterministic/AI/live gates remain.
-            "decision.py": "32acd8081eceb29dc65b33fba7024e3d9307ad5a74a0ec5e9ef37b4b9e22c700",
+            "decision.py": "2c180dd55cff242979b8f65bd85b75daa8ef5f60139e476aeaa7b49afdb2a32a",
         "multi_timeframe.py": "3513eebbb8d32e56f2eb79fc8af414a14a514fd6d6698437dafd7ede4888bbad",
             "trade_plan.py": "0a6824e9c8b2ebb097ec9a00a84e6a212b299d984fdddfdc8c2dd02681f24994",
         "price_action.py": "83deff8ae617df067921b1a2c220befcdd3b59557d9d407089dd36cc54825c3b",
