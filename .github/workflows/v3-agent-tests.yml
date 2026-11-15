@@ -1,0 +1,23 @@
+name: V3 multi-agent smoke tests
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'market_analyst/agents/**'
+      - 'market_analyst/app.py'
+      - 'tests/test_v3_agents.py'
+      - '.github/workflows/v3-agent-tests.yml'
+  workflow_dispatch:
+jobs:
+  v3-agent-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Compile agent modules
+        run: python -m compileall -q market_analyst/agents market_analyst/app.py
+      - name: Run V3 unit tests
+        run: python -m unittest discover -s tests -p 'test_v3_agents.py' -v
