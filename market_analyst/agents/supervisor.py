@@ -1,18 +1,19 @@
 """Deterministic supervisor: never turns an unavailable AI review into live approval."""
 from dataclasses import asdict
-from .core import Candidate
+from .core import Candidate, Finding
 from . import market_scanner, strategy_agent, macro_news_agent, execution_agent, risk_manager, trade_manager, performance_agent
 
 def review_candidate(candidate: Candidate) -> dict:
-    findings = [
-        market_scanner.evaluate(candidate),
-        strategy_agent.evaluate(candidate),
-        macro_news_agent.evaluate(candidate),
-        execution_agent.evaluate(candidate),
-        risk_manager.evaluate(candidate),
-        trade_manager.evaluate(candidate),
-        performance_agent.evaluate(candidate),
-    ]
+    findings = []
+    for agent in (market_scanner, strategy_agent, macro_news_agent,
+                  execution_agent, risk_manager, trade_manager, performance_agent):
+        try:
+            finding = agent.evaluate(candidate)
+        except (TypeError, ValueError, AttributeError, OverflowError, ZeroDivisionError):
+            # Invalid external data must remain a blocked paper decision.
+            finding = Finding(agent.__name__.rsplit('.', 1)[-1], False,
+                              'INVALID_AGENT_INPUT')
+        findings.append(finding)
     blockers = [f.reason for f in findings if not f.passed]
     return {
         "symbol": candidate.symbol,
@@ -24,3 +25,4 @@ def review_candidate(candidate: Candidate) -> dict:
         "blockers": blockers,
         "findings": [asdict(f) for f in findings],
     }
+

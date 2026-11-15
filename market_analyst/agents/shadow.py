@@ -3,6 +3,8 @@
 Never changes V2 decisions, sends messages, or creates broker orders.
 """
 from datetime import UTC, datetime
+from collections.abc import Mapping
+import json
 import logging
 from .core import Candidate
 from .supervisor import review_candidate
@@ -14,28 +16,38 @@ def observe_analysis(analysis, execution, *, now=None):
     idea = getattr(analysis, "trade_idea", None)
     side = getattr(getattr(analysis, "decision", None), "value", "")
     if side not in {"BUY", "SELL"} or idea is None:
+        LOG.info("V3_SHADOW_SKIPPED | symbol=%s | decision=%s | reason=NO_DIRECTIONAL_CANDIDATE",
+                 getattr(analysis, "asset", ""), side)
         return None
     quote_timestamp = getattr(execution, "quote_timestamp", None)
-    age = max(0.0, (now - quote_timestamp).total_seconds()) if quote_timestamp else 999999.0
+    age = 999999.0
+    if (isinstance(quote_timestamp, datetime) and quote_timestamp.utcoffset() is not None
+            and isinstance(now, datetime) and now.utcoffset() is not None):
+        age = (now - quote_timestamp).total_seconds()
     context = getattr(analysis, "review_context", {}) or {}
-    technical = context.get("technical_evidence", {}) if isinstance(context, dict) else {}
-    regime = getattr(getattr(analysis, "market_regime", None), "value", "unknown")
-    if regime == "unknown":
-        regime = str(context.get("regime", "unknown")) if isinstance(context, dict) else "unknown"
+    technical = context.get("technical_evidence", {}) if isinstance(context, Mapping) else {}
+    regime = getattr(analysis, "regime", "unknown")
+    regime = getattr(regime, "value", regime)
+    trends = context.get("timeframe_trends", {}) if isinstance(context, Mapping) else {}
+    h1 = trends.get("1h", {}) if isinstance(trends, Mapping) else {}
+    trend = h1.get("direction", "unknown") if isinstance(h1, Mapping) else "unknown"
+    trend = getattr(trend, "value", trend)
     # Conservative: no verified calendar clearance or broker contract size
     # is available in this bridge, so the supervisor must NOT approve trades.
     candidate = Candidate(
         symbol=str(getattr(analysis, "asset", "")),
         side=side,
-        entry=float((idea.entry_low + idea.entry_high) / 2),
+        entry=float(idea.reference_price if getattr(idea, "reference_price", None) is not None
+                    else (idea.entry_low + idea.entry_high) / 2),
         stop=float(idea.invalidation),
         target=float(idea.targets[0]),
         bid=float(getattr(execution, "bid", None) or 0),
         ask=float(getattr(execution, "ask", None) or 0),
         quote_age_seconds=age,
-        regime=regime,
-        trend="unknown",
-        atr=float(technical.get("setup_atr", 0) or 0) if isinstance(technical, dict) else 0,
+        regime=str(regime),
+        trend=str(trend),
+        atr=float(getattr(idea, "setup_atr", None) or
+                  (technical.get("setup_atr", 0) if isinstance(technical, Mapping) else 0) or 0),
         news_status="unknown",
         equity=0,
         contract_value_per_price_unit=0,
@@ -43,4 +55,6 @@ def observe_analysis(analysis, execution, *, now=None):
     result = review_candidate(candidate)
     LOG.info("V3_SHADOW_REVIEW | symbol=%s | side=%s | result=%s | blockers=%s | live_allowed=false",
              candidate.symbol, side, result["decision"], ",".join(result["blockers"]))
+    LOG.info("V3_SHADOW_DECISIONS | %s", json.dumps(result, allow_nan=False))
     return result
+

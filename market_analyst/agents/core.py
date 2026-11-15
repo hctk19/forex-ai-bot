@@ -30,7 +30,14 @@ class Finding:
     metrics: dict = field(default_factory=dict)
 
 def positive_finite(*values):
-    return all(isfinite(v) and v > 0 for v in values)
+    try:
+        return all(not isinstance(v, bool) and isfinite(v) and v > 0 for v in values)
+    except (TypeError, ValueError, OverflowError):
+        return False
 
 def nonnegative_finite(*values):
-    return all(isfinite(v) and v >= 0 for v in values)
+    try:
+        return all(not isinstance(v, bool) and isfinite(v) and v >= 0 for v in values)
+    except (TypeError, ValueError, OverflowError):
+        return False
+
