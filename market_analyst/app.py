@@ -423,6 +423,14 @@ def _scan_once_impl(
             analysis = _apply_data_freshness_gate(
                 analysis, profile, provider, snapshot, now, freshness,
             )
+            # V3 agents are active as a read-only shadow evaluation.
+            # Never alter live V2 approvals, Telegram routing or broker state.
+            if os.getenv("V3_SHADOW_AGENTS_ENABLED", "true").lower() == "true":
+                try:
+                    from .agents.shadow import observe_analysis
+                    observe_analysis(analysis, execution, now=now)
+                except Exception:
+                    LOG.exception("V3_SHADOW_REVIEW_FAILED | symbol=%s", profile.symbol)
             raw_direction = _candidate_raw_direction(analysis)
             if analysis.decision.value in {"BUY", "SELL"}:
                 execution = _execution_with_freshness(
@@ -1163,14 +1171,6 @@ def _finalize_pending_analyses(
                             context = dict(analysis.review_context)
                             context["live_execution"] = dict(live.details)
                             analysis = replace(analysis, review_context=context)
-            # V3 agents are active as a read-only shadow evaluation.
-            # Never alter live V2 approvals, Telegram routing or broker state.
-            if os.getenv("V3_SHADOW_AGENTS_ENABLED", "true").lower() == "true":
-                try:
-                    from .agents.shadow import observe_analysis
-                    observe_analysis(analysis, execution, now=now)
-                except Exception:
-                    LOG.exception("V3_SHADOW_REVIEW_FAILED | symbol=%s", profile.symbol)
             quality_counts[analysis.setup_quality.value] += 1
             counts[analysis.decision.value] += 1
             LOG.info(json.dumps({
