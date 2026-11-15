@@ -130,7 +130,10 @@ def test_fresh_twelvedata_is_persisted_and_skips_ig():
     assert ig.candle_store.upserts[0][2] == "TWELVEDATA"
 
 
-def test_stale_twelvedata_falls_back_to_ig_without_splicing():
+def test_stale_twelvedata_falls_back_to_ig_without_splicing(monkeypatch):
+    # This synthetic intraday scenario requires an open session. Weekend
+    # routing deliberately retains the last completed series instead.
+    monkeypatch.setattr("market_analyst.provider_router._yahoo_market_is_open", lambda *_: True)
     stale = _series(latest=_latest() - timedelta(hours=2), base=10)
     td = _TD({("WTI", Timeframe.M5): stale})
     ig = _IG({("WTI", Timeframe.M5): _series(base=50)})

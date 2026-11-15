@@ -423,14 +423,6 @@ def _scan_once_impl(
             analysis = _apply_data_freshness_gate(
                 analysis, profile, provider, snapshot, now, freshness,
             )
-            # V3 agents are active as a read-only shadow evaluation.
-            # Never alter live V2 approvals, Telegram routing or broker state.
-            if os.getenv("V3_SHADOW_AGENTS_ENABLED", "true").lower() == "true":
-                try:
-                    from .agents.shadow import observe_analysis
-                    observe_analysis(analysis, execution, now=now)
-                except Exception:
-                    LOG.exception("V3_SHADOW_REVIEW_FAILED | symbol=%s", profile.symbol)
             raw_direction = _candidate_raw_direction(analysis)
             if analysis.decision.value in {"BUY", "SELL"}:
                 execution = _execution_with_freshness(
@@ -447,6 +439,13 @@ def _scan_once_impl(
                 analysis = _apply_data_freshness_gate(
                     analysis, profile, provider, snapshot, now, freshness,
                 )
+            # Observe the refreshed quote and analysis without altering live decisions.
+            if os.getenv("V3_SHADOW_AGENTS_ENABLED", "true").lower() == "true":
+                try:
+                    from .agents.shadow import observe_analysis
+                    observe_analysis(analysis, execution, now=now)
+                except Exception:
+                    LOG.exception("V3_SHADOW_REVIEW_FAILED | symbol=%s", profile.symbol)
             safety = assess_signal_safety(analysis) if strict_safety_required else None
             if analysis.decision in {Decision.BUY, Decision.SELL} and safety is not None:
                 safety_context = dict(analysis.review_context)
@@ -4215,3 +4214,4 @@ def _configure_logging() -> None:
     # conditional then left the root logger at WARNING and hid every INFO
     # startup diagnostic.  Always set the requested runtime level.
     root.setLevel(configured_level)
+
