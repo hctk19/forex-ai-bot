@@ -1,4 +1,5 @@
 name: V3 multi-agent smoke tests
+# Recheck requested 2026-11-15
 on:
   push:
     branches: [main]
