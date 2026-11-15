@@ -27,14 +27,14 @@ The risk agent's `contract_value_per_price_unit` must be provided by a verified 
 
 ## Shadow diagnostics
 
-The bridge reads the production `regime`, H1 trend evidence, trade reference price and setup ATR. It rejects unknown, naive and future quote timestamps conservatively. It deliberately does not invent verified calendar clearance, equity or contract sizing: these remain blockers until trusted adapters exist.
+The bridge reads the production `regime`, H1 trend evidence, trade reference price and setup ATR. It rejects unknown, naive and future quote timestamps conservatively. Calendar clearance now requires a successful, covered FMP fetch and healthy news sources. Equity and contract sizing require a fresh operator-verified broker export; absent inputs remain blockers. See V3_RUNTIME_SETUP.md.
 
 - `V3_SHADOW_SKIPPED`: WAIT/NO_TRADE has no directional candidate; no agent approval is fabricated.
 - `V3_SHADOW_REVIEW`: supervisor summary for a directional candidate.
 - `V3_SHADOW_DECISIONS`: all seven individual findings and explicit false live/Telegram permissions.
 - `V3_SHADOW_REVIEW_FAILED`: observer error isolated from the existing signal loop.
 
-The trade-manager and performance roles are placeholders for paper monitoring and unverified performance; they do not manage positions or prove profitability. The eight roles are deterministic Python reviewers, not eight model/API workers. The existing mandatory AI review remains independent.
+The trade-manager and performance roles now use a persistent paper journal with simulated TP/SL, partial exits and estimated return statistics. They never manage real broker positions or prove profitability. The eight roles are deterministic Python reviewers, not eight model/API workers. The existing mandatory AI review remains independent.
 
 Run focused regressions: `python -m unittest discover -s tests -p 'test_v3*.py' -v`.
 Run the complete suite: `python -m pytest -q tests`. The full GitHub Actions workflow installs dependencies and runs this suite without production secrets.
