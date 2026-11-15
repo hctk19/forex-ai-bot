@@ -423,6 +423,14 @@ def _scan_once_impl(
             analysis = _apply_data_freshness_gate(
                 analysis, profile, provider, snapshot, now, freshness,
             )
+            # V3 agents are active as a read-only shadow evaluation.
+            # Never alter live V2 approvals, Telegram routing or broker state.
+            if os.getenv("V3_SHADOW_AGENTS_ENABLED", "true").lower() == "true":
+                try:
+                    from .agents.shadow import observe_analysis
+                    observe_analysis(analysis, execution, now=now)
+                except Exception:
+                    LOG.exception("V3_SHADOW_REVIEW_FAILED | symbol=%s", profile.symbol)
             raw_direction = _candidate_raw_direction(analysis)
             if analysis.decision.value in {"BUY", "SELL"}:
                 execution = _execution_with_freshness(

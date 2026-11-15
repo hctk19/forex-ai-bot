@@ -1,0 +1,36 @@
+"""Typed, serializable contracts for V3 offline agent decisions."""
+from dataclasses import dataclass, field
+from math import isfinite
+
+@dataclass(frozen=True)
+class Candidate:
+    symbol: str
+    side: str
+    entry: float
+    stop: float
+    target: float
+    bid: float
+    ask: float
+    regime: str = "unknown"
+    trend: str = "unknown"
+    quote_age_seconds: float = 0.0
+    atr: float = 0.0
+    news_status: str = "unknown"
+    news_blocked: bool = False
+    equity: float = 0.0
+    contract_value_per_price_unit: float = 0.0
+    estimated_slippage: float = 0.0
+    extra_cost_price_units: float = 0.0
+
+@dataclass(frozen=True)
+class Finding:
+    agent: str
+    passed: bool
+    reason: str
+    metrics: dict = field(default_factory=dict)
+
+def positive_finite(*values):
+    return all(isfinite(v) and v > 0 for v in values)
+
+def nonnegative_finite(*values):
+    return all(isfinite(v) and v >= 0 for v in values)

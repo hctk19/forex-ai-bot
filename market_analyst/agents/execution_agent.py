@@ -1,0 +1,14 @@
+from .core import Finding, nonnegative_finite
+
+def evaluate(c):
+    if not nonnegative_finite(c.estimated_slippage, c.extra_cost_price_units):
+        return Finding("execution", False, "INVALID_COST_INPUT")
+    spread = c.ask - c.bid
+    risk = abs(c.entry - c.stop)
+    if spread < 0 or risk <= 0:
+        return Finding("execution", False, "INVALID_SPREAD_OR_STOP")
+    if spread / risk > 0.15:
+        return Finding("execution", False, "SPREAD_TOO_LARGE_RELATIVE_TO_STOP", {"spread_to_stop": spread / risk})
+    if abs(c.entry - (c.ask if c.side == "BUY" else c.bid)) > max(spread * 3, c.atr * 0.5):
+        return Finding("execution", False, "ENTRY_TOO_FAR_FROM_QUOTE")
+    return Finding("execution", True, "EXECUTION_COST_ACCEPTABLE", {"spread": spread, "spread_to_stop": spread / risk})
