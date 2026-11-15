@@ -154,6 +154,8 @@ def test_valid_persisted_ig_m5_is_selected_and_full_commodity_is_usable(
 
 
 def test_stale_persisted_ig_m5_is_not_promoted_when_no_valid_fallback(monkeypatch):
+    # Exercise open-session staleness regardless of the real weekday.
+    monkeypatch.setattr("market_analyst.provider_router._yahoo_market_is_open", lambda *_: True)
     monkeypatch.delenv("DATABASE_URL", raising=False)
     with TemporaryDirectory() as directory:
         ig = IGMarketDataProvider(cache_path=Path(directory) / "ig.db")
