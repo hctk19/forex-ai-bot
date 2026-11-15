@@ -285,7 +285,8 @@ def _scan_once_impl(
         provider.prepare_scan(refresh_policies)
     initial_expected_m5 = _m5_expected_boundary(datetime.now(UTC))
     news_macro_started = time.monotonic()
-    calendar = tuple(calendar) if calendar is not None else _calendar_events()
+    calendar_batch = calendar if calendar is not None else _calendar_events()
+    calendar = tuple(calendar_batch)
     if articles is None:
         news_batch = _source_articles_with_health(scan_started_at)
         articles = tuple(news_batch.articles)
@@ -305,6 +306,15 @@ def _scan_once_impl(
     state_dir = database_path.parent
     state_dir.mkdir(parents=True, exist_ok=True)
     memory = AnalysisMemory(database_path)
+    paper_journal = None
+    if os.getenv('V3_SHADOW_AGENTS_ENABLED', 'true').lower() == 'true':
+        try:
+            from .agents.runtime import PaperJournal
+            paper_journal = PaperJournal(database_path)
+            LOG.info('V3_RUNTIME | mode=PAPER_ONLY | risk_snapshot_configured=%s',
+                     bool(os.getenv('V3_RISK_SNAPSHOT_PATH', '').strip()))
+        except Exception:
+            LOG.exception('V3_PAPER_JOURNAL_UNAVAILABLE')
     _refresh_sent_trade_journal(memory)
     _log_persistence_status(memory, database_path)
     openai_gateway = OpenAIGateway(database_path)
@@ -385,6 +395,11 @@ def _scan_once_impl(
                 twelvedata_seconds += data_elapsed
             analysis_started = time.monotonic()
             _update_pending_signals(memory, profile.symbol, snapshot, now)
+            if paper_journal is not None and Timeframe.M5 in snapshot.series:
+                try:
+                    paper_journal.observe(profile.symbol, snapshot.get(Timeframe.M5).candles, now)
+                except Exception:
+                    LOG.exception('V3_PAPER_OBSERVATION_FAILED | symbol=%s', profile.symbol)
             confirmed_setup_watches = _observe_setup_watches(
                 memory, profile.symbol, snapshot, now,
             )
@@ -443,7 +458,12 @@ def _scan_once_impl(
             if os.getenv("V3_SHADOW_AGENTS_ENABLED", "true").lower() == "true":
                 try:
                     from .agents.shadow import observe_analysis
-                    observe_analysis(analysis, execution, now=now)
+                    observe_analysis(
+                        analysis, execution, now=now, calendar_batch=calendar_batch,
+                        related_events=news_macro.related_calendar_events,
+                        news_sources_verified=news_batch.metrics.sources_succeeded > 0,
+                        journal=paper_journal,
+                    )
                 except Exception:
                     LOG.exception("V3_SHADOW_REVIEW_FAILED | symbol=%s", profile.symbol)
             safety = assess_signal_safety(analysis) if strict_safety_required else None
@@ -727,6 +747,11 @@ def _scan_once_impl(
     _log_realized_winrates(memory)
     if unavailable_causes:
         LOG.info("DATA_UNAVAILABLE_ROOT_CAUSES | %s", json.dumps(unavailable_causes, ensure_ascii=False, sort_keys=True))
+    if paper_journal is not None:
+        try:
+            LOG.info('V3_PAPER_PERFORMANCE | %s', json.dumps(paper_journal.metrics(), allow_nan=False))
+        except Exception:
+            LOG.exception('V3_PAPER_PERFORMANCE_UNAVAILABLE')
     LOG.info("SCAN_STAGE | stage=full_scan | seconds=%.4f", time.monotonic() - full_scan_started)
     return counts
 
@@ -3915,7 +3940,12 @@ def _data_unavailable_cause(exc: Exception) -> str:
 
 def _calendar_events():
     now = datetime.now(UTC)
-    return tuple(FinancialModelingPrepCalendarSource().fetch(now - timedelta(hours=1), now + timedelta(days=1)))
+    from .agents.runtime import CalendarBatch
+    source = FinancialModelingPrepCalendarSource()
+    start, end = now - timedelta(hours=1), now + timedelta(days=1)
+    events = source.fetch(start, end)
+    return CalendarBatch(events, verified=source.last_fetch_verified,
+                         start=start, end=end, fetched_at=datetime.now(UTC))
 
 
 def _source_articles() -> tuple[SourceArticle, ...]:

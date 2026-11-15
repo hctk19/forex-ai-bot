@@ -21,6 +21,13 @@ class Candidate:
     contract_value_per_price_unit: float = 0.0
     estimated_slippage: float = 0.0
     extra_cost_price_units: float = 0.0
+    quantity_step: float = 0.0
+    minimum_quantity: float = 0.0
+    maximum_quantity: float = 0.0
+    target2: float | None = None
+    paper_metrics: dict = field(default_factory=dict)
+    quantity_unit: str = 'UNVERIFIED'
+    costs_verified: bool = False
 
 @dataclass(frozen=True)
 class Finding:

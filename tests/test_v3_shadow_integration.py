@@ -90,4 +90,4 @@ class ShadowTests(unittest.TestCase):
     def test_observer_runs_after_http_quote_refresh(self):
         source = (Path(__file__).resolve().parents[1] / "market_analyst" / "app.py").read_text(encoding="utf-8")
         self.assertLess(source.index("provider.execution_quality(snapshot, allow_http=True)"),
-                        source.index("observe_analysis(analysis, execution, now=now)"))
+                        source.index("observe_analysis(\n"))

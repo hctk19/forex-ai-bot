@@ -1,5 +1,8 @@
 from .core import Finding
 
 def evaluate(c):
-    # No live position data is passed to the offline review.
-    return Finding("trade_manager", True, "PAPER_MONITORING_ONLY_NO_BROKER_ACTION")
+    metrics = c.paper_metrics
+    if metrics.get('open', 0) >= 5:
+        return Finding('trade_manager', False, 'PAPER_PORTFOLIO_LIMIT', metrics)
+    return Finding('trade_manager', True, 'PAPER_JOURNAL_MONITORING_NO_BROKER_ACTION', metrics)
+
