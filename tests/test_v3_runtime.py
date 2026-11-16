@@ -11,6 +11,8 @@ from unittest.mock import patch
 from market_analyst.agents.core import Candidate
 from market_analyst.agents.runtime import CalendarBatch, PaperJournal, calendar_clearance, load_sizing, relevant_calendar_events
 from tools.export_mt5_demo_risk import build_snapshot
+from market_analyst.agents.shadow import observe_analysis
+from market_analyst.models import Decision, MarketRegime, TradeIdea
 from market_analyst.agents.supervisor import review_candidate
 from market_analyst.models import Candle
 from market_analyst.news_macro import FinancialModelingPrepCalendarSource
@@ -200,3 +202,17 @@ class RuntimeTests(unittest.TestCase):
     def test_exporter_refuses_real_account(self):
         with self.assertRaises(ValueError):
             build_snapshot(self.demo_api(mode=2), {'symbols':{}}, self.now)
+
+    def test_real_bridge_to_journal_with_verified_fixtures(self):
+        analysis = SimpleNamespace(asset='TEST', decision=Decision.BUY,
+            regime=MarketRegime.STRONG_TREND,
+            trade_idea=TradeIdea(100,100.02,99,(103,105),'demo', reference_price=100,setup_atr=1),
+            review_context={'timeframe_trends':{'1h':{'direction':'bullish'}}})
+        quote = SimpleNamespace(bid=99.99, ask=100, quote_timestamp=self.now)
+        with patch.dict(os.environ, {'V3_RISK_SNAPSHOT_PATH':str(self.risk_file())}):
+            result = observe_analysis(analysis, quote, now=self.now, calendar_batch=self.batch(),
+                news_sources_verified=True, journal=self.journal)
+        self.assertEqual(result['decision'], 'PAPER_CANDIDATE')
+        self.assertFalse(result['live_trading_allowed'])
+        self.assertFalse(result['telegram_live_signal_allowed'])
+        self.assertEqual(self.journal.metrics()['open'], 1)
