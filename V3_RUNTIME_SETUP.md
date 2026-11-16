@@ -69,6 +69,22 @@ configuration cannot be inferred and must be provided by the account operator.
 
 ## Diagnostics and tests
 
+### Readable position notebook
+
+The tracking agent writes `v3_pozisyon_defteri.txt` beside the persistent state
+database (normally `/var/data/v3_pozisyon_defteri.txt`). It is UTF-8 with a BOM
+for Windows Notepad. Override only with `V3_POSITION_NOTEBOOK_PATH` if necessary.
+The notebook is regenerated atomically at startup and after each scan; do not
+use it for manual notes because the generated view is replaced.
+
+It shows open paper positions, entry/original/current SL, TP1/TP2, paper quantity
+and unit, partial exits, close/expiry/ambiguous outcomes, estimated R, recent
+tracking events and rejected-agent candidate reasons. All timestamps are labeled
+UTC. SQLite remains the persistent source of truth. No broker position is
+inferred from a signal. An empty journal explicitly says there are no paper
+positions, rather than populating fake trades. Never commit the runtime notebook
+or private risk snapshots to GitHub. Export failures cannot delete journal data.
+
 Look for V3_RUNTIME, V3_INPUT_STATUS, V3_PAPER_JOURNAL,
 V3_PAPER_PERFORMANCE and V3_SHADOW_DECISIONS. Missing data is a blocker, not clear.
 

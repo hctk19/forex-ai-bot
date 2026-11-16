@@ -311,6 +311,7 @@ def _scan_once_impl(
         try:
             from .agents.runtime import PaperJournal
             paper_journal = PaperJournal(database_path)
+            LOG.info('V3_POSITION_NOTEBOOK | path=%s', paper_journal.export_notebook())
             LOG.info('V3_RUNTIME | mode=PAPER_ONLY | risk_snapshot_configured=%s',
                      bool(os.getenv('V3_RISK_SNAPSHOT_PATH', '').strip()))
         except Exception:
@@ -751,6 +752,7 @@ def _scan_once_impl(
     if paper_journal is not None:
         try:
             LOG.info('V3_PAPER_PERFORMANCE | %s', json.dumps(paper_journal.metrics(), allow_nan=False))
+            LOG.info('V3_POSITION_NOTEBOOK | path=%s', paper_journal.export_notebook())
         except Exception:
             LOG.exception('V3_PAPER_PERFORMANCE_UNAVAILABLE')
     LOG.info("SCAN_STAGE | stage=full_scan | seconds=%.4f", time.monotonic() - full_scan_started)

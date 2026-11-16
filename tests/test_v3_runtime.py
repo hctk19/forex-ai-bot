@@ -216,3 +216,45 @@ class RuntimeTests(unittest.TestCase):
         self.assertFalse(result['live_trading_allowed'])
         self.assertFalse(result['telegram_live_signal_allowed'])
         self.assertEqual(self.journal.metrics()['open'], 1)
+
+    def test_notebook_lists_positions_and_rejected_candidates(self):
+        self.open()
+        review = review_candidate(replace(self.c, news_status='unknown'))
+        self.journal.record_review(review, self.now)
+        path = self.journal.export_notebook(now=self.now)
+        text = path.read_text(encoding='utf-8-sig')
+        self.assertIn('TEST BUY | PAPER | OPEN', text)
+        self.assertIn('Giris: 100.0', text)
+        self.assertIn('NEWS_STATUS_UNVERIFIED', text)
+        self.assertIn('Gercek broker pozisyonu veya emir kaydi degildir', text)
+
+    def test_notebook_tracks_partial_then_close_and_survives_restart(self):
+        self.open(replace(self.c, target2=105))
+        bars = (self.bar(1, low=100.5, high=103.1, opened=101),
+                self.bar(2, low=99.5, high=102, opened=101))
+        self.journal.observe('TEST', bars, self.now+timedelta(minutes=15))
+        again = PaperJournal(self.journal.path)
+        again.observe('TEST', bars, self.now+timedelta(minutes=15))
+        text = again.export_notebook().read_text(encoding='utf-8-sig')
+        self.assertIn('TP1_YARIM_KAPANIS_STOP_GIRISE', text)
+        self.assertEqual(text.count('| CLOSED |'), 1)
+        self.assertIn('Tahmini sonuc R: 1.5', text)
+        self.assertIn('Acik paper pozisyon yok', text)
+
+    def test_empty_notebook_does_not_invent_trades(self):
+        path = self.journal.export_notebook()
+        self.assertIn('Acik paper pozisyon yok', path.read_text(encoding='utf-8-sig'))
+        self.assertEqual(self.journal.metrics()['sample'], 0)
+
+    def test_notebook_write_failure_preserves_position(self):
+        self.open()
+        with patch('market_analyst.agents.runtime.os.replace', side_effect=OSError('disk')):
+            with self.assertRaises(OSError):
+                self.journal.export_notebook()
+        self.assertEqual(self.journal.metrics()['open'], 1)
+        self.assertEqual(list(Path(self.temp.name).glob('*.tmp')), [])
+
+    def test_notebook_cannot_overwrite_database(self):
+        with patch.dict(os.environ, {'V3_POSITION_NOTEBOOK_PATH':self.journal.path}):
+            with self.assertRaises(ValueError):
+                self.journal.export_notebook()

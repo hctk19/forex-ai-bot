@@ -67,6 +67,7 @@ def observe_analysis(analysis, execution, *, now=None, calendar_batch=None,
              candidate.symbol, side, result["decision"], ",".join(result["blockers"]))
     LOG.info("V3_SHADOW_DECISIONS | %s", json.dumps(result, allow_nan=False))
     if journal is not None:
+        journal.record_review(result, now)
         opened = journal.open(candidate, result, now)
         LOG.info('V3_PAPER_JOURNAL | symbol=%s | opened=%s | live_allowed=false', candidate.symbol, opened)
     return result
