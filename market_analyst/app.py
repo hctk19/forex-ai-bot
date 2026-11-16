@@ -96,6 +96,8 @@ def main() -> None:
     interval = int(os.getenv("SCAN_INTERVAL_SEC", "300"))
     once = os.getenv("RUN_ONCE", "false").lower() == "true"
     _log_telegram_status()
+    # Production defaults to V3 paper evaluation without the legacy AI gate.
+    os.environ.setdefault("FINAL_AI_APPROVAL_ENABLED", "false")
     _log_ai_status()
     provider = HybridMarketDataProvider()
     # This exact instance is initialized once, then reused by every scan.
@@ -339,14 +341,15 @@ def _scan_once_impl(
         if semantic_interpreter is _DEFAULT_INTERPRETER and openai_enabled
         else None if semantic_interpreter is _DEFAULT_INTERPRETER else semantic_interpreter
     )
+    final_ai_enabled = os.getenv("FINAL_AI_APPROVAL_ENABLED", "true").strip().lower() == "true"
     reviewer = (
         OpenAITradeReviewer(database_path, gateway=openai_gateway)
-        if trade_reviewer is _DEFAULT_TRADE_REVIEWER and openai_enabled
+        if trade_reviewer is _DEFAULT_TRADE_REVIEWER and openai_enabled and final_ai_enabled
         else None if trade_reviewer is _DEFAULT_TRADE_REVIEWER else trade_reviewer
     )
     researcher = (
         OpenAITradeWebResearcher(database_path, gateway=openai_gateway)
-        if openai_enabled and web_researcher is _DEFAULT_WEB_RESEARCHER and trade_reviewer is _DEFAULT_TRADE_REVIEWER
+        if openai_enabled and final_ai_enabled and web_researcher is _DEFAULT_WEB_RESEARCHER and trade_reviewer is _DEFAULT_TRADE_REVIEWER
         else None if web_researcher is _DEFAULT_WEB_RESEARCHER else web_researcher
     )
     capital_protection = os.getenv("CAPITAL_PROTECTION_MODE", "false").lower() == "true"
@@ -653,6 +656,7 @@ def _scan_once_impl(
         memory=memory, cooldown=cooldown, counts=counts,
         quality_counts=quality_counts, provider=provider,
         ai_enabled=openai_enabled,
+        paper_only_without_final_ai=not final_ai_enabled,
         live_execution_required=(
             isinstance(provider, HybridMarketDataProvider)
             and os.getenv("IG_LIVE_EXECUTION_REQUIRED", "true").lower() == "true"
@@ -759,12 +763,39 @@ def _scan_once_impl(
     return counts
 
 
+def _paper_only_finalization(pending, counts, quality_counts):
+    """V3 has already reviewed/journaled candidates; never send legacy signals."""
+    directional = 0
+    for item in pending:
+        analysis = item["analysis"]
+        quality_counts[analysis.setup_quality.value] += 1
+        if analysis.decision in {Decision.BUY, Decision.SELL}:
+            directional += 1
+            counts["WAIT"] += 1
+        else:
+            counts[analysis.decision.value] += 1
+    LOG.info(
+        "FINAL_APPROVAL_MODE | mode=V3_PAPER_ONLY | final_ai_enabled=false | "
+        "legacy_web_enabled=false | telegram_trade_signals=false | candidates=%s | "
+        "agent_journal=V3_PAPER_JOURNAL | live_allowed=false",
+        directional,
+    )
+    return {
+        "deterministic_actionable": directional, "ai_selected": 0,
+        "trade_ai_approved": 0, "telegram_attempted": 0,
+        "telegram_sent": 0, "telegram_failed": 0,
+    }
+
+
 def _finalize_pending_analyses(
     pending, *, reviewer, researcher, ai_required: bool, web_required: bool,
     memory, cooldown, counts, quality_counts, provider=None,
     ai_enabled: bool = True, live_execution_required: bool = False,
+    paper_only_without_final_ai: bool = False,
 ) -> dict[str, int]:
     """Finalize strict candidates; OpenAI is optional, IG execution is not."""
+    if paper_only_without_final_ai:
+        return _paper_only_finalization(pending, counts, quality_counts)
     capital_protection = os.getenv("CAPITAL_PROTECTION_MODE", "false").lower() == "true"
     # Controlled throughput bridge: near-threshold RR and strong intraday-trend
     # setups may be promoted to AI review, but never directly to Telegram.
@@ -4169,6 +4200,8 @@ def _log_telegram_status() -> None:
 
 
 def _log_ai_status() -> None:
+    LOG.info("FINAL_AI_APPROVAL_STATUS | enabled=%s | disabled_mode=V3_PAPER_ONLY",
+             os.getenv("FINAL_AI_APPROVAL_ENABLED", "true").strip().lower())
     feeds = configured_news_feeds()
     news_model = os.getenv(
         "NEWS_AI_MODEL", os.getenv("OPENAI_NEWS_MODEL", "gpt-5-mini"),
