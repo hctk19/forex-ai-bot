@@ -47,7 +47,22 @@ def calendar_clearance(batch, related_events, now):
     return 'verified_clear', False
 
 
-def load_sizing(symbol, now):
+def relevant_calendar_events(symbol, events):
+    """Conservative currency mapping for FX, metals, energy and index CFDs."""
+    currencies = set(symbol.split('/')) if '/' in symbol else {
+        'GER40': {'EUR', 'USD'}, 'FRA40': {'EUR', 'USD'}, 'EU50': {'EUR', 'USD'},
+        'UK100': {'GBP', 'USD'}, 'JPN225': {'JPY', 'USD'},
+        'AUS200': {'AUD', 'USD'}, 'HK50': {'HKD', 'CNY', 'USD'},
+        'NAS100': {'USD'}, 'SPX500': {'USD'}, 'US30': {'USD'},
+        'WTI': {'USD'}, 'BRENT': {'USD'}, 'NATGAS': {'USD'},
+    }.get(symbol)
+    if currencies is None:
+        return tuple(events)  # Unknown mapping must not silently discard risk.
+    return tuple(e for e in events if not e.affected_assets or
+                 currencies.intersection(str(a).upper() for a in e.affected_assets))
+
+
+def load_sizing(symbol, now, *, current_reference=None):
     """Read operator-verified broker-export values; reject stale or mixed currency data.
 
     value_per_price_unit is in ACCOUNT currency per one broker quantity unit.
@@ -70,6 +85,17 @@ def load_sizing(symbol, now):
             raise ValueError('currency')
         if instrument.get('quantity_unit') not in {'IG_CONTRACT', 'MT5_LOT'}:
             raise ValueError('quantity unit')
+        if instrument['quantity_unit'] == 'MT5_LOT':
+            # A cash CFD and an MT5 ticker must explicitly share a price family.
+            bid, ask = float(instrument['reference_bid']), float(instrument['reference_ask'])
+            if (instrument.get('price_family_verified') is not True or current_reference is None
+                    or not all(isfinite(v) and v > 0 for v in (bid, ask, current_reference))
+                    or ask < bid or abs((bid+ask)/2-current_reference) > max(10*(ask-bid), .001*current_reference)):
+                raise ValueError('price family')
+        numeric = ('value_per_price_unit', 'quantity_step', 'minimum_quantity', 'maximum_quantity',
+                   'estimated_slippage', 'extra_cost_price_units')
+        if isinstance(data['equity'], bool) or any(isinstance(instrument[k], bool) for k in numeric):
+            raise ValueError('boolean numeric input')
         values = {key: float(instrument[key]) for key in
                   ('value_per_price_unit', 'quantity_step', 'minimum_quantity', 'maximum_quantity')}
         values['equity'] = float(data['equity'])
@@ -85,7 +111,7 @@ def load_sizing(symbol, now):
                     quantity_step=values['quantity_step'], minimum_quantity=values['minimum_quantity'],
                     maximum_quantity=values['maximum_quantity'],
                     quantity_unit=instrument['quantity_unit'], costs_verified=True, **costs), 'VERIFIED_BROKER_EXPORT'
-    except (OSError, ValueError, TypeError, KeyError):
+    except (OSError, ValueError, TypeError, KeyError, OverflowError, AttributeError):
         return {}, 'RISK_SNAPSHOT_INVALID_OR_STALE'
 
 
@@ -118,6 +144,10 @@ class PaperJournal:
         if entry is None:
             return False
         with closing(sqlite3.connect(self.path)) as db, db:
+            # Enforce the portfolio limit transactionally as well as in the reviewer.
+            db.execute('BEGIN IMMEDIATE')
+            if db.execute("SELECT COUNT(*) FROM v3_paper_trades WHERE status='OPEN'").fetchone()[0] >= 5:
+                return False
             cursor = db.execute('''INSERT OR IGNORE INTO v3_paper_trades
                 (symbol,side,opened_at,entry,original_stop,stop,tp1,tp2,review_json,friction,costs_verified)
                 VALUES (?,?,?,?,?,?,?,?,?,?,?)''',

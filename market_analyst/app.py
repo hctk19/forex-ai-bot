@@ -458,9 +458,10 @@ def _scan_once_impl(
             if os.getenv("V3_SHADOW_AGENTS_ENABLED", "true").lower() == "true":
                 try:
                     from .agents.shadow import observe_analysis
+                    from .agents.runtime import relevant_calendar_events
                     observe_analysis(
-                        analysis, execution, now=now, calendar_batch=calendar_batch,
-                        related_events=news_macro.related_calendar_events,
+                        analysis, execution, now=datetime.now(UTC), calendar_batch=calendar_batch,
+                        related_events=relevant_calendar_events(profile.symbol, calendar),
                         news_sources_verified=news_batch.metrics.sources_succeeded > 0,
                         journal=paper_journal,
                     )

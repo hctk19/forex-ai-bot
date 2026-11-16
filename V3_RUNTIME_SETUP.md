@@ -16,6 +16,11 @@ No broker order endpoint is called and mandatory AI review is unchanged.
   explicitly IG_CONTRACT or MT5_LOT. No conversion is inferred from a ticker.
   Snapshot age is limited to 15 minutes. A read-only exporter must refresh it.
   This release does not retrieve broker account balances or contract specs.
+  Optional Windows helper `tools/export_mt5_demo_risk.py` can now retrieve these
+  from an already connected MT5 DEMO terminal; it refuses real accounts and has
+  no order submission or account-login operations. The Render worker itself
+  does not run MT5. Transfer the resulting private snapshot to the Render disk
+  over your existing authenticated channel and refresh it before it expires.
 - Sizing: maximum risk is 0.5% of configured equity; quantity rounds DOWN to the
   verified broker step. If the minimum exceeds the risk budget, reject. The
   resulting paper quantity is never an executable order instruction.
@@ -50,6 +55,17 @@ Without a usable export, V3 reports RISK_SNAPSHOT_NOT_CONFIGURED or
 RISK_SNAPSHOT_INVALID_OR_STALE and cannot open a paper position. FMP_API_KEY and
 configured healthy news feeds are independently required for news clearance.
 No provider subscription or paid API credit is purchased by this release.
+
+### Windows demo exporter
+
+Install the official `MetaTrader5` Python package on the Windows host (not on
+Render). Create a private configuration mapping exact bot symbols to exact MT5
+broker symbols with explicitly verified slippage/fees and price-family mapping.
+Then run `python tools/export_mt5_demo_risk.py --config PRIVATE_CONFIG --output PRIVATE_SNAPSHOT`.
+The output deliberately excludes account ID, server, password and API keys.
+Sizing is labeled MT5_LOT. A price-family/scale check against the bot quote is
+mandatory before V3 consumes MT5 data. Cost estimates and authenticated transfer
+configuration cannot be inferred and must be provided by the account operator.
 
 ## Diagnostics and tests
 

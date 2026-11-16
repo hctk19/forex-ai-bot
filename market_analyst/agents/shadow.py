@@ -37,7 +37,10 @@ def observe_analysis(analysis, execution, *, now=None, calendar_batch=None,
     news_status, news_blocked = calendar_clearance(calendar_batch, related_events, now)
     if not news_sources_verified and not news_blocked:
         news_status = 'unknown'
-    sizing, sizing_status = load_sizing(str(getattr(analysis, 'asset', '')), now)
+    bid, ask = getattr(execution, 'bid', None), getattr(execution, 'ask', None)
+    current_reference = (bid + ask) / 2 if bid is not None and ask is not None else None
+    sizing, sizing_status = load_sizing(str(getattr(analysis, 'asset', '')), now,
+                                       current_reference=current_reference)
     LOG.info('V3_INPUT_STATUS | symbol=%s | calendar=%s | sizing=%s',
              getattr(analysis, 'asset', ''), news_status, sizing_status)
     candidate = Candidate(

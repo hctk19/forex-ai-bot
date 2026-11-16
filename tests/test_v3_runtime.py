@@ -9,7 +9,8 @@ import unittest
 from unittest.mock import patch
 
 from market_analyst.agents.core import Candidate
-from market_analyst.agents.runtime import CalendarBatch, PaperJournal, calendar_clearance, load_sizing
+from market_analyst.agents.runtime import CalendarBatch, PaperJournal, calendar_clearance, load_sizing, relevant_calendar_events
+from tools.export_mt5_demo_risk import build_snapshot
 from market_analyst.agents.supervisor import review_candidate
 from market_analyst.models import Candle
 from market_analyst.news_macro import FinancialModelingPrepCalendarSource
@@ -155,3 +156,47 @@ class RuntimeTests(unittest.TestCase):
     def test_performance_is_never_proof_of_live_profitability(self):
         self.assertFalse(self.journal.metrics()['profitability_verified'])
         self.assertIsNone(self.journal.metrics()['mean_r'])
+
+    def test_index_receives_usd_calendar_risk(self):
+        event = SimpleNamespace(scheduled_at=self.now, impact='high', affected_assets=('USD',))
+        selected = relevant_calendar_events('NAS100', (event,))
+        self.assertEqual(calendar_clearance(self.batch(), selected, self.now), ('blocked', True))
+        self.assertEqual(relevant_calendar_events('EUR/GBP', (event,)), ())
+
+    def test_risk_file_nonobject_and_boolean_are_rejected(self):
+        for text in ('[]', 'null', 'true'):
+            path = Path(self.temp.name)/'bad.json'
+            path.write_text(text)
+            with patch.dict(os.environ, {'V3_RISK_SNAPSHOT_PATH':str(path)}):
+                self.assertEqual(load_sizing('TEST', self.now)[0], {})
+        with patch.dict(os.environ, {'V3_RISK_SNAPSHOT_PATH':str(self.risk_file(quantity_step=True))}):
+            self.assertEqual(load_sizing('TEST', self.now)[0], {})
+
+    def test_portfolio_limit_is_enforced_by_storage(self):
+        for i in range(5):
+            self.assertTrue(self.open(replace(self.c, symbol=f'TEST{i}')))
+        self.assertFalse(self.open(replace(self.c, symbol='SIXTH')))
+
+    def demo_api(self, mode=0):
+        return SimpleNamespace(ACCOUNT_TRADE_MODE_DEMO=0, ORDER_TYPE_BUY=0, ORDER_TYPE_SELL=1,
+            account_info=lambda:SimpleNamespace(trade_mode=mode, equity=1000, currency='USD'),
+            symbol_info=lambda name:SimpleNamespace(volume_min=.1, volume_max=10, volume_step=.1, trade_tick_size=.01),
+            symbol_info_tick=lambda name:SimpleNamespace(time=self.now.timestamp(), bid=100, ask=100.02),
+            order_calc_profit=lambda *args:-.1)
+
+    def test_read_only_demo_export_round_trip_and_scale_check(self):
+        config = {'symbols':{'TEST':dict(broker_symbol='TEST', costs_verified=True,
+            price_family_verified=True, estimated_slippage=.01, extra_cost_price_units=.01)}}
+        snapshot = build_snapshot(self.demo_api(), config, self.now)
+        path = Path(self.temp.name)/'export.json'
+        path.write_text(json.dumps(snapshot))
+        with patch.dict(os.environ, {'V3_RISK_SNAPSHOT_PATH':str(path)}):
+            sizing, status = load_sizing('TEST', self.now, current_reference=100.01)
+            self.assertEqual(status, 'VERIFIED_BROKER_EXPORT')
+            self.assertEqual(sizing['quantity_unit'], 'MT5_LOT')
+            self.assertAlmostEqual(sizing['contract_value_per_price_unit'], 100)
+            self.assertEqual(load_sizing('TEST', self.now, current_reference=10000)[0], {})
+
+    def test_exporter_refuses_real_account(self):
+        with self.assertRaises(ValueError):
+            build_snapshot(self.demo_api(mode=2), {'symbols':{}}, self.now)
