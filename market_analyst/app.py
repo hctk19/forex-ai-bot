@@ -90,14 +90,22 @@ _PERSISTENT_STATE_FILES = (
 
 
 def main() -> None:
+    previous = os.environ.get("FINAL_AI_APPROVAL_ENABLED")
+    os.environ.setdefault("FINAL_AI_APPROVAL_ENABLED", "false")
+    try:
+        _main_impl()
+    finally:
+        if previous is None:
+            os.environ.pop("FINAL_AI_APPROVAL_ENABLED", None)
+
+
+def _main_impl() -> None:
     _configure_logging()
     _configure_default_state_dir()
     _log_runtime_instance()
     interval = int(os.getenv("SCAN_INTERVAL_SEC", "300"))
     once = os.getenv("RUN_ONCE", "false").lower() == "true"
     _log_telegram_status()
-    # Production defaults to V3 paper evaluation without the legacy AI gate.
-    os.environ.setdefault("FINAL_AI_APPROVAL_ENABLED", "false")
     _log_ai_status()
     provider = HybridMarketDataProvider()
     # This exact instance is initialized once, then reused by every scan.
