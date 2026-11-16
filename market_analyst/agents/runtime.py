@@ -7,6 +7,7 @@ from math import isfinite
 import os
 from pathlib import Path
 import sqlite3
+import tempfile
 
 
 def timestamp(value):
@@ -135,6 +136,10 @@ class PaperJournal:
                 if name not in columns:
                     db.execute(f'ALTER TABLE v3_paper_trades ADD COLUMN {name} {definition}')
             db.execute("CREATE UNIQUE INDEX IF NOT EXISTS v3_one_open_symbol ON v3_paper_trades(symbol) WHERE status='OPEN'")
+            db.execute('''CREATE TABLE IF NOT EXISTS v3_paper_events (
+                id INTEGER PRIMARY KEY, trade_id INTEGER, at TEXT, event TEXT, detail TEXT)''')
+            db.execute('''CREATE TABLE IF NOT EXISTS v3_paper_reviews (
+                id INTEGER PRIMARY KEY, at TEXT, symbol TEXT, decision TEXT, blockers TEXT)''')
 
     def open(self, candidate, review, now):
         if review.get('decision') != 'PAPER_CANDIDATE' or review.get('live_trading_allowed') is not False:
@@ -154,7 +159,11 @@ class PaperJournal:
                 (candidate.symbol, candidate.side, now.isoformat(), entry, candidate.stop,
                  candidate.stop, candidate.target, candidate.target2, json.dumps(review, allow_nan=False),
                  candidate.estimated_slippage + candidate.extra_cost_price_units, int(candidate.costs_verified)))
-            return cursor.rowcount == 1
+            opened = cursor.rowcount == 1
+            if opened:
+                db.execute('INSERT INTO v3_paper_events(trade_id,at,event,detail) VALUES (?,?,?,?)',
+                           (cursor.lastrowid, now.isoformat(), 'ACILIS', 'PAPER - broker emri gonderilmedi'))
+            return opened
 
     def observe(self, symbol, candles, now, *, bar_seconds=300):
         with closing(sqlite3.connect(self.path)) as db, db:
@@ -181,6 +190,7 @@ class PaperJournal:
                     target = row['tp2'] if partial else row['tp1']
                     hit_target = bar.high >= target if direction == 1 else bar.low <= target
                     status, result = 'OPEN', None
+                    was_partial = partial
                     if hit_stop and hit_target:
                         status = 'AMBIGUOUS'
                     elif hit_stop:
@@ -203,10 +213,75 @@ class PaperJournal:
                     db.execute('''UPDATE v3_paper_trades SET stop=?,partial=?,status=?,net_r=?,last_bar=?,closed_at=? WHERE id=?''',
                                (stop, int(partial), status, result, bar.timestamp.isoformat(),
                                 (bar.timestamp + timedelta(seconds=bar_seconds)).isoformat() if status != 'OPEN' else None, row['id']))
+                    if partial != was_partial or status != 'OPEN':
+                        detail = f'stop={stop}; R={result}'
+                        event = 'TP1_YARIM_KAPANIS_STOP_GIRISE' if partial != was_partial else status
+                        db.execute('INSERT INTO v3_paper_events(trade_id,at,event,detail) VALUES (?,?,?,?)',
+                                   (row['id'], (bar.timestamp+timedelta(seconds=bar_seconds)).isoformat(), event, detail))
                     if status != 'OPEN':
                         break
-                db.execute("UPDATE v3_paper_trades SET status='EXPIRED',closed_at=? WHERE id=? AND status='OPEN' AND opened_at<=?",
+                expired = db.execute("UPDATE v3_paper_trades SET status='EXPIRED',closed_at=? WHERE id=? AND status='OPEN' AND opened_at<=?",
                            (now.isoformat(), row['id'], (now-timedelta(hours=4)).isoformat()))
+                if expired.rowcount:
+                    db.execute('INSERT INTO v3_paper_events(trade_id,at,event,detail) VALUES (?,?,?,?)',
+                               (row['id'], now.isoformat(), 'SURE_DOLDU', 'Sonuc belirsiz; zarar sayilmadi'))
+
+    def record_review(self, review, now):
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute('INSERT INTO v3_paper_reviews(at,symbol,decision,blockers) VALUES (?,?,?,?)',
+                       (now.isoformat(), review['symbol'], review['decision'], ', '.join(review['blockers'])))
+            db.execute('DELETE FROM v3_paper_reviews WHERE id NOT IN (SELECT id FROM v3_paper_reviews ORDER BY id DESC LIMIT 500)')
+
+    def export_notebook(self, *, now=None):
+        """Regenerate an atomic, human-readable view; SQLite is the source of truth."""
+        now = now or datetime.now(UTC)
+        configured = os.getenv('V3_POSITION_NOTEBOOK_PATH', '').strip()
+        output = Path(configured) if configured else Path(self.path).parent / 'v3_pozisyon_defteri.txt'
+        if not output.is_absolute():
+            output = Path(self.path).parent / output
+        if output.resolve() == Path(self.path).resolve():
+            raise ValueError('Notebook path must differ from database path')
+        output.parent.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(self.path)) as db:
+            db.row_factory = sqlite3.Row
+            db.execute('BEGIN')
+            opened = db.execute("SELECT * FROM v3_paper_trades WHERE status='OPEN' ORDER BY id").fetchall()
+            closed = db.execute("SELECT * FROM v3_paper_trades WHERE status!='OPEN' ORDER BY id DESC LIMIT 100").fetchall()
+            events = db.execute('SELECT * FROM v3_paper_events ORDER BY id DESC LIMIT 200').fetchall()
+            reviews = db.execute('SELECT * FROM v3_paper_reviews ORDER BY id DESC LIMIT 50').fetchall()
+        def clean(value):
+            return str(value).replace('\r', ' ').replace('\n', ' ')
+        def position(row):
+            review = json.loads(row['review_json'])
+            sizing = next((f['metrics'] for f in review['findings'] if f['agent']=='risk_manager'), {})
+            return (f"#{row['id']} | {clean(row['symbol'])} {row['side']} | PAPER | {row['status']}\n"
+                    f"Acilis (UTC): {row['opened_at']} | Kapanis (UTC): {row['closed_at'] or '-'}\n"
+                    f"Giris: {row['entry']} | Ilk SL: {row['original_stop']} | Guncel SL: {row['stop']}\n"
+                    f"TP1: {row['tp1']} | TP2: {row['tp2'] if row['tp2'] is not None else '-'} | Yari kapandi: {bool(row['partial'])}\n"
+                    f"Paper miktar: {sizing.get('paper_quantity', 'Dogrulanmadi')} {clean(sizing.get('quantity_unit', ''))}\n"
+                    f"Tahmini sonuc R: {row['net_r'] if row['net_r'] is not None else 'Belirsiz'}\n")
+        lines = ['FOREX V3 - POZISYON TAKIP DEFTERI',
+                 'YALNIZ PAPER SIMULASYON. Gercek broker pozisyonu veya emir kaydi degildir.',
+                 f'Guncelleme (UTC): {now.isoformat()}',
+                 'Bu gorunum otomatik yenilenir. Kalici kayit SQLite veritabanindadir.',
+                 '\nACIK PAPER POZISYONLAR', *([position(r) for r in opened] or ['Acik paper pozisyon yok.']),
+                 '\nSON KAPANAN / BELIRSIZ POZISYONLAR', *([position(r) for r in closed] or ['Henuz kayit yok.']),
+                 '\nSON TAKIP OLAYLARI',
+                 *[f"{r['at']} | #{r['trade_id']} | {r['event']} | {clean(r['detail'])}" for r in reversed(events)],
+                 '\nSON AJAN KARARLARI (BEKLEYEN ADAYLAR DAHIL)',
+                 *[f"{r['at']} | {clean(r['symbol'])} | {r['decision']} | {clean(r['blockers']) or 'Engel yok'}" for r in reversed(reviews)],
+                 '\nNot: Islem yoksa veri/kalender/risk engelleri kontrol edilmelidir. Sentetik testler bu deftere yazilmaz.']
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8-sig', dir=output.parent,
+                                             prefix=output.name+'.', suffix='.tmp', delete=False) as handle:
+                temporary = Path(handle.name)
+                handle.write('\n'.join(lines)+'\n')
+            os.replace(temporary, output)
+        finally:
+            if temporary is not None and temporary.exists():
+                temporary.unlink()
+        return output
 
     def metrics(self):
         with closing(sqlite3.connect(self.path)) as db:
