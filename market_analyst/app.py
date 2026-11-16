@@ -4209,6 +4209,7 @@ def _log_ai_status() -> None:
     trade_model = os.getenv("OPENAI_TRADE_REVIEW_MODEL", "gpt-5")
     web_model = os.getenv("OPENAI_WEB_RESEARCH_MODEL", "gpt-5-mini")
     features_enabled = os.getenv("OPENAI_FEATURES_ENABLED", "false").lower() == "true"
+    final_enabled = os.getenv("FINAL_AI_APPROVAL_ENABLED", "true").strip().lower() == "true"
     LOG.info("NEWS_SOURCE_STATUS | configured_feeds=%s | defaults_active=%s", len(feeds), str(bool(feeds)).lower())
     LOG.info(
         "OPENAI_STATUS | features_enabled=%s | mode=%s | key_present=%s | news_model=%s | trade_review_enabled=%s | "
@@ -4216,14 +4217,14 @@ def _log_ai_status() -> None:
         str(features_enabled).lower(),
         "OPENAI_REVIEW" if features_enabled else "DETERMINISTIC_STRICT",
         str(bool(os.getenv("OPENAI_API_KEY", "").strip())).lower(), news_model,
-        str(features_enabled and os.getenv("AI_TRADE_REVIEW_ENABLED", "true").lower() == "true").lower(),
-        str(features_enabled and os.getenv("AI_TRADE_REVIEW_REQUIRED", "true").lower() == "true").lower(),
+        str(features_enabled and final_enabled and os.getenv("AI_TRADE_REVIEW_ENABLED", "true").lower() == "true").lower(),
+        str(features_enabled and final_enabled and os.getenv("AI_TRADE_REVIEW_REQUIRED", "true").lower() == "true").lower(),
         trade_model,
     )
     LOG.info(
         "WEB_RESEARCH_STATUS | enabled=%s | required=%s | for_a=%s | for_a_plus=%s | cache_seconds=%s",
-        str(features_enabled and os.getenv("AI_WEB_RESEARCH_ENABLED", "true").lower() == "true").lower(),
-        str(features_enabled and os.getenv("AI_WEB_RESEARCH_REQUIRED", "true").lower() == "true").lower(),
+        str(features_enabled and final_enabled and os.getenv("AI_WEB_RESEARCH_ENABLED", "true").lower() == "true").lower(),
+        str(features_enabled and final_enabled and os.getenv("AI_WEB_RESEARCH_REQUIRED", "true").lower() == "true").lower(),
         os.getenv("AI_WEB_RESEARCH_FOR_A", "false").lower(),
         os.getenv("AI_WEB_RESEARCH_FOR_A_PLUS", "true").lower(),
         os.getenv("AI_WEB_RESEARCH_CACHE_SEC", "1800"),
