@@ -284,12 +284,14 @@ class FinancialModelingPrepCalendarSource:
     """FMP economic calendar adapter returning source-attributed V2 events."""
 
     BASE_URL = "https://financialmodelingprep.com/stable/economic-calendar"
+    last_fetch_verified = False
 
     def __init__(self, api_key: str | None = None, timeout_seconds: int = 15) -> None:
         self.api_key = api_key or os.getenv("FMP_API_KEY", "").strip()
         self.timeout_seconds = timeout_seconds
 
     def fetch(self, start: datetime, end: datetime) -> Sequence[EconomicEvent]:
+        self.last_fetch_verified = False
         if not self.api_key:
             return ()
         query = urlencode({"from": start.date().isoformat(), "to": end.date().isoformat(), "apikey": self.api_key})
@@ -301,16 +303,21 @@ class FinancialModelingPrepCalendarSource:
             return ()
         if not isinstance(payload, list):
             return ()
+        complete = True
         events: list[EconomicEvent] = []
         for item in payload:
             if not isinstance(item, Mapping):
+                complete = False
                 continue
             scheduled_at = _parse_provider_timestamp(item.get("date") or item.get("datetime"))
             if scheduled_at is None:
+                complete = False
                 continue
             currency = str(item.get("currency") or "").upper()
             country = str(item.get("country") or item.get("countryLabel") or "").upper()
             affected = tuple(token for token in (currency, country) if token)
+            if not affected or str(item.get('impact') or item.get('importance') or '').lower() not in {'low', 'medium', 'high'}:
+                complete = False
             events.append(EconomicEvent(
                 title=str(item.get("event") or item.get("name") or "Economic event"),
                 scheduled_at=scheduled_at,
@@ -322,6 +329,7 @@ class FinancialModelingPrepCalendarSource:
                 forecast=_string_or_none(item.get("estimate") or item.get("forecast")),
                 previous=_string_or_none(item.get("previous")),
             ))
+        self.last_fetch_verified = complete
         return tuple(events)
 
 
@@ -875,3 +883,4 @@ def _fresh_observation(item: MacroObservation, now: datetime) -> bool:
 
 def _strength(item: MacroObservation) -> int:
     return min(100, max(15, round(abs(item.change_percent) * 35)))
+

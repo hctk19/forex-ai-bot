@@ -1,6 +1,7 @@
 from .core import Finding
 
 def evaluate(c):
-    # Profitability cannot be inferred from one candidate. Journal integration
-    # and out-of-sample backtesting are separate prerequisites.
-    return Finding("performance", True, "PERFORMANCE_UNVERIFIED_BACKTEST_REQUIRED")
+    metrics = c.paper_metrics
+    reason = 'PAPER_SAMPLE_INSUFFICIENT' if metrics.get('sample', 0) < 20 else 'PAPER_STATISTICS_ONLY_NOT_LIVE_EXPECTANCY'
+    return Finding('performance', True, reason, metrics)
+

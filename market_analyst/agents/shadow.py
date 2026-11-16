@@ -11,7 +11,8 @@ from .supervisor import review_candidate
 
 LOG = logging.getLogger("market_analyst.agents")
 
-def observe_analysis(analysis, execution, *, now=None):
+def observe_analysis(analysis, execution, *, now=None, calendar_batch=None,
+                     related_events=(), news_sources_verified=False, journal=None):
     now = now or datetime.now(UTC)
     idea = getattr(analysis, "trade_idea", None)
     side = getattr(getattr(analysis, "decision", None), "value", "")
@@ -32,8 +33,16 @@ def observe_analysis(analysis, execution, *, now=None):
     h1 = trends.get("1h", {}) if isinstance(trends, Mapping) else {}
     trend = h1.get("direction", "unknown") if isinstance(h1, Mapping) else "unknown"
     trend = getattr(trend, "value", trend)
-    # Conservative: no verified calendar clearance or broker contract size
-    # is available in this bridge, so the supervisor must NOT approve trades.
+    from .runtime import calendar_clearance, load_sizing
+    news_status, news_blocked = calendar_clearance(calendar_batch, related_events, now)
+    if not news_sources_verified and not news_blocked:
+        news_status = 'unknown'
+    bid, ask = getattr(execution, 'bid', None), getattr(execution, 'ask', None)
+    current_reference = (bid + ask) / 2 if bid is not None and ask is not None else None
+    sizing, sizing_status = load_sizing(str(getattr(analysis, 'asset', '')), now,
+                                       current_reference=current_reference)
+    LOG.info('V3_INPUT_STATUS | symbol=%s | calendar=%s | sizing=%s',
+             getattr(analysis, 'asset', ''), news_status, sizing_status)
     candidate = Candidate(
         symbol=str(getattr(analysis, "asset", "")),
         side=side,
@@ -48,13 +57,17 @@ def observe_analysis(analysis, execution, *, now=None):
         trend=str(trend),
         atr=float(getattr(idea, "setup_atr", None) or
                   (technical.get("setup_atr", 0) if isinstance(technical, Mapping) else 0) or 0),
-        news_status="unknown",
-        equity=0,
-        contract_value_per_price_unit=0,
+        news_status=news_status, news_blocked=news_blocked,
+        target2=float(idea.targets[1]) if len(idea.targets) > 1 else None,
+        paper_metrics=journal.metrics() if journal else {},
+        **sizing,
     )
     result = review_candidate(candidate)
     LOG.info("V3_SHADOW_REVIEW | symbol=%s | side=%s | result=%s | blockers=%s | live_allowed=false",
              candidate.symbol, side, result["decision"], ",".join(result["blockers"]))
     LOG.info("V3_SHADOW_DECISIONS | %s", json.dumps(result, allow_nan=False))
+    if journal is not None:
+        opened = journal.open(candidate, result, now)
+        LOG.info('V3_PAPER_JOURNAL | symbol=%s | opened=%s | live_allowed=false', candidate.symbol, opened)
     return result
 

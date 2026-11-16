@@ -1,6 +1,8 @@
 from .core import Finding, positive_finite, nonnegative_finite
 
 def evaluate(c, *, min_net_rr=1.5, max_risk_fraction=0.005):
+    if c.side not in {'BUY', 'SELL'} or not positive_finite(c.entry, c.stop, c.target, c.bid, c.ask):
+        return Finding('risk_manager', False, 'INVALID_RISK_MARKET_INPUT')
     if not positive_finite(c.equity, c.contract_value_per_price_unit, min_net_rr, max_risk_fraction):
         return Finding("risk_manager", False, "POSITION_SIZING_INPUT_UNAVAILABLE")
     if not nonnegative_finite(c.estimated_slippage, c.extra_cost_price_units):
@@ -27,4 +29,16 @@ def evaluate(c, *, min_net_rr=1.5, max_risk_fraction=0.005):
     units = risk_budget / (loss * c.contract_value_per_price_unit)
     if not positive_finite(units):
         return Finding("risk_manager", False, "INVALID_POSITION_SIZE")
-    return Finding("risk_manager", True, "PAPER_RISK_APPROVED", {"net_rr": round(rr, 4), "max_units_unrounded": units, "risk_budget": risk_budget, "entry_reference": executable_entry, "spread": spread})
+    metrics = {"net_rr": round(rr, 4), "max_units_unrounded": units, "risk_budget": risk_budget, "entry_reference": executable_entry, "spread": spread}
+    if any((c.quantity_step, c.minimum_quantity, c.maximum_quantity)):
+        if not positive_finite(c.quantity_step, c.minimum_quantity, c.maximum_quantity):
+            return Finding('risk_manager', False, 'INVALID_BROKER_QUANTITY_LIMITS')
+        from .runtime import rounded_quantity
+        quantity = rounded_quantity(units, c.quantity_step, c.minimum_quantity, c.maximum_quantity)
+        if quantity <= 0:
+            return Finding('risk_manager', False, 'MINIMUM_QUANTITY_EXCEEDS_RISK_BUDGET')
+        metrics['paper_quantity'] = quantity
+        metrics['quantity_unit'] = c.quantity_unit
+        metrics['rounded_risk'] = quantity * loss * c.contract_value_per_price_unit
+    return Finding("risk_manager", True, "PAPER_RISK_APPROVED", metrics)
+
