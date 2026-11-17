@@ -50,7 +50,8 @@ def build_candidate(analysis, snapshot, *, now, calendar_batch, related_events,
         quantity_step=.000001, minimum_quantity=.000001,
         maximum_quantity=1e12, quantity_unit="DEMO_PRICE_UNIT",
         costs_verified=False, reference_only=True,
-        paper_metrics=journal.metrics(),
+        confidence=float(analysis.confidence),
+        paper_metrics=journal.feedback(analysis.asset, analysis.decision.value, analysis.regime.value),
     )
 
 
