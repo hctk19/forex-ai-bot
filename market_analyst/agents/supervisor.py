@@ -15,6 +15,7 @@ def review_candidate(candidate: Candidate) -> dict:
                               'INVALID_AGENT_INPUT')
         findings.append(finding)
     blockers = [f.reason for f in findings if not f.passed]
+    from .team import feedback_round
     return {
         "symbol": candidate.symbol,
         "side": candidate.side,
@@ -24,6 +25,7 @@ def review_candidate(candidate: Candidate) -> dict:
         "ai_api_required": False,
         "blockers": blockers,
         "findings": [asdict(f) for f in findings],
+        "collaboration": feedback_round(candidate, findings),
         **({"reference_only": True} if candidate.reference_only else {}),
     }
 
