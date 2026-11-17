@@ -1,0 +1,42 @@
+"""Explicit peer messages between deterministic agents; no LLM or self-modifying code."""
+from math import isfinite
+from .core import Finding
+
+def feedback_round(candidate, findings):
+    by_name = {f.agent: f for f in findings}
+    for name in ('market_scanner', 'macro_news', 'execution'):
+        by_name.setdefault(name, Finding(name, False, 'AGENT_REPORT_UNAVAILABLE'))
+    messages = []
+    def send(sender, recipient, issue, action):
+        messages.append(dict(sender=sender, recipient=recipient, issue=issue, action=action))
+    for finding in findings:
+        if not finding.passed:
+            send(finding.agent, 'supervisor', finding.reason, 'VETO_PAPER_ENTRY')
+    if not by_name['market_scanner'].passed:
+        send('market_scanner', 'strategy', 'MARKET_EVIDENCE_UNUSABLE', 'WAIT_FOR_CURRENT_DATA')
+    if not by_name['macro_news'].passed:
+        send('macro_news', 'strategy', 'CALENDAR_RISK_UNRESOLVED', 'DO_NOT_OVERRIDE_NEWS_VETO')
+    execution = by_name['execution'].metrics
+    if execution.get('stop_atr') is not None:
+        send('execution', 'risk_manager', 'STOP_AND_ENTRY_DISTANCE_AUDIT',
+             {'stop_atr': execution['stop_atr'], 'entry_distance_atr': execution.get('entry_distance_atr')})
+    metrics = candidate.paper_metrics if isinstance(candidate.paper_metrics, dict) else {}
+    cohort = metrics.get('cohort', {})
+    cohort = cohort if isinstance(cohort, dict) else {}
+    sample, mean = cohort.get('sample', 0), cohort.get('mean_r')
+    if sample and isinstance(mean, (int, float)) and isfinite(mean) and mean < 0:
+        send('performance', 'strategy', 'NEGATIVE_MATCHED_COHORT',
+             {'sample': sample, 'mean_r': mean, 'instruction': 'TEST_FILTER_IN_SEPARATE_PAPER_LAB'})
+        send('strategy', 'performance', 'FILTER_HYPOTHESES',
+             ['confidence_72', 'stop_atr_125'])
+    send('trade_manager', 'performance', 'OUTCOME_ACCOUNTING',
+         'COUNT_ONLY_RESOLVED_TRADES_KEEP_OPEN_AND_AMBIGUOUS_SEPARATE')
+    send('risk_manager', 'supervisor', 'CAPITAL_AUTHORITY',
+         'NO_BROKER_ORDERS_NO_RISK_INCREASE_NO_AUTOMATIC_POLICY_PROMOTION')
+    send('supervisor', 'all', 'PEER_REVIEW_RESOLUTION',
+         'WAIT' if any(not f.passed for f in findings) else 'PAPER_ONLY_WITH_FROZEN_POLICY')
+    return dict(mode='DETERMINISTIC_PEER_FEEDBACK', llm_calls=0,
+                agents=[f.agent for f in findings]+['supervisor'],
+                rounds=[{'stage': 'independent_review', 'reports': len(findings)},
+                        {'stage': 'peer_feedback', 'messages': messages}],
+                automatic_code_changes=False, automatic_policy_promotion=False)

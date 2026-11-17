@@ -3,6 +3,7 @@ from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, ROUND_DOWN
 import json
+import logging
 from math import isfinite
 import os
 from pathlib import Path
@@ -123,8 +124,9 @@ def rounded_quantity(units, step, minimum, maximum):
 
 class PaperJournal:
     """Simulated fills only; no claim that a human or broker opened a trade."""
-    def __init__(self, path):
+    def __init__(self, path, *, team_lab=True):
         self.path = str(path)
+        self.team_lab = team_lab
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute('''CREATE TABLE IF NOT EXISTS v3_paper_trades (
                 id INTEGER PRIMARY KEY, symbol TEXT, side TEXT, opened_at TEXT,
@@ -140,6 +142,9 @@ class PaperJournal:
                 id INTEGER PRIMARY KEY, trade_id INTEGER, at TEXT, event TEXT, detail TEXT)''')
             db.execute('''CREATE TABLE IF NOT EXISTS v3_paper_reviews (
                 id INTEGER PRIMARY KEY, at TEXT, symbol TEXT, decision TEXT, blockers TEXT)''')
+
+            db.execute('''CREATE TABLE IF NOT EXISTS v3_agent_team_sessions (
+                id INTEGER PRIMARY KEY, at TEXT, symbol TEXT, review_json TEXT)''')
 
             db.execute('''CREATE TABLE IF NOT EXISTS v3_paper_notifications (
                 trade_id INTEGER PRIMARY KEY, symbol TEXT, side TEXT, body TEXT,
@@ -233,6 +238,7 @@ class PaperJournal:
         return summary
 
     def observe(self, symbol, candles, now, *, bar_seconds=300):
+        candles = tuple(candles)
         with closing(sqlite3.connect(self.path)) as db, db:
             db.row_factory = sqlite3.Row
             rows = db.execute("SELECT * FROM v3_paper_trades WHERE symbol=? AND status IN ('OPEN','TRACKING')", (symbol,)).fetchall()
@@ -291,11 +297,45 @@ class PaperJournal:
                     if status != active_status:
                         break
 
+        if self.team_lab:
+            try:
+                from .lab import AgentLab
+                AgentLab(self.path).observe(symbol, candles, now, bar_seconds)
+            except Exception:
+                logging.getLogger(__name__).exception('V3_AGENT_LAB_OBSERVATION_FAILED')
+
     def record_review(self, review, now):
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute('INSERT INTO v3_paper_reviews(at,symbol,decision,blockers) VALUES (?,?,?,?)',
                        (now.isoformat(), review['symbol'], review['decision'], ', '.join(review['blockers'])))
             db.execute('DELETE FROM v3_paper_reviews WHERE id NOT IN (SELECT id FROM v3_paper_reviews ORDER BY id DESC LIMIT 500)')
+            if self.team_lab and review.get('collaboration'):
+                db.execute('INSERT INTO v3_agent_team_sessions(at,symbol,review_json) VALUES (?,?,?)',
+                           (now.isoformat(), review['symbol'], json.dumps(review, allow_nan=False)))
+                db.execute('DELETE FROM v3_agent_team_sessions WHERE id NOT IN (SELECT id FROM v3_agent_team_sessions ORDER BY id DESC LIMIT 1000)')
+
+    def feedback(self, symbol, side, regime):
+        metrics = self.metrics()
+        with closing(sqlite3.connect(self.path)) as db:
+            rows = db.execute("SELECT net_r,review_json FROM v3_paper_trades WHERE symbol=? AND side=? AND status='CLOSED' ORDER BY closed_at,id", (symbol, side)).fetchall()
+        values = []
+        for result, review_json in rows:
+            review = json.loads(review_json)
+            matched = next((f['metrics'].get('regime') for f in review.get('findings', ()) if f['agent']=='strategy'), None)
+            if matched == regime:
+                values.append(result)
+        metrics['cohort'] = dict(symbol=symbol, side=side, regime=regime, sample=len(values),
+                                mean_r=sum(values)/len(values) if values else None,
+                                total_r=sum(values), sufficient=len(values)>=30)
+        return metrics
+
+    def consider_team_experiments(self, candidate, review, now):
+        if self.team_lab:
+            try:
+                from .lab import AgentLab
+                AgentLab(self.path).consider(candidate, review, now)
+            except Exception:
+                logging.getLogger(__name__).exception('V3_AGENT_LAB_CONSIDER_FAILED')
 
     def export_notebook(self, *, now=None):
         """Regenerate an atomic, human-readable view; SQLite is the source of truth."""
@@ -325,6 +365,11 @@ class PaperJournal:
                     f"TP1: {row['tp1']} | TP2: {row['tp2'] if row['tp2'] is not None else '-'} | Yari kapandi: {bool(row['partial'])}\n"
                     f"Paper miktar: {sizing.get('paper_quantity', 'Dogrulanmadi')} {clean(sizing.get('quantity_unit', ''))}\n"
                     f"Tahmini sonuc R: {row['net_r'] if row['net_r'] is not None else 'Belirsiz'}\n")
+        team_lines = []
+        if self.team_lab:
+            from .lab import AgentLab
+            team_lines = ['\nAJAN DENEY RAPORU - OTOMATIK TERFI YOK',
+                          json.dumps(AgentLab(self.path).report(), ensure_ascii=True, allow_nan=False)]
         lines = ['FOREX V3 - POZISYON TAKIP DEFTERI',
                  'YALNIZ PAPER SIMULASYON. Gercek broker pozisyonu veya emir kaydi degildir.',
                  f'Guncelleme (UTC): {now.isoformat()}',
@@ -336,6 +381,7 @@ class PaperJournal:
                  '\nSON AJAN KARARLARI (BEKLEYEN ADAYLAR DAHIL)',
                  *[f"{r['at']} | {clean(r['symbol'])} | {r['decision']} | {clean(r['blockers']) or 'Engel yok'}" for r in reversed(reviews)],
                  '\nNot: Islem yoksa veri/kalender/risk engelleri kontrol edilmelidir. Sentetik testler bu deftere yazilmaz.']
+        lines.extend(team_lines)
         temporary = None
         try:
             with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8-sig', dir=output.parent,

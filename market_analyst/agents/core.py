@@ -29,6 +29,7 @@ class Candidate:
     quantity_unit: str = 'UNVERIFIED'
     costs_verified: bool = False
     reference_only: bool = False
+    confidence: float = 0.0
 
 @dataclass(frozen=True)
 class Finding:
