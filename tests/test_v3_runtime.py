@@ -139,10 +139,11 @@ class RuntimeTests(unittest.TestCase):
         self.journal.observe('TEST', (self.bar(-1, high=104), self.bar(1, high=104)), self.now+timedelta(minutes=6))
         self.assertEqual(self.journal.metrics()['open'], 1)
 
-    def test_expired_is_not_a_loss(self):
+    def test_tracking_does_not_expire_or_invent_a_result(self):
         self.open()
         self.journal.observe('TEST', (), self.now+timedelta(hours=5))
-        self.assertEqual(self.journal.metrics()['expired'], 1)
+        self.assertEqual(self.journal.metrics()['expired'], 0)
+        self.assertEqual(self.journal.metrics()['open'], 1)
         self.assertEqual(self.journal.metrics()['sample'], 0)
 
     def test_fmp_success_and_failure_are_distinguished(self):
@@ -258,3 +259,5 @@ class RuntimeTests(unittest.TestCase):
         with patch.dict(os.environ, {'V3_POSITION_NOTEBOOK_PATH':self.journal.path}):
             with self.assertRaises(ValueError):
                 self.journal.export_notebook()
+
+
