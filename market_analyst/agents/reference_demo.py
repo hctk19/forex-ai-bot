@@ -18,7 +18,7 @@ def build_candidate(analysis, snapshot, *, now, calendar_batch, related_events,
     bar = snapshot.get(Timeframe.M5).candles[-1]
     closed_at = bar.timestamp + timedelta(minutes=5)
     age = (now-closed_at).total_seconds()
-    if not 0 <= age <= 600:
+    if not 0 <= age <= 300:
         raise ValueError("REFERENCE_CANDLE_NOT_CURRENT")
     idea = analysis.trade_idea
     atr = float(idea.setup_atr or 0)
@@ -52,3 +52,5 @@ def build_candidate(analysis, snapshot, *, now, calendar_batch, related_events,
         costs_verified=False, reference_only=True,
         paper_metrics=journal.metrics(),
     )
+
+

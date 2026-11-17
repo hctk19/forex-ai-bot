@@ -140,6 +140,12 @@ def test_reference_gate_never_calls_broker_execution_check(reference, monkeypatc
         s.analysis, None, now=NOW, journal=s.journal, snapshot=s.snapshot,
         calendar_batch=s.batch, news_sources_verified=True)
     assert result["paper_opened"] is True
+    assert result['entry_audit']['reference_age_seconds'] == 60
+    import sqlite3
+    with sqlite3.connect(s.journal.path) as db:
+        stored = json.loads(db.execute('SELECT review_json FROM v3_paper_trades').fetchone()[0])
+    assert stored['entry_audit']['reference_candle_at'] == s.bar.timestamp.isoformat()
+    assert stored['entry_audit']['assumed_costs'] is True
     broker.assert_not_called()
 
 def test_context_resolution_is_narrow_and_requires_real_math():
