@@ -101,7 +101,7 @@ def test_reference_demo_has_disclosed_units_costs_and_no_broker_sizing(reference
     assert c.quote_age_seconds == 60
     assert not r["live_trading_allowed"] and not r["telegram_live_signal_allowed"]
     message = paper_notification_text(c, r, trade_id=1)
-    assert "spread/kayma varsay�md�r" in message and "broker lotu de�ildir" in message
+    assert "spread/kayma varsayımdır" in message and "broker lotu değildir" in message
 
 @pytest.mark.parametrize("failure", ["stale", "future", "missing_m5", "invalid_price", "invalid_atr", "bad_equity"])
 def test_bad_reference_data_is_rejected(reference, monkeypatch, failure):
@@ -164,5 +164,3 @@ def test_isolated_selfcheck_exercises_agents_delivery_and_tracking():
     assert result["agents_passed"] == 7 and result["tracking_closed"] == 1
     assert result["broker_orders"] == 0 and result["isolated"]
     assert "SELFTEST-SYNTHETIC" in notify.call_args.args[0]
-
-
