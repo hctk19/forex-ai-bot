@@ -144,6 +144,14 @@ class PaperJournal:
             db.execute('''CREATE TABLE IF NOT EXISTS v3_paper_notifications (
                 trade_id INTEGER PRIMARY KEY, symbol TEXT, side TEXT, body TEXT,
                 status TEXT DEFAULT 'PENDING', attempted_at TEXT, sent_at TEXT, error TEXT)''')
+            # Resume legacy timeouts without overwriting a newer OPEN position.
+            # TRACKING is an active historical simulation, never a new notice/order.
+            resumed = db.execute("SELECT id FROM v3_paper_trades WHERE status='EXPIRED' AND net_r IS NULL").fetchall()
+            for (trade_id,) in resumed:
+                db.execute("UPDATE v3_paper_trades SET status='TRACKING',closed_at=NULL WHERE id=?", (trade_id,))
+                db.execute('INSERT INTO v3_paper_events(trade_id,at,event,detail) VALUES (?,?,?,?)',
+                           (trade_id, datetime.now(UTC).isoformat(), 'TAKIP_YENIDEN_BASLADI',
+                            'Eski sure siniri kaldirildi; ilk seviyeler ve son mum korunuyor'))
 
     def open(self, candidate, review, now, *, queue_notification=False):
         if review.get('decision') != 'PAPER_CANDIDATE' or review.get('live_trading_allowed') is not False:
@@ -155,7 +163,14 @@ class PaperJournal:
         with closing(sqlite3.connect(self.path)) as db, db:
             # Enforce the portfolio limit transactionally as well as in the reviewer.
             db.execute('BEGIN IMMEDIATE')
-            if db.execute("SELECT COUNT(*) FROM v3_paper_trades WHERE status='OPEN'").fetchone()[0] >= 5:
+            if db.execute("SELECT COUNT(*) FROM v3_paper_trades WHERE status IN ('OPEN','TRACKING')").fetchone()[0] >= 5:
+                return False
+            if db.execute("SELECT 1 FROM v3_paper_trades WHERE symbol=? AND status IN ('OPEN','TRACKING')", (candidate.symbol,)).fetchone():
+                return False
+            # Apply the agreed 180-minute directional cooldown to PAPER too.
+            recent = db.execute("SELECT opened_at,closed_at FROM v3_paper_trades WHERE symbol=? AND side=?", (candidate.symbol, candidate.side)).fetchall()
+            if any(when is not None and (now-when).total_seconds() < 10800
+                   for record in recent for when in map(timestamp, record)):
                 return False
             cursor = db.execute('''INSERT OR IGNORE INTO v3_paper_trades
                 (symbol,side,opened_at,entry,original_stop,stop,tp1,tp2,review_json,friction,costs_verified)
@@ -220,7 +235,7 @@ class PaperJournal:
     def observe(self, symbol, candles, now, *, bar_seconds=300):
         with closing(sqlite3.connect(self.path)) as db, db:
             db.row_factory = sqlite3.Row
-            rows = db.execute("SELECT * FROM v3_paper_trades WHERE symbol=? AND status='OPEN'", (symbol,)).fetchall()
+            rows = db.execute("SELECT * FROM v3_paper_trades WHERE symbol=? AND status IN ('OPEN','TRACKING')", (symbol,)).fetchall()
             for row in rows:
                 opened = timestamp(row['opened_at'])
                 stop, partial = row['stop'], bool(row['partial'])
@@ -235,13 +250,11 @@ class PaperJournal:
                     if (bar.timestamp < opened or bar.timestamp + timedelta(seconds=bar_seconds) > now
                             or row['last_bar'] and bar.timestamp <= timestamp(row['last_bar'])):
                         continue
-                    deadline = opened + timedelta(hours=4)
-                    if bar.timestamp + timedelta(seconds=bar_seconds) > deadline:
-                        break
                     hit_stop = bar.low <= stop if direction == 1 else bar.high >= stop
                     target = row['tp2'] if partial else row['tp1']
                     hit_target = bar.high >= target if direction == 1 else bar.low <= target
-                    status, result = 'OPEN', None
+                    active_status = row['status']
+                    status, result = active_status, None
                     was_partial = partial
                     if hit_stop and hit_target:
                         status = 'AMBIGUOUS'
@@ -264,19 +277,14 @@ class PaperJournal:
                             status = 'CLOSED'
                     db.execute('''UPDATE v3_paper_trades SET stop=?,partial=?,status=?,net_r=?,last_bar=?,closed_at=? WHERE id=?''',
                                (stop, int(partial), status, result, bar.timestamp.isoformat(),
-                                (bar.timestamp + timedelta(seconds=bar_seconds)).isoformat() if status != 'OPEN' else None, row['id']))
-                    if partial != was_partial or status != 'OPEN':
+                                (bar.timestamp + timedelta(seconds=bar_seconds)).isoformat() if status != active_status else None, row['id']))
+                    if partial != was_partial or status != active_status:
                         detail = f'stop={stop}; R={result}'
                         event = 'TP1_YARIM_KAPANIS_STOP_GIRISE' if partial != was_partial else status
                         db.execute('INSERT INTO v3_paper_events(trade_id,at,event,detail) VALUES (?,?,?,?)',
                                    (row['id'], (bar.timestamp+timedelta(seconds=bar_seconds)).isoformat(), event, detail))
-                    if status != 'OPEN':
+                    if status != active_status:
                         break
-                expired = db.execute("UPDATE v3_paper_trades SET status='EXPIRED',closed_at=? WHERE id=? AND status='OPEN' AND opened_at<=?",
-                           (now.isoformat(), row['id'], (now-timedelta(hours=4)).isoformat()))
-                if expired.rowcount:
-                    db.execute('INSERT INTO v3_paper_events(trade_id,at,event,detail) VALUES (?,?,?,?)',
-                               (row['id'], now.isoformat(), 'SURE_DOLDU', 'Sonuc belirsiz; zarar sayilmadi'))
 
     def record_review(self, review, now):
         with closing(sqlite3.connect(self.path)) as db, db:
@@ -297,8 +305,8 @@ class PaperJournal:
         with closing(sqlite3.connect(self.path)) as db:
             db.row_factory = sqlite3.Row
             db.execute('BEGIN')
-            opened = db.execute("SELECT * FROM v3_paper_trades WHERE status='OPEN' ORDER BY id").fetchall()
-            closed = db.execute("SELECT * FROM v3_paper_trades WHERE status!='OPEN' ORDER BY id DESC LIMIT 100").fetchall()
+            opened = db.execute("SELECT * FROM v3_paper_trades WHERE status IN ('OPEN','TRACKING') ORDER BY id").fetchall()
+            closed = db.execute("SELECT * FROM v3_paper_trades WHERE status NOT IN ('OPEN','TRACKING') ORDER BY id DESC LIMIT 100").fetchall()
             events = db.execute('SELECT * FROM v3_paper_events ORDER BY id DESC LIMIT 200').fetchall()
             reviews = db.execute('SELECT * FROM v3_paper_reviews ORDER BY id DESC LIMIT 50').fetchall()
         def clean(value):
@@ -345,8 +353,10 @@ class PaperJournal:
             equity += result
             peak = max(peak, equity)
             drawdown = max(drawdown, peak-equity)
-        return dict(mode='PAPER_SIMULATION', sample=len(results), open=statuses.get('OPEN', 0),
+        return dict(mode='PAPER_SIMULATION', sample=len(results), open=statuses.get('OPEN', 0)+statuses.get('TRACKING', 0),
                     ambiguous=statuses.get('AMBIGUOUS', 0), expired=statuses.get('EXPIRED', 0),
                     win_rate=(sum(v > 0 for v in results)/len(results) if results else None),
                     mean_r=(sum(results)/len(results) if results else None), total_r=sum(results),
                     max_drawdown_r=drawdown, costs_included=costs_verified, profitability_verified=False)
+
+
