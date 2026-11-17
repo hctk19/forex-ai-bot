@@ -24,5 +24,6 @@ def review_candidate(candidate: Candidate) -> dict:
         "ai_api_required": False,
         "blockers": blockers,
         "findings": [asdict(f) for f in findings],
+        **({"reference_only": True} if candidate.reference_only else {}),
     }
 

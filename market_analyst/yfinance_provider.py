@@ -769,7 +769,7 @@ class YFinanceProvider:
             raise MarketDataUnavailable(f"{symbol} macro context requires two completed daily candles.")
         previous, latest = candles[-2], candles[-1]
         change = (latest.close / previous.close - 1) * 100 if previous.close else 0.0
-        return MacroObservation(symbol, latest.close, change, datetime.now(UTC), "Yahoo Finance kapanmış günlük mumları")
+        return MacroObservation(symbol, latest.close, change, latest.timestamp + timedelta(days=1), "Yahoo Finance kapanmış günlük mumları; zaman damgası mum kapanışıdır")
 
     def reset_scan_metrics(self) -> None:
         self._metrics = _empty_metrics()

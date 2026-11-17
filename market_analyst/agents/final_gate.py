@@ -7,7 +7,7 @@ from .shadow import observe_analysis
 LOG = logging.getLogger("market_analyst.agents")
 
 def finalize_candidate(analysis, execution, *, now, journal, calendar_batch=None,
-                       related_events=(), news_sources_verified=False):
+                       related_events=(), news_sources_verified=False, snapshot=None):
     if analysis.decision not in {Decision.BUY, Decision.SELL}:
         return None
     def blocked(reasons):
@@ -26,17 +26,53 @@ def finalize_candidate(analysis, execution, *, now, journal, calendar_batch=None
         return blocked(["QUALITY_THRESHOLD"])
     safety = assess_signal_safety(analysis)
     # Former AI-only exceptions are rejected, not silently converted to approvals.
-    if not safety.passed or safety.hard_blockers or safety.soft_flags:
+    if not safety.passed or safety.hard_blockers or (safety.soft_flags and not _resolved_context(analysis, safety.soft_flags)):
         return blocked(["UNRESOLVED_CONTEXT_RISK", *safety.hard_blockers, *safety.soft_flags])
-    live = assess_live_execution(analysis, execution, now=now)
-    if not live.passed or live.details.get("manual_price_verification_required"):
-        return blocked(["FINAL_EXECUTION_UNVERIFIED", *live.blockers])
-    result = observe_analysis(
-        analysis, execution, now=now, calendar_batch=calendar_batch,
-        related_events=related_events, news_sources_verified=news_sources_verified,
-        journal=journal, queue_notification=True,
-    )
+    from .reference_demo import enabled, build_candidate
+    if enabled():
+        from .supervisor import review_candidate
+        try:
+            candidate = build_candidate(
+                analysis, snapshot, now=now, calendar_batch=calendar_batch,
+                related_events=related_events, news_sources_verified=news_sources_verified,
+                journal=journal,
+            )
+        except (ValueError, TypeError, AttributeError, KeyError, IndexError) as exc:
+            return blocked(["REFERENCE_DEMO_INPUT_UNAVAILABLE", type(exc).__name__])
+        result = review_candidate(candidate)
+        journal.record_review(result, now)
+        result["paper_opened"] = journal.open(candidate, result, now, queue_notification=True)
+    else:
+        live = assess_live_execution(analysis, execution, now=now)
+        if not live.passed or live.details.get("manual_price_verification_required"):
+            return blocked(["FINAL_EXECUTION_UNVERIFIED", *live.blockers])
+        result = observe_analysis(
+            analysis, execution, now=now, calendar_batch=calendar_batch,
+            related_events=related_events, news_sources_verified=news_sources_verified,
+            journal=journal, queue_notification=True,
+        )
     LOG.info("V3_FINAL_GATE | symbol=%s | result=%s | paper_opened=%s | live_allowed=false",
              analysis.asset, result["decision"] if result else "WAIT",
              bool(result and result.get("paper_opened")))
     return result
+
+def _resolved_context(analysis, flags):
+    """Resolve only already-confirmed HTF target/watch timing; never waive math."""
+    allowed = {"TARGET_MICRO_ZONE_BYPASS", "CONFIRMED_WATCH_BREAKOUT"}
+    if not flags or any(str(flag).split(":", 1)[0] not in allowed for flag in flags):
+        return False
+    context = analysis.review_context
+    validation = getattr(analysis, "trade_plan_validation", None)
+    try:
+        return bool(
+            analysis.confidence >= 64 and validation is not None and validation.is_valid
+            and validation.tp_rr_values and validation.tp_rr_values[0] >= 1.5
+            and float(context.get("trend_alignment_score", 0)) >= 90
+            and float(context.get("trend_dominant_weight", 0)) >= 80
+            and float(context.get("trend_opposing_weight", 100)) <= 10
+            and context.get("confirmation_tier") in {"NORMAL_CONFIRMATION", "STRONG_CONFIRMATION"}
+            and str(context.get("target_micro_zone_selected_source", "")).startswith(
+                ("M15 ", "H1 ", "H4 ", "Daily ", "Weekly "))
+        )
+    except (TypeError, ValueError):
+        return False

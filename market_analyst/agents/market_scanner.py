@@ -6,6 +6,9 @@ def evaluate(c):
         return Finding("market_scanner", False, "INVALID_OR_MISSING_MARKET_DATA")
     if c.bid > c.ask:
         return Finding("market_scanner", False, "CROSSED_QUOTE")
-    if c.quote_age_seconds > 30:
+    maximum_age = 600 if c.reference_only else 30
+    if c.quote_age_seconds > maximum_age:
         return Finding("market_scanner", False, "STALE_QUOTE")
-    return Finding("market_scanner", True, "MARKET_DATA_VALID")
+    return Finding("market_scanner", True,
+                   "COMPLETED_CANDLE_REFERENCE_ONLY" if c.reference_only else "MARKET_DATA_VALID",
+                   {"reference_only": c.reference_only, "age_seconds": c.quote_age_seconds})
