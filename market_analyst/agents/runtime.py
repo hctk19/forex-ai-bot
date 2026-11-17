@@ -256,9 +256,12 @@ class PaperJournal:
                     active_status = row['status']
                     status, result = active_status, None
                     was_partial = partial
+                    exit_reason = None
                     if hit_stop and hit_target:
                         status = 'AMBIGUOUS'
+                        exit_reason = 'SAME_BAR_TP_SL'
                     elif hit_stop:
+                        exit_reason = 'SL_AFTER_TP1' if partial else 'SL'
                         # Gap through stop uses the worse bar-open price.
                         fill = min(stop, bar.open) if direction == 1 else max(stop, bar.open)
                         result = (direction * (fill - row['entry']) - friction) / risk
@@ -269,9 +272,11 @@ class PaperJournal:
                             # Move the stop only for subsequent candles; never assume intrabar order.
                             if (bar.high >= row['tp2'] if direction == 1 else bar.low <= row['tp2']):
                                 status = 'AMBIGUOUS'
+                                exit_reason = 'SAME_BAR_TP1_TP2'
                             else:
                                 partial, stop = True, row['entry']
                         else:
+                            exit_reason = 'TP2' if partial else 'TP1'
                             result = (direction * (target - row['entry']) - friction) / risk
                             result = .5 * (direction * (row['tp1'] - row['entry']) - friction) / risk + .5 * result if partial else result
                             status = 'CLOSED'
@@ -279,7 +284,7 @@ class PaperJournal:
                                (stop, int(partial), status, result, bar.timestamp.isoformat(),
                                 (bar.timestamp + timedelta(seconds=bar_seconds)).isoformat() if status != active_status else None, row['id']))
                     if partial != was_partial or status != active_status:
-                        detail = f'stop={stop}; R={result}'
+                        detail = f'stop={stop}; R={result}; exit={exit_reason or "TP1_PARTIAL"}'
                         event = 'TP1_YARIM_KAPANIS_STOP_GIRISE' if partial != was_partial else status
                         db.execute('INSERT INTO v3_paper_events(trade_id,at,event,detail) VALUES (?,?,?,?)',
                                    (row['id'], (bar.timestamp+timedelta(seconds=bar_seconds)).isoformat(), event, detail))
