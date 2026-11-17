@@ -12,7 +12,8 @@ from .supervisor import review_candidate
 LOG = logging.getLogger("market_analyst.agents")
 
 def observe_analysis(analysis, execution, *, now=None, calendar_batch=None,
-                     related_events=(), news_sources_verified=False, journal=None):
+                     related_events=(), news_sources_verified=False, journal=None,
+                     queue_notification=False):
     now = now or datetime.now(UTC)
     idea = getattr(analysis, "trade_idea", None)
     side = getattr(getattr(analysis, "decision", None), "value", "")
@@ -68,7 +69,9 @@ def observe_analysis(analysis, execution, *, now=None, calendar_batch=None,
     LOG.info("V3_SHADOW_DECISIONS | %s", json.dumps(result, allow_nan=False))
     if journal is not None:
         journal.record_review(result, now)
-        opened = journal.open(candidate, result, now)
+        opened = (journal.open(candidate, result, now, queue_notification=True)
+                  if queue_notification else journal.open(candidate, result, now))
+        result["paper_opened"] = opened
         LOG.info('V3_PAPER_JOURNAL | symbol=%s | opened=%s | live_allowed=false', candidate.symbol, opened)
     return result
 

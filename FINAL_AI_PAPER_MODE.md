@@ -1,22 +1,33 @@
-# Final AI approval disabled for production paper testing
+# Final approval by V3 agents — PAPER only
 
-The production entry point `python main.py` defaults `FINAL_AI_APPROVAL_ENABLED=false`.
-This disables the legacy final trade AI review and its final web research stage.
-News interpretation remains controlled by OPENAI_FEATURES_ENABLED.
+Production startup defaults FINAL_AI_APPROVAL_ENABLED=false.
+In this mode the final trade AI and final AI web research stages are not called.
+News interpretation remains independently controlled by OPENAI_FEATURES_ENABLED.
 
-V3 deterministic reviewers and supervisor still evaluate candidates, reject missing
-market/calendar/risk data, and write accepted simulated positions and WAIT reasons
-to the persistent paper journal and v3_pozisyon_defteri.txt.
+The finalization point now obtains a fresh provider execution quote, checks the
+existing safety and execution rules, then calls the seven V3 deterministic
+reviewers and supervisor. Every agent must pass. Unknown calendar/news status,
+missing/stale sizing exports, stale quotes, poor execution, and unresolved
+context previously delegated to AI remain WAIT. There is no forced signal quota.
 
-With final approval disabled, the legacy BUY/SELL Telegram lane is suppressed.
-Candidates count as WAIT in the legacy summary; no AI approval is fabricated and
-no broker orders are created. Operational reports can still be sent.
-The production logs show FINAL_APPROVAL_MODE=V3_PAPER_ONLY and candidate counts.
-V3 paper journal logs remain the source of actual agent approvals and openings.
+An accepted decision creates a PAPER position and its TEST / PAPER Telegram notice
+atomically in SQLite. Telegram notices explicitly say they are simulations,
+contain the verified paper entry, SL, TP, quantity and individual agent reasons,
+and never register as live V2 signals or broker orders. No live permission changes.
+The existing V2_TELEGRAM_ENABLED flag must be true for paper notice delivery.
+Repeated scans do not recreate the same open symbol or resend a claimed notice.
 
-This is paper testing, not a claim that the eight deterministic roles are eight
-independent language models or that missing calendar/risk inputs are resolved.
-A later reviewed change is needed before agent verdicts can authorize Telegram
-trade signals. Setting FINAL_AI_APPROVAL_ENABLED=true explicitly restores the
-legacy final review pipeline and its existing capital protection gates.
-Direct scan_once callers retain legacy behavior unless this setting is supplied.
+The position notebook remains v3_pozisyon_defteri.txt beside the state database.
+v3_paper_notifications preserves PENDING/SENDING/SENT/FAILED/EXPIRED delivery state.
+Only notices for still-open positions created within 120 seconds are attempted.
+Failed or uncertain attempts are retained for inspection and are not retried
+automatically, to avoid duplicate delivery after an uncertain network outcome.
+Legacy shadow review does not enqueue notices; the new final agent gate does.
+
+Setting FINAL_AI_APPROVAL_ENABLED=true explicitly restores the legacy final
+review pipeline. Direct scan_once callers retain legacy behavior unless the
+setting is supplied. The eight roles are deterministic software reviewers,
+not eight independent language models.
+
+Deployment and real source health must be verified separately. Successful
+offline tests do not demonstrate broker connectivity or profitability.
