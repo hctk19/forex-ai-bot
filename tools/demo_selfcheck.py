@@ -18,12 +18,14 @@ def run(*, notify=None):
             trend="bullish", atr=1, news_status="verified_clear",
             equity=1000, contract_value_per_price_unit=1, estimated_slippage=.02,
             quantity_step=.000001, minimum_quantity=.000001, maximum_quantity=10000,
-            quantity_unit="DEMO_PRICE_UNIT", costs_verified=False, reference_only=True,
+            quantity_unit="DEMO_PRICE_UNIT", costs_verified=False, reference_only=True, confidence=74,
         )
         result = review_candidate(candidate)
         assert result["decision"] == "PAPER_CANDIDATE"
         assert not result["live_trading_allowed"] and not result["telegram_live_signal_allowed"]
+        journal.record_review(result, now)
         assert journal.open(candidate, result, now, queue_notification=True)
+        journal.consider_team_experiments(candidate, result, now)
         assert not journal.open(candidate, result, now, queue_notification=True)
         delivery = journal.deliver_notifications(
             notify or (lambda *args, **kwargs: True), now)
@@ -35,7 +37,13 @@ def run(*, notify=None):
         metrics = journal.metrics()
         assert metrics["sample"] == 1 and metrics["open"] == 0
         assert journal.export_notebook().exists()
-        return {"agents_passed": len(result["findings"]), "supervisor": result["decision"],
+        from market_analyst.agents.lab import AgentLab
+        lab = AgentLab(journal.path).report()
+        assert lab["lanes"]["baseline"]["closed"] == 1
+        assert lab["lanes"]["confidence_72"]["closed"] == 1
+        assert lab["automatic_promotion"] is False
+        return {"team_roles": len(result["collaboration"]["agents"]), "lab": lab,
+                "agents_passed": len(result["findings"]), "supervisor": result["decision"],
                 "notification": delivery, "tracking_closed": metrics["sample"],
                 "isolated": True, "broker_orders": 0}
 
