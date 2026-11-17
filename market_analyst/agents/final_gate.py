@@ -57,6 +57,11 @@ def finalize_candidate(analysis, execution, *, now, journal, calendar_batch=None
         }
         journal.record_review(result, now)
         result["paper_opened"] = journal.open(candidate, result, now, queue_notification=True)
+        if result["paper_opened"]:
+            journal.consider_team_experiments(candidate, result, now)
+        LOG.info("V3_AGENT_TEAM | symbol=%s | mode=%s | messages=%s | paper_opened=%s",
+                 candidate.symbol, result["collaboration"]["mode"],
+                 len(result["collaboration"]["rounds"][1]["messages"]), result["paper_opened"])
     else:
         live = assess_live_execution(analysis, execution, now=now)
         if not live.passed or live.details.get("manual_price_verification_required"):
