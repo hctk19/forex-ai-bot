@@ -40,6 +40,21 @@ def finalize_candidate(analysis, execution, *, now, journal, calendar_batch=None
         except (ValueError, TypeError, AttributeError, KeyError, IndexError) as exc:
             return blocked(["REFERENCE_DEMO_INPUT_UNAVAILABLE", type(exc).__name__])
         result = review_candidate(candidate)
+        # Preserve the actual decision evidence for later loss analysis. The
+        # legacy analyses table contains only the separate live-signal path.
+        from ..models import Timeframe
+        bar = snapshot.get(Timeframe.M5).candles[-1]
+        result['entry_audit'] = {
+            'reference_candle_at': bar.timestamp.isoformat(),
+            'reference_close': float(bar.close),
+            'reference_age_seconds': candidate.quote_age_seconds,
+            'atr': candidate.atr, 'trend': candidate.trend,
+            'quality': analysis.setup_quality.value,
+            'confidence': analysis.confidence,
+            'planned_entry': candidate.entry,
+            'simulated_entry': candidate.ask if candidate.side == 'BUY' else candidate.bid,
+            'assumed_costs': True,
+        }
         journal.record_review(result, now)
         result["paper_opened"] = journal.open(candidate, result, now, queue_notification=True)
     else:
@@ -76,3 +91,5 @@ def _resolved_context(analysis, flags):
         )
     except (TypeError, ValueError):
         return False
+
+
