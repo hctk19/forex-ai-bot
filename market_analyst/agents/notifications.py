@@ -1,0 +1,35 @@
+"""Explicitly simulated notices; these are never live BUY/SELL instructions."""
+REQUIRED_AGENTS = frozenset({
+    "market_scanner", "strategy", "macro_news", "execution",
+    "risk_manager", "trade_manager", "performance",
+})
+
+def paper_notification_text(candidate, review, *, trade_id, created_at=None):
+    findings = review.get("findings", ())
+    names = [f.get("agent") for f in findings]
+    if (review.get("decision") != "PAPER_CANDIDATE"
+            or review.get("live_trading_allowed") is not False
+            or review.get("telegram_live_signal_allowed") is not False
+            or review.get("ai_api_required") is not False
+            or review.get("blockers")
+            or len(names) != 7 or set(names) != REQUIRED_AGENTS
+            or not all(f.get("passed") is True for f in findings)
+            or review.get("symbol") != candidate.symbol or review.get("side") != candidate.side):
+        raise ValueError("Complete paper agent approval required")
+    risk = next(f["metrics"] for f in findings if f["agent"] == "risk_manager")
+    if not risk.get("paper_quantity") or risk.get("quantity_unit") not in {"MT5_LOT", "IG_CONTRACT"}:
+        raise ValueError("Verified paper quantity required")
+    lines = [
+        "🧪 TEST / PAPER — GERÇEK İŞLEM SİNYALİ DEĞİLDİR",
+        f"V3 #{trade_id} | {candidate.symbol} | Simülasyon yönü: {candidate.side}",
+        f"Kayıt zamanı (UTC): {created_at or '-'}",
+        f"Paper giriş: {risk['entry_reference']}",
+        f"SL: {candidate.stop} | TP1: {candidate.target}",
+        f"TP2: {candidate.target2 if candidate.target2 is not None else '-'}",
+        f"Simülasyon miktarı: {risk['paper_quantity']} {risk['quantity_unit']}",
+        f"Maliyet sonrası RR: {risk['net_rr']}",
+        "Son karar: 7 kontrol + deterministik supervisor; nihai AI çağrısı yok.",
+        *[f"• {f['agent']}: {f['reason']}" for f in findings],
+        "Takip: v3_pozisyon_defteri.txt | Broker emri gönderilmedi.",
+    ]
+    return "\n".join(lines)

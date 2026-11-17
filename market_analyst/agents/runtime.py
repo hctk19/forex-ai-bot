@@ -141,7 +141,11 @@ class PaperJournal:
             db.execute('''CREATE TABLE IF NOT EXISTS v3_paper_reviews (
                 id INTEGER PRIMARY KEY, at TEXT, symbol TEXT, decision TEXT, blockers TEXT)''')
 
-    def open(self, candidate, review, now):
+            db.execute('''CREATE TABLE IF NOT EXISTS v3_paper_notifications (
+                trade_id INTEGER PRIMARY KEY, symbol TEXT, side TEXT, body TEXT,
+                status TEXT DEFAULT 'PENDING', attempted_at TEXT, sent_at TEXT, error TEXT)''')
+
+    def open(self, candidate, review, now, *, queue_notification=False):
         if review.get('decision') != 'PAPER_CANDIDATE' or review.get('live_trading_allowed') is not False:
             return False
         risk = next((f['metrics'] for f in review['findings'] if f['agent'] == 'risk_manager'), {})
@@ -163,7 +167,55 @@ class PaperJournal:
             if opened:
                 db.execute('INSERT INTO v3_paper_events(trade_id,at,event,detail) VALUES (?,?,?,?)',
                            (cursor.lastrowid, now.isoformat(), 'ACILIS', 'PAPER - broker emri gonderilmedi'))
+                if queue_notification:
+                    from .notifications import paper_notification_text
+                    body = paper_notification_text(candidate, review, trade_id=cursor.lastrowid, created_at=now.isoformat())
+                    db.execute('''INSERT INTO v3_paper_notifications
+                        (trade_id,symbol,side,body) VALUES (?,?,?,?)''',
+                        (cursor.lastrowid, candidate.symbol, candidate.side, body))
             return opened
+
+
+    def deliver_notifications(self, notify, now):
+        """Persist one attempt per notice; uncertain/failed sends are never called SENT."""
+        summary = {"attempted": 0, "sent": 0, "failed": 0}
+        with closing(sqlite3.connect(self.path)) as db:
+            ids = [r[0] for r in db.execute(
+                "SELECT trade_id FROM v3_paper_notifications WHERE status='PENDING' ORDER BY trade_id LIMIT 20")]
+        for trade_id in ids:
+            with closing(sqlite3.connect(self.path)) as db, db:
+                db.execute('BEGIN IMMEDIATE')
+                trade = db.execute(
+                    "SELECT status,opened_at FROM v3_paper_trades WHERE id=?", (trade_id,)).fetchone()
+                opened_at = timestamp(trade[1]) if trade else None
+                if (not trade or trade[0] != 'OPEN' or opened_at is None
+                        or not 0 <= (now-opened_at).total_seconds() <= 120):
+                    db.execute("UPDATE v3_paper_notifications SET status='EXPIRED',error='STALE_PAPER_NOTICE' WHERE trade_id=? AND status='PENDING'", (trade_id,))
+                    continue
+                claimed = db.execute(
+                    "UPDATE v3_paper_notifications SET status='SENDING',attempted_at=? WHERE trade_id=? AND status='PENDING'",
+                    (now.isoformat(), trade_id)).rowcount
+                if not claimed:
+                    continue
+                symbol, side, body = db.execute(
+                    "SELECT symbol,side,body FROM v3_paper_notifications WHERE trade_id=?", (trade_id,)).fetchone()
+            summary["attempted"] += 1
+            error = None
+            try:
+                sent = notify(body, symbol=symbol, decision='PAPER_'+side, confidence=0) is True
+                if not sent:
+                    error = 'DELIVERY_NOT_CONFIRMED'
+            except Exception as exc:
+                sent, error = False, type(exc).__name__
+            summary["sent" if sent else "failed"] += 1
+            with closing(sqlite3.connect(self.path)) as db, db:
+                db.execute(
+                    "UPDATE v3_paper_notifications SET status=?,sent_at=?,error=? WHERE trade_id=?",
+                    ('SENT' if sent else 'FAILED', now.isoformat() if sent else None, error, trade_id))
+                db.execute('INSERT INTO v3_paper_events(trade_id,at,event,detail) VALUES (?,?,?,?)',
+                    (trade_id, now.isoformat(), 'PAPER_TELEGRAM_SENT' if sent else 'PAPER_TELEGRAM_FAILED',
+                     'Test bildirimi; broker emri yok' if sent else error))
+        return summary
 
     def observe(self, symbol, candles, now, *, bar_seconds=300):
         with closing(sqlite3.connect(self.path)) as db, db:

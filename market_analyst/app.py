@@ -467,7 +467,7 @@ def _scan_once_impl(
                     analysis, profile, provider, snapshot, now, freshness,
                 )
             # Observe the refreshed quote and analysis without altering live decisions.
-            if os.getenv("V3_SHADOW_AGENTS_ENABLED", "true").lower() == "true":
+            if final_ai_enabled and os.getenv("V3_SHADOW_AGENTS_ENABLED", "true").lower() == "true":
                 try:
                     from .agents.shadow import observe_analysis
                     from .agents.runtime import relevant_calendar_events
@@ -655,9 +655,10 @@ def _scan_once_impl(
                     pass
             if analysis_started is not None:
                 analysis_seconds += time.monotonic() - analysis_started
-    _apply_forced_daily_signal_quota(
-        pending_analyses, memory=memory, now=scan_started_at,
-    )
+    if final_ai_enabled:
+        _apply_forced_daily_signal_quota(
+            pending_analyses, memory=memory, now=scan_started_at,
+        )
     signal_pipeline = _finalize_pending_analyses(
         pending_analyses, reviewer=reviewer, researcher=researcher,
         ai_required=ai_required, web_required=web_required,
@@ -665,6 +666,8 @@ def _scan_once_impl(
         quality_counts=quality_counts, provider=provider,
         ai_enabled=openai_enabled,
         paper_only_without_final_ai=not final_ai_enabled,
+        paper_journal=paper_journal, calendar_batch=calendar_batch,
+        news_sources_verified=news_batch.metrics.sources_succeeded > 0,
         live_execution_required=(
             isinstance(provider, HybridMarketDataProvider)
             and os.getenv("IG_LIVE_EXECUTION_REQUIRED", "true").lower() == "true"
@@ -771,27 +774,52 @@ def _scan_once_impl(
     return counts
 
 
-def _paper_only_finalization(pending, counts, quality_counts):
-    """V3 has already reviewed/journaled candidates; never send legacy signals."""
-    directional = 0
+def _paper_only_finalization(pending, counts, quality_counts, *, provider=None,
+                             journal=None, calendar_batch=None, news_sources_verified=False):
+    """Use V3 as the final authority for isolated PAPER positions and notices."""
+    from .agents.final_gate import finalize_candidate
+    from .agents.runtime import relevant_calendar_events
+    directional = approved = 0
     for item in pending:
         analysis = item["analysis"]
         quality_counts[analysis.setup_quality.value] += 1
-        if analysis.decision in {Decision.BUY, Decision.SELL}:
-            directional += 1
-            counts["WAIT"] += 1
-        else:
+        if analysis.decision not in {Decision.BUY, Decision.SELL}:
             counts[analysis.decision.value] += 1
+            continue
+        directional += 1
+        counts["WAIT"] += 1  # Legacy/live BUY/SELL statistics remain separate.
+        if provider is None or journal is None:
+            LOG.warning("V3_FINAL_GATE | symbol=%s | result=WAIT | reason=FINAL_INPUTS_UNAVAILABLE",
+                        getattr(analysis, "asset", "UNKNOWN"))
+            continue
+        try:
+            execution = provider.final_execution_quality(item["snapshot"])
+            result = finalize_candidate(
+                analysis, execution, now=datetime.now(UTC), journal=journal,
+                calendar_batch=calendar_batch,
+                related_events=relevant_calendar_events(analysis.asset, calendar_batch or ()),
+                news_sources_verified=news_sources_verified,
+            )
+            approved += int(bool(result and result.get("paper_opened")))
+        except Exception:
+            LOG.exception("V3_FINAL_GATE_FAILED | symbol=%s | result=WAIT", analysis.asset)
+    delivery = {"attempted": 0, "sent": 0, "failed": 0}
+    if journal is not None and os.getenv("V2_TELEGRAM_ENABLED", "false").lower() == "true":
+        try:
+            delivery = journal.deliver_notifications(_notify, datetime.now(UTC))
+        except Exception:
+            LOG.exception("V3_PAPER_NOTICE_DELIVERY_FAILED")
     LOG.info(
-        "FINAL_APPROVAL_MODE | mode=V3_PAPER_ONLY | final_ai_enabled=false | "
-        "legacy_web_enabled=false | telegram_trade_signals=false | candidates=%s | "
-        "agent_journal=V3_PAPER_JOURNAL | live_allowed=false",
-        directional,
+        "FINAL_APPROVAL_MODE | mode=V3_AGENTS_PAPER | final_ai_enabled=false | "
+        "legacy_web_enabled=false | telegram_live_signals=false | candidates=%s | "
+        "paper_opened=%s | paper_notices_sent=%s | live_allowed=false",
+        directional, approved, delivery["sent"],
     )
     return {
         "deterministic_actionable": directional, "ai_selected": 0,
-        "trade_ai_approved": 0, "telegram_attempted": 0,
-        "telegram_sent": 0, "telegram_failed": 0,
+        "trade_ai_approved": 0, "paper_opened": approved,
+        "paper_telegram_sent": delivery["sent"],
+        "telegram_attempted": 0, "telegram_sent": 0, "telegram_failed": 0,
     }
 
 
@@ -800,10 +828,14 @@ def _finalize_pending_analyses(
     memory, cooldown, counts, quality_counts, provider=None,
     ai_enabled: bool = True, live_execution_required: bool = False,
     paper_only_without_final_ai: bool = False,
+    paper_journal=None, calendar_batch=None, news_sources_verified=False,
 ) -> dict[str, int]:
     """Finalize strict candidates; OpenAI is optional, IG execution is not."""
     if paper_only_without_final_ai:
-        return _paper_only_finalization(pending, counts, quality_counts)
+        return _paper_only_finalization(
+            pending, counts, quality_counts, provider=provider, journal=paper_journal,
+            calendar_batch=calendar_batch, news_sources_verified=news_sources_verified,
+        )
     capital_protection = os.getenv("CAPITAL_PROTECTION_MODE", "false").lower() == "true"
     # Controlled throughput bridge: near-threshold RR and strong intraday-trend
     # setups may be promoted to AI review, but never directly to Telegram.
