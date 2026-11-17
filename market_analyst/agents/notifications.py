@@ -17,11 +17,15 @@ def paper_notification_text(candidate, review, *, trade_id, created_at=None):
             or review.get("symbol") != candidate.symbol or review.get("side") != candidate.side):
         raise ValueError("Complete paper agent approval required")
     risk = next(f["metrics"] for f in findings if f["agent"] == "risk_manager")
-    if not risk.get("paper_quantity") or risk.get("quantity_unit") not in {"MT5_LOT", "IG_CONTRACT"}:
+    if not risk.get("paper_quantity") or risk.get("quantity_unit") not in {"MT5_LOT", "IG_CONTRACT", "DEMO_PRICE_UNIT"}:
         raise ValueError("Verified paper quantity required")
+    if (candidate.quantity_unit == "DEMO_PRICE_UNIT") != bool(candidate.reference_only):
+        raise ValueError("Reference demo quantity mode mismatch")
     lines = [
         "🧪 TEST / PAPER — GERÇEK İŞLEM SİNYALİ DEĞİLDİR",
         f"V3 #{trade_id} | {candidate.symbol} | Simülasyon yönü: {candidate.side}",
+        ("REFERANS DEMO: kapanmış M5 mum; spread/kayma varsayımdır, broker lotu değildir."
+         if candidate.reference_only else "Doğrulanmış broker verisiyle paper simülasyon."),
         f"Kayıt zamanı (UTC): {created_at or '-'}",
         f"Paper giriş: {risk['entry_reference']}",
         f"SL: {candidate.stop} | TP1: {candidate.target}",

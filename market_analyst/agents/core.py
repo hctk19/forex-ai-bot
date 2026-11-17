@@ -28,6 +28,7 @@ class Candidate:
     paper_metrics: dict = field(default_factory=dict)
     quantity_unit: str = 'UNVERIFIED'
     costs_verified: bool = False
+    reference_only: bool = False
 
 @dataclass(frozen=True)
 class Finding:

@@ -11,4 +11,4 @@ def evaluate(c):
         return Finding("execution", False, "SPREAD_TOO_LARGE_RELATIVE_TO_STOP", {"spread_to_stop": spread / risk})
     if abs(c.entry - (c.ask if c.side == "BUY" else c.bid)) > max(spread * 3, c.atr * 0.5):
         return Finding("execution", False, "ENTRY_TOO_FAR_FROM_QUOTE")
-    return Finding("execution", True, "EXECUTION_COST_ACCEPTABLE", {"spread": spread, "spread_to_stop": spread / risk})
+    return Finding("execution", True, "DEMO_ASSUMED_COSTS_ACCEPTABLE" if c.reference_only else "EXECUTION_COST_ACCEPTABLE", {"spread": spread, "spread_to_stop": spread / risk})

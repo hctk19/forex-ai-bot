@@ -1,33 +1,46 @@
-# Final approval by V3 agents — PAPER only
+# V3 usable reference demo
 
-Production startup defaults FINAL_AI_APPROVAL_ENABLED=false.
-In this mode the final trade AI and final AI web research stages are not called.
-News interpretation remains independently controlled by OPENAI_FEATURES_ENABLED.
+Production defaults:
+- FINAL_AI_APPROVAL_ENABLED=false: final decision is made by deterministic agents.
+- NEWS_AI_ENABLED=false: RSS and calendar work without paid semantic AI calls.
+- V3_REFERENCE_DEMO_ENABLED=true: reference-price simulation; never broker orders.
+- V3_DEMO_EQUITY=1000 unless explicitly configured: virtual risk-budget input only.
 
-The finalization point now obtains a fresh provider execution quote, checks the
-existing safety and execution rules, then calls the seven V3 deterministic
-reviewers and supervisor. Every agent must pass. Unknown calendar/news status,
-missing/stale sizing exports, stale quotes, poor execution, and unresolved
-context previously delegated to AI remain WAIT. There is no forced signal quota.
+Reference demo uses a completed M5 candle no more than ten minutes old.
+It explicitly models spread at 0.04 ATR and slippage at 0.02 ATR, sizes in
+DEMO_PRICE_UNIT (one virtual currency unit per price point), and marks costs
+unverified. These quantities are NOT IG contracts or MT5 lots. It neither uses
+nor pretends to know the user's actual account equity. Paper outcomes are model
+results, not a broker execution record or a profitability guarantee.
 
-An accepted decision creates a PAPER position and its TEST / PAPER Telegram notice
-atomically in SQLite. Telegram notices explicitly say they are simulations,
-contain the verified paper entry, SL, TP, quantity and individual agent reasons,
-and never register as live V2 signals or broker orders. No live permission changes.
-The existing V2_TELEGRAM_ENABLED flag must be true for paper notice delivery.
-Repeated scans do not recreate the same open symbol or resend a claimed notice.
+The independent broker-verified paper path is still available by explicitly
+setting V3_REFERENCE_DEMO_ENABLED=false. That path still requires current real
+quotes, verified costs and V3_RISK_SNAPSHOT_PATH; it fails closed if unavailable.
 
-The position notebook remains v3_pozisyon_defteri.txt beside the state database.
-v3_paper_notifications preserves PENDING/SENDING/SENT/FAILED/EXPIRED delivery state.
-Only notices for still-open positions created within 120 seconds are attempted.
-Failed or uncertain attempts are retained for inspection and are not retried
-automatically, to avoid duplicate delivery after an uncertain network outcome.
-Legacy shadow review does not enqueue notices; the new final agent gate does.
+The public weekly calendar is a fallback for unavailable FMP. It validates every
+row, timezone and current-week coverage. FMP failure backs off for an hour;
+public data is cached for five minutes. Unknown or uncovered calendars remain
+WAIT; high-impact event windows still block. No calendar key or error URL is
+logged. This is a public third-party calendar, not a guarantee of completeness.
 
-Setting FINAL_AI_APPROVAL_ENABLED=true explicitly restores the legacy final
-review pipeline. Direct scan_once callers retain legacy behavior unless the
-setting is supplied. The eight roles are deterministic software reviewers,
-not eight independent language models.
+The final gate retains hard safety blockers. Only confirmed target/watch timing
+flags can be resolved deterministically, requiring >=64 confidence, >=1.5 RR,
+>=90 alignment, >=80 dominant weight, <=10 opposing weight, confirmed directional
+evidence and a higher-timeframe target. Other former AI exceptions still wait.
+No final model approval or paid semantic news call is required by default.
 
-Deployment and real source health must be verified separately. Successful
-offline tests do not demonstrate broker connectivity or profitability.
+TEST / PAPER Telegram notices identify reference assumptions and units.
+Positions, WAIT reasons and delivery outcomes persist in the existing SQLite
+database and v3_pozisyon_defteri.txt. Failed/uncertain sends are not called SENT;
+notices older than two minutes are not delivered as current setups.
+No broker-order API is present in the agent path.
+
+Run 'python -m tools.demo_selfcheck' for an isolated synthetic agent/open/
+delivery/TP-tracking/notebook check. Add --telegram to send ONE explicitly
+SELFTEST-SYNTHETIC notice through the configured Telegram bot. The self-check
+uses a temporary database and never pollutes production performance history.
+
+Live checks must verify CALENDAR_STATUS, NEWS_INTERPRETATION_MODE,
+REFERENCE_DEMO_MODE, FINAL_APPROVAL_MODE and actual Telegram delivery.
+An external broker's empty/delayed data remains a reported external limitation;
+reference mode avoids presenting it as executable data.

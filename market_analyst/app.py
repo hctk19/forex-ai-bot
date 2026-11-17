@@ -90,13 +90,17 @@ _PERSISTENT_STATE_FILES = (
 
 
 def main() -> None:
-    previous = os.environ.get("FINAL_AI_APPROVAL_ENABLED")
-    os.environ.setdefault("FINAL_AI_APPROVAL_ENABLED", "false")
+    defaults = {"FINAL_AI_APPROVAL_ENABLED": "false", "NEWS_AI_ENABLED": "false",
+                "V3_REFERENCE_DEMO_ENABLED": "true"}
+    previous = {key: os.environ.get(key) for key in defaults}
+    for key, value in defaults.items():
+        os.environ.setdefault(key, value)
     try:
         _main_impl()
     finally:
-        if previous is None:
-            os.environ.pop("FINAL_AI_APPROVAL_ENABLED", None)
+        for key, value in previous.items():
+            if value is None:
+                os.environ.pop(key, None)
 
 
 def _main_impl() -> None:
@@ -347,6 +351,7 @@ def _scan_once_impl(
     interpreter = (
         OpenAISemanticInterpreter(gateway=openai_gateway)
         if semantic_interpreter is _DEFAULT_INTERPRETER and openai_enabled
+        and os.getenv("NEWS_AI_ENABLED", "true").strip().lower() == "true"
         else None if semantic_interpreter is _DEFAULT_INTERPRETER else semantic_interpreter
     )
     final_ai_enabled = os.getenv("FINAL_AI_APPROVAL_ENABLED", "true").strip().lower() == "true"
@@ -793,9 +798,12 @@ def _paper_only_finalization(pending, counts, quality_counts, *, provider=None,
                         getattr(analysis, "asset", "UNKNOWN"))
             continue
         try:
-            execution = provider.final_execution_quality(item["snapshot"])
+            from .agents.reference_demo import enabled as reference_demo_enabled
+            execution = (None if reference_demo_enabled()
+                         else provider.final_execution_quality(item["snapshot"]))
             result = finalize_candidate(
                 analysis, execution, now=datetime.now(UTC), journal=journal,
+                snapshot=item["snapshot"],
                 calendar_batch=calendar_batch,
                 related_events=relevant_calendar_events(analysis.asset, calendar_batch or ()),
                 news_sources_verified=news_sources_verified,
@@ -4014,12 +4022,8 @@ def _data_unavailable_cause(exc: Exception) -> str:
 
 def _calendar_events():
     now = datetime.now(UTC)
-    from .agents.runtime import CalendarBatch
-    source = FinancialModelingPrepCalendarSource()
-    start, end = now - timedelta(hours=1), now + timedelta(days=1)
-    events = source.fetch(start, end)
-    return CalendarBatch(events, verified=source.last_fetch_verified,
-                         start=start, end=end, fetched_at=datetime.now(UTC))
+    from .calendar_sources import fetch_calendar_batch
+    return fetch_calendar_batch(now-timedelta(hours=1), now+timedelta(days=1), now=now)
 
 
 def _source_articles() -> tuple[SourceArticle, ...]:
@@ -4242,6 +4246,10 @@ def _log_telegram_status() -> None:
 def _log_ai_status() -> None:
     LOG.info("FINAL_AI_APPROVAL_STATUS | enabled=%s | disabled_mode=V3_PAPER_ONLY",
              os.getenv("FINAL_AI_APPROVAL_ENABLED", "true").strip().lower())
+    LOG.info("NEWS_INTERPRETATION_MODE | semantic_ai=%s | source_news_and_calendar=enabled",
+             os.getenv("NEWS_AI_ENABLED", "true").strip().lower())
+    LOG.info("REFERENCE_DEMO_MODE | enabled=%s | quantity_unit=DEMO_PRICE_UNIT | broker_orders=false",
+             os.getenv("V3_REFERENCE_DEMO_ENABLED", "false").strip().lower())
     feeds = configured_news_feeds()
     news_model = os.getenv(
         "NEWS_AI_MODEL", os.getenv("OPENAI_NEWS_MODEL", "gpt-5-mini"),
