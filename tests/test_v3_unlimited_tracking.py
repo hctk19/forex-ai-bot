@@ -2,13 +2,18 @@
 from dataclasses import replace
 from datetime import timedelta
 import sqlite3
+import unittest
 
-from test_v3_runtime import RuntimeTests
+import test_v3_runtime as fixtures
 from market_analyst.agents.runtime import PaperJournal
 from market_analyst.agents import market_scanner
 
 
-class UnlimitedTrackingTests(RuntimeTests):
+class UnlimitedTrackingTests(unittest.TestCase):
+    setUp = fixtures.RuntimeTests.setUp
+    open = fixtures.RuntimeTests.open
+    bar = fixtures.RuntimeTests.bar
+
     def test_tp_after_four_hours_and_restart(self):
         self.open()
         again = PaperJournal(self.journal.path)
@@ -22,7 +27,7 @@ class UnlimitedTrackingTests(RuntimeTests):
 
     def test_partial_can_continue_next_day(self):
         self.open(replace(self.c, target2=105))
-        self.journal.observe('TEST', (self.bar(1, low=100.5, high=103.1),), self.now+timedelta(minutes=10))
+        self.journal.observe('TEST', (self.bar(1, low=100.5, high=103.1, opened=101),), self.now+timedelta(minutes=10))
         self.journal.observe('TEST', (self.bar(300, low=101, high=106, opened=102),), self.now+timedelta(days=2))
         self.assertEqual(self.journal.metrics()['total_r'], 4)
 
