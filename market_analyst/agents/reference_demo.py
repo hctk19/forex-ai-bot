@@ -6,28 +6,41 @@ from .core import Candidate
 from .runtime import calendar_clearance
 from ..models import Timeframe
 
+class ReferenceInputError(ValueError):
+    def __init__(self, code, **details):
+        super().__init__(code)
+        self.code, self.details = code, details
+
 def enabled():
     return os.getenv("V3_REFERENCE_DEMO_ENABLED", "false").strip().lower() == "true"
 
 def build_candidate(analysis, snapshot, *, now, calendar_batch, related_events,
                     news_sources_verified, journal):
     if not enabled():
-        raise ValueError("REFERENCE_DEMO_DISABLED")
+        raise ReferenceInputError("REFERENCE_DEMO_DISABLED")
     if Timeframe.M5 not in snapshot.series:
-        raise ValueError("M5_REFERENCE_UNAVAILABLE")
-    bar = snapshot.get(Timeframe.M5).candles[-1]
+        raise ReferenceInputError("M5_REFERENCE_UNAVAILABLE")
+    bars = snapshot.get(Timeframe.M5).candles
+    if not bars:
+        raise ReferenceInputError("M5_REFERENCE_EMPTY")
+    bar = bars[-1]
+    if bar.timestamp.utcoffset() is None:
+        raise ReferenceInputError("REFERENCE_TIMESTAMP_UNVERIFIED")
     closed_at = bar.timestamp + timedelta(minutes=5)
     age = (now-closed_at).total_seconds()
     if not 0 <= age <= 300:
-        raise ValueError("REFERENCE_CANDLE_NOT_CURRENT")
+        raise ReferenceInputError("REFERENCE_CANDLE_NOT_CURRENT",
+            candle_at=bar.timestamp.isoformat(), close_at=closed_at.isoformat(),
+            close_age_seconds=age, maximum_age_seconds=300,
+            source=str(getattr(snapshot.get(Timeframe.M5), 'provider', 'unknown'))[:80])
     idea = analysis.trade_idea
     atr = float(idea.setup_atr or 0)
     price = float(bar.close)
     if not all(isfinite(v) and v > 0 for v in (atr, price)):
-        raise ValueError("INVALID_REFERENCE_MARKET")
+        raise ReferenceInputError("INVALID_REFERENCE_MARKET")
     equity = float(os.getenv("V3_DEMO_EQUITY", "1000"))
     if not isfinite(equity) or equity <= 0:
-        raise ValueError("INVALID_VIRTUAL_EQUITY")
+        raise ReferenceInputError("INVALID_VIRTUAL_EQUITY")
     # These are disclosed stress assumptions in ATR units, not observed spreads.
     assumed_spread, assumed_slippage = atr*.04, atr*.02
     context = analysis.review_context

@@ -127,6 +127,7 @@ class PaperJournal:
     def __init__(self, path, *, team_lab=True):
         self.path = str(path)
         self.team_lab = team_lab
+        self.last_admission_reason = None
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute('''CREATE TABLE IF NOT EXISTS v3_paper_trades (
                 id INTEGER PRIMARY KEY, symbol TEXT, side TEXT, opened_at TEXT,
@@ -143,6 +144,8 @@ class PaperJournal:
             db.execute('''CREATE TABLE IF NOT EXISTS v3_paper_reviews (
                 id INTEGER PRIMARY KEY, at TEXT, symbol TEXT, decision TEXT, blockers TEXT)''')
 
+            db.execute('''CREATE TABLE IF NOT EXISTS v3_market_group_scans (
+                id INTEGER PRIMARY KEY, at TEXT, payload TEXT)''')
             db.execute('''CREATE TABLE IF NOT EXISTS v3_agent_team_sessions (
                 id INTEGER PRIMARY KEY, at TEXT, symbol TEXT, review_json TEXT)''')
 
@@ -159,23 +162,36 @@ class PaperJournal:
                             'Eski sure siniri kaldirildi; ilk seviyeler ve son mum korunuyor'))
 
     def open(self, candidate, review, now, *, queue_notification=False):
+        self.last_admission_reason = None
         if review.get('decision') != 'PAPER_CANDIDATE' or review.get('live_trading_allowed') is not False:
+            self.last_admission_reason = 'AGENT_REVIEW_REJECTED'
             return False
         risk = next((f['metrics'] for f in review['findings'] if f['agent'] == 'risk_manager'), {})
         entry = risk.get('entry_reference')
         if entry is None:
+            self.last_admission_reason = 'RISK_ENTRY_UNAVAILABLE'
             return False
         with closing(sqlite3.connect(self.path)) as db, db:
             # Enforce the portfolio limit transactionally as well as in the reviewer.
             db.execute('BEGIN IMMEDIATE')
             if db.execute("SELECT COUNT(*) FROM v3_paper_trades WHERE status IN ('OPEN','TRACKING')").fetchone()[0] >= 5:
+                self.last_admission_reason = 'PAPER_PORTFOLIO_LIMIT'
                 return False
+            from ..market_groups import group_for, group_policy
+            group = group_for(candidate.symbol)
+            if group != 'unknown':
+                active = db.execute("SELECT symbol FROM v3_paper_trades WHERE status IN ('OPEN','TRACKING')").fetchall()
+                if sum(group_for(symbol)==group for (symbol,) in active) >= group_policy(candidate.symbol)['maximum_open']:
+                    self.last_admission_reason = 'GROUP_PORTFOLIO_LIMIT'
+                    return False
             if db.execute("SELECT 1 FROM v3_paper_trades WHERE symbol=? AND status IN ('OPEN','TRACKING')", (candidate.symbol,)).fetchone():
+                self.last_admission_reason = 'SYMBOL_ALREADY_TRACKED'
                 return False
             # Apply the agreed 180-minute directional cooldown to PAPER too.
             recent = db.execute("SELECT opened_at,closed_at FROM v3_paper_trades WHERE symbol=? AND side=?", (candidate.symbol, candidate.side)).fetchall()
             if any(when is not None and (now-when).total_seconds() < 10800
                    for record in recent for when in map(timestamp, record)):
+                self.last_admission_reason = 'DIRECTIONAL_COOLDOWN'
                 return False
             cursor = db.execute('''INSERT OR IGNORE INTO v3_paper_trades
                 (symbol,side,opened_at,entry,original_stop,stop,tp1,tp2,review_json,friction,costs_verified)
@@ -314,6 +330,36 @@ class PaperJournal:
                            (now.isoformat(), review['symbol'], json.dumps(review, allow_nan=False)))
                 db.execute('DELETE FROM v3_agent_team_sessions WHERE id NOT IN (SELECT id FROM v3_agent_team_sessions ORDER BY id DESC LIMIT 1000)')
 
+    def record_group_scan(self, profiles, pending, unavailable, now):
+        from ..market_groups import coverage_payload
+        report = coverage_payload(profiles, pending, unavailable, now)
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute('INSERT INTO v3_market_group_scans(at,payload) VALUES (?,?)',
+                       (now.isoformat(),json.dumps(report,allow_nan=False)))
+            db.execute('DELETE FROM v3_market_group_scans WHERE at<?',
+                       ((now-timedelta(days=5)).isoformat(),))
+        for group, summary in report['groups'].items():
+            logging.getLogger(__name__).info('V3_MARKET_GROUP_SCAN | group=%s | %s',group,json.dumps(summary))
+        return report
+
+    def group_metrics(self):
+        from ..market_groups import GROUPS, group_for
+        groups = {g:dict(closed=0,wins=0,losses=0,open=0,ambiguous=0,total_r=0.0) for g in GROUPS}
+        with closing(sqlite3.connect(self.path)) as db:
+            rows = db.execute('SELECT symbol,status,net_r FROM v3_paper_trades').fetchall()
+        for symbol,status,result in rows:
+            item = groups.setdefault(group_for(symbol),dict(closed=0,wins=0,losses=0,open=0,ambiguous=0,total_r=0.0))
+            if status=='CLOSED':
+                item['closed']+=1
+                item['wins']+=int(result>0)
+                item['losses']+=int(result<0)
+                item['total_r']+=result
+            elif status in {'OPEN','TRACKING'}:
+                item['open']+=1
+            elif status=='AMBIGUOUS':
+                item['ambiguous']+=1
+        return groups
+
     def feedback(self, symbol, side, regime):
         metrics = self.metrics()
         with closing(sqlite3.connect(self.path)) as db:
@@ -324,6 +370,8 @@ class PaperJournal:
             matched = next((f['metrics'].get('regime') for f in review.get('findings', ()) if f['agent']=='strategy'), None)
             if matched == regime:
                 values.append(result)
+        from ..market_groups import group_for
+        metrics['market_group'] = self.group_metrics().get(group_for(symbol), {})
         metrics['cohort'] = dict(symbol=symbol, side=side, regime=regime, sample=len(values),
                                 mean_r=sum(values)/len(values) if values else None,
                                 total_r=sum(values), sufficient=len(values)>=30)
@@ -382,6 +430,7 @@ class PaperJournal:
                  *[f"{r['at']} | {clean(r['symbol'])} | {r['decision']} | {clean(r['blockers']) or 'Engel yok'}" for r in reversed(reviews)],
                  '\nNot: Islem yoksa veri/kalender/risk engelleri kontrol edilmelidir. Sentetik testler bu deftere yazilmaz.']
         lines.extend(team_lines)
+        lines.extend(['\nPIYASA GRUPLARI - AYRI PAPER SONUCLARI', json.dumps(self.group_metrics(),allow_nan=False)])
         temporary = None
         try:
             with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8-sig', dir=output.parent,
