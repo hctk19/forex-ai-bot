@@ -1,0 +1,150 @@
+"""Four independent paper queues and explicit data/decision coverage. No signal quota."""
+from collections import deque
+from datetime import timedelta
+from math import isfinite
+import os
+from .assets import PROFILES
+from .models import Decision, Timeframe
+
+GROUPS = ('forex', 'metals', 'energy', 'indices')
+LABELS = {'forex':'FOREX', 'metals':'METALLER', 'energy':'ENERJI', 'indices':'ENDEKSLER', 'unknown':'DIGER'}
+_CLASS_GROUP = {'forex':'forex', 'metal':'metals', 'energy':'energy', 'index':'indices'}
+
+def group_for(symbol):
+    profile = PROFILES.get(symbol)
+    return _CLASS_GROUP.get(profile.asset_class.value, 'unknown') if profile else 'unknown'
+
+def group_policy(symbol):
+    profile = PROFILES.get(symbol)
+    group = group_for(symbol)
+    prefix = 'V3_GROUP_'+group.upper()+'_'
+    def number(name, default, low, high):
+        try:
+            v = float(os.getenv(prefix+name, str(default)))
+            return max(low, min(high, v)) if isfinite(v) else default
+        except (ValueError, TypeError):
+            return default
+    base_rr = max(1.5, float(profile.minimum_rr)) if profile else 1.5
+    return dict(group=group, minimum_rr=number('MIN_RR', base_rr, base_rr, 10),
+                minimum_confidence=number('MIN_CONFIDENCE', 64, 64, 100),
+                maximum_spread_to_stop=number('MAX_SPREAD_TO_STOP', .15, .001, .15),
+                maximum_open=int(number('MAX_OPEN', 2 if group=='forex' else 1, 1, 5)),
+                active_sessions=list(profile.active_sessions) if profile else [])
+
+def interleave_candidates(pending):
+    queues = {g:deque() for g in GROUPS+('unknown',)}
+    for item in sorted(pending, key=lambda x: (
+            x['analysis'].decision not in {Decision.BUY, Decision.SELL},
+            -float(x['analysis'].confidence))):
+        queues[group_for(item['analysis'].asset)].append(item)
+    result = []
+    while any(queues.values()):
+        for q in queues.values():
+            if q:
+                result.append(q.popleft())
+    return result
+
+def group_blockers(candidate, analysis):
+    policy = group_policy(candidate.symbol)
+    if policy['group'] == 'unknown':
+        return [], policy
+    entry = max(candidate.entry,candidate.ask) if candidate.side=='BUY' else min(candidate.entry,candidate.bid)
+    friction = candidate.estimated_slippage+candidate.extra_cost_price_units
+    loss = abs(entry-candidate.stop)+friction
+    gain = ((candidate.target-entry) if candidate.side=='BUY' else (entry-candidate.target))-friction
+    rr = gain/loss if loss>0 else 0
+    blockers = []
+    if float(analysis.confidence) < policy['minimum_confidence']:
+        blockers.append('GROUP_CONFIDENCE_THRESHOLD')
+    if rr < policy['minimum_rr']:
+        blockers.append('GROUP_NET_RR_THRESHOLD')
+    distance = abs(candidate.entry-candidate.stop)
+    if distance <= 0 or (candidate.ask-candidate.bid)/distance > policy['maximum_spread_to_stop']:
+        blockers.append('GROUP_SPREAD_THRESHOLD')
+    return blockers, dict(policy, net_rr=rr)
+
+def reference_health(snapshot, now):
+    report = {}
+    for tf, duration in ((Timeframe.M5,300),(Timeframe.M15,900),(Timeframe.H1,3600)):
+        series = getattr(snapshot, 'series', {}).get(tf) if snapshot is not None else None
+        bars = getattr(series, 'candles', ())
+        if not bars:
+            report[tf.value] = {'available':False}
+            continue
+        bar = bars[-1]
+        stamp = bar.timestamp
+        if stamp.utcoffset() is None:
+            report[tf.value] = {'available':False, 'reason':'NAIVE_CANDLE_TIMESTAMP'}
+            continue
+        age = (now-stamp-timedelta(seconds=duration)).total_seconds()
+        report[tf.value] = dict(available=True, provider=str(getattr(series,'provider','unknown'))[:80],
+                               candle_at=stamp.isoformat(), close_age_seconds=age,
+                               fresh=0<=age<=duration)
+    return report
+
+def repair_reference_snapshot(profile, provider, snapshot, now, attempts):
+    """Retry through the existing budget/session/source guards, before re-analysis."""
+    group = group_for(profile.symbol)
+    h = reference_health(snapshot,now).get('5m',{})
+    if h.get('available') and h.get('fresh'):
+        return snapshot, {'status':'NOT_NEEDED'}
+    if group=='forex' or group=='unknown' or not hasattr(provider,'refresh_m5'):
+        return snapshot, {'status':'REFRESH_NOT_AVAILABLE'}
+    if attempts.get(group,0)>=2:
+        return snapshot, {'status':'GROUP_REFRESH_BUDGET_WAIT'}
+    attempts[group] = attempts.get(group,0)+1
+    try:
+        expected = now.replace(second=0,microsecond=0)-timedelta(minutes=now.minute%5+5)
+        result = provider.refresh_m5((profile.symbol,),expected)
+        if profile.symbol not in result.get('updated',()):
+            return snapshot, {'status':'PROVIDER_REFRESH_NOT_CONFIRMED'}
+        # Rebuild all original timeframes through the existing normalization and
+        # price-family checks. Never splice a proxy candle into an old analysis.
+        from .runner import build_provider_snapshot
+        refreshed = build_provider_snapshot(profile.symbol,provider,timeframes=tuple(snapshot.series))
+        fresh = reference_health(refreshed,now).get('5m',{}).get('fresh',False)
+        return (refreshed if fresh else snapshot), {'status':'REFRESHED' if fresh else 'STILL_STALE_AFTER_REFRESH'}
+    except Exception as exc:
+        return snapshot, {'status':'REFRESH_FAILED','error_type':type(exc).__name__}
+
+def blocker_codes(reasons):
+    return [str(r).split(':',1)[0].strip() for r in reasons]
+
+def reason_text(reasons):
+    return 'Ajan kontrolu: '+', '.join(blocker_codes(reasons)) if reasons else 'Beklemede; uygun yon/kurulum olusmadi.'
+
+def coverage_payload(profiles, pending, unavailable, now):
+    by_symbol = {x['profile'].symbol:x for x in pending}
+    groups = {g:dict(scanned=0,analysed=0,directional=0,paper_opened=0,data_issues=0,blockers={}) for g in GROUPS}
+    assets = {}
+    for profile in profiles:
+        symbol = profile.symbol
+        group = group_for(symbol)
+        item = by_symbol.get(symbol)
+        stat = groups.setdefault(group,dict(scanned=0,analysed=0,directional=0,paper_opened=0,data_issues=0,blockers={}))
+        stat['scanned'] += 1
+        if item is None:
+            code = 'DATA_UNAVAILABLE' if symbol in unavailable else 'ANALYSIS_NOT_RECORDED'
+            row = dict(group=group,stage='data_or_analysis',blockers=[code],health={})
+        else:
+            analysis = item['analysis']
+            stat['analysed'] += 1
+            stat['directional'] += int(analysis.decision in {Decision.BUY,Decision.SELL})
+            final = item.get('v3_group_result') or {}
+            diagnostic = item.get('diagnostic') or {}
+            codes = blocker_codes(final.get('blockers') or [diagnostic.get('blocked_at') or 'NO_DIRECTION'])
+            if final.get('paper_opened'):
+                codes = []
+                stat['paper_opened'] += 1
+            health = reference_health(item.get('snapshot'),now)
+            row = dict(group=group,stage='paper_opened' if final.get('paper_opened') else 'waiting',
+                       decision=analysis.decision.value,confidence=analysis.confidence,
+                       blockers=codes,health=health,repair=item.get('group_repair',{}),
+                       reference_diagnostics=final.get('reference_diagnostics',{}))
+        h = row['health'].get('5m',{})
+        if not h.get('available') or not h.get('fresh'):
+            stat['data_issues'] += 1
+        for code in row['blockers']:
+            stat['blockers'][code] = stat['blockers'].get(code,0)+1
+        assets[symbol] = row
+    return dict(at=now.isoformat(),groups=groups,assets=assets,signal_quota=False)
