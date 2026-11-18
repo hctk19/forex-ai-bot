@@ -35,8 +35,8 @@ def interleave_candidates(pending):
     queues = {g:deque() for g in GROUPS+('unknown',)}
     for item in sorted(pending, key=lambda x: (
             x['analysis'].decision not in {Decision.BUY, Decision.SELL},
-            -float(x['analysis'].confidence))):
-        queues[group_for(item['analysis'].asset)].append(item)
+            -float(getattr(x['analysis'], 'confidence', 0)))):
+        queues[group_for(getattr(item['analysis'], 'asset', ''))].append(item)
     result = []
     while any(queues.values()):
         for q in queues.values():
