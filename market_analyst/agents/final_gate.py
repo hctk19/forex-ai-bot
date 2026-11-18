@@ -10,11 +10,13 @@ def finalize_candidate(analysis, execution, *, now, journal, calendar_batch=None
                        related_events=(), news_sources_verified=False, snapshot=None):
     if analysis.decision not in {Decision.BUY, Decision.SELL}:
         return None
-    def blocked(reasons):
+    from ..market_groups import group_for, group_blockers
+    def blocked(reasons, details=None):
         result = dict(symbol=analysis.asset, side=analysis.decision.value,
                       decision="WAIT", blockers=list(reasons), findings=[],
                       live_trading_allowed=False, telegram_live_signal_allowed=False,
-                      ai_api_required=False, paper_opened=False)
+                      ai_api_required=False, paper_opened=False,
+                      market_group=group_for(analysis.asset), reference_diagnostics=details or {})
         if journal is not None:
             journal.record_review(result, now)
         LOG.info("V3_FINAL_GATE | symbol=%s | result=WAIT | blockers=%s",
@@ -28,7 +30,7 @@ def finalize_candidate(analysis, execution, *, now, journal, calendar_batch=None
     # Former AI-only exceptions are rejected, not silently converted to approvals.
     if not safety.passed or safety.hard_blockers or (safety.soft_flags and not _resolved_context(analysis, safety.soft_flags)):
         return blocked(["UNRESOLVED_CONTEXT_RISK", *safety.hard_blockers, *safety.soft_flags])
-    from .reference_demo import enabled, build_candidate
+    from .reference_demo import enabled, build_candidate, ReferenceInputError
     if enabled():
         from .supervisor import review_candidate
         try:
@@ -38,8 +40,15 @@ def finalize_candidate(analysis, execution, *, now, journal, calendar_batch=None
                 journal=journal,
             )
         except (ValueError, TypeError, AttributeError, KeyError, IndexError) as exc:
+            if isinstance(exc, ReferenceInputError):
+                return blocked([exc.code], exc.details)
             return blocked(["REFERENCE_DEMO_INPUT_UNAVAILABLE", type(exc).__name__])
+        group_reasons, policy = group_blockers(candidate, analysis)
+        if group_reasons:
+            return blocked(group_reasons, policy)
         result = review_candidate(candidate)
+        result['market_group'] = group_for(candidate.symbol)
+        result['group_policy'] = policy
         # Preserve the actual decision evidence for later loss analysis. The
         # legacy analyses table contains only the separate live-signal path.
         from ..models import Timeframe
@@ -55,8 +64,11 @@ def finalize_candidate(analysis, execution, *, now, journal, calendar_batch=None
             'simulated_entry': candidate.ask if candidate.side == 'BUY' else candidate.bid,
             'assumed_costs': True,
         }
-        journal.record_review(result, now)
         result["paper_opened"] = journal.open(candidate, result, now, queue_notification=True)
+        if result['decision']=='PAPER_CANDIDATE' and not result['paper_opened']:
+            result['decision']='WAIT'
+            result['blockers']=[journal.last_admission_reason or 'PAPER_ADMISSION_BLOCKED']
+        journal.record_review(result, now)
         if result["paper_opened"]:
             journal.consider_team_experiments(candidate, result, now)
         LOG.info("V3_AGENT_TEAM | symbol=%s | mode=%s | messages=%s | paper_opened=%s",
