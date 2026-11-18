@@ -395,6 +395,7 @@ def _scan_once_impl(
     twelvedata_seconds = 0.0
     analysis_seconds = 0.0
     pending_analyses: list[dict[str, object]] = []
+    group_refresh_attempts = {}
     for profile in profiles:
         data_started = time.monotonic()
         data_finished = False
@@ -406,6 +407,13 @@ def _scan_once_impl(
                 profile.symbol, provider, timeframes=getattr(profile, "preferred_timeframes", tuple(DEEP_REFRESH_SECONDS["WARM"])),
                 refresh_seconds=refresh_seconds,
             )
+            group_repair = {}
+            if not final_ai_enabled:
+                from .market_groups import repair_reference_snapshot
+                snapshot, group_repair = repair_reference_snapshot(
+                    profile, provider, snapshot, now, group_refresh_attempts)
+                if group_repair.get('status') not in {'NOT_NEEDED','REFRESH_NOT_AVAILABLE'}:
+                    LOG.info('V3_GROUP_DATA_REPAIR | symbol=%s | %s', profile.symbol, json.dumps(group_repair))
             data_elapsed = time.monotonic() - data_started
             data_finished = True
             if hasattr(provider, "provider_name") and provider.provider_name(profile.symbol) == "twelvedata":
@@ -641,7 +649,7 @@ def _scan_once_impl(
                     analysis,
                     diagnostic["blocked_at"] if diagnostic is not None else None,
                 ),
-                "snapshot": snapshot,
+                "snapshot": snapshot, "group_repair": group_repair,
             })
         except MarketDataUnavailable as exc:
             counts["DATA_UNAVAILABLE"] += 1
@@ -678,6 +686,11 @@ def _scan_once_impl(
             and os.getenv("IG_LIVE_EXECUTION_REQUIRED", "true").lower() == "true"
         ),
     )
+    if not final_ai_enabled and paper_journal is not None:
+        try:
+            paper_journal.record_group_scan(profiles,pending_analyses,unavailable_causes,datetime.now(UTC))
+        except Exception:
+            LOG.exception('V3_MARKET_GROUP_COVERAGE_FAILED')
     _log_signal_funnel(pending_analyses, candidate_blockers, quality_counts)
     _log_signal_starvation_audit(pending_analyses, candidate_blockers)
     _log_near_misses(pending_analyses)
@@ -784,8 +797,9 @@ def _paper_only_finalization(pending, counts, quality_counts, *, provider=None,
     """Use V3 as the final authority for isolated PAPER positions and notices."""
     from .agents.final_gate import finalize_candidate
     from .agents.runtime import relevant_calendar_events
+    from .market_groups import interleave_candidates, group_for
     directional = approved = 0
-    for item in pending:
+    for item in interleave_candidates(pending):
         analysis = item["analysis"]
         quality_counts[analysis.setup_quality.value] += 1
         if analysis.decision not in {Decision.BUY, Decision.SELL}:
@@ -808,6 +822,7 @@ def _paper_only_finalization(pending, counts, quality_counts, *, provider=None,
                 related_events=relevant_calendar_events(analysis.asset, calendar_batch or ()),
                 news_sources_verified=news_sources_verified,
             )
+            item['v3_group_result'] = result
             approved += int(bool(result and result.get("paper_opened")))
         except Exception:
             LOG.exception("V3_FINAL_GATE_FAILED | symbol=%s | result=WAIT", analysis.asset)
@@ -2238,7 +2253,13 @@ def _no_signal_scan_payload(
             continue
         analysis = item["analysis"]
         diagnostic = item.get("diagnostic")
-        if diagnostic is None:
+        if item.get('v3_group_result') is not None:
+            final = item['v3_group_result']
+            from .market_groups import blocker_codes, reason_text
+            codes = blocker_codes(final.get('blockers',()))
+            blocker = 'PAPER_OPENED' if final.get('paper_opened') else (codes[0] if codes else 'PAPER_WAIT')
+            reason = 'TEST/PAPER pozisyonu kaydedildi; broker emri yok.' if final.get('paper_opened') else reason_text(codes)
+        elif diagnostic is None:
             blocker = "FINAL_REVIEW_OR_EXECUTION"
             reason = (
                 "Teknik aday kapıları geçti; nihai AI/web, canlı yürütme, "
