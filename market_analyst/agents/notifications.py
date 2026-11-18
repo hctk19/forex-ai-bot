@@ -21,8 +21,10 @@ def paper_notification_text(candidate, review, *, trade_id, created_at=None):
         raise ValueError("Verified paper quantity required")
     if (candidate.quantity_unit == "DEMO_PRICE_UNIT") != bool(candidate.reference_only):
         raise ValueError("Reference demo quantity mode mismatch")
+    from ..market_groups import group_for, LABELS
     lines = [
         "🧪 TEST / PAPER — GERÇEK İŞLEM SİNYALİ DEĞİLDİR",
+        f"Grup: {LABELS[group_for(candidate.symbol)]}",
         f"V3 #{trade_id} | {candidate.symbol} | Simülasyon yönü: {candidate.side}",
         ("REFERANS DEMO: kapanmış M5 mum; spread/kayma varsayımdır, broker lotu değildir."
          if candidate.reference_only else "Doğrulanmış broker verisiyle paper simülasyon."),
