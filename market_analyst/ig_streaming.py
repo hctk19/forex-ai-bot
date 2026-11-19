@@ -355,11 +355,11 @@ class IGStreamingManager:
         if status_changed:
             LOG.info(
                 "IG_DEALING_STATUS | symbol=%s | dlg_flag=%s | market_active=%s | "
-                "new_entry_allowed=%s | delayed_price=%s",
+                "new_entry_allowed=%s | delayed_price=%s | delay_status=%s",
                 symbol, dealing_flag,
                 str(is_dlg_market_active(dealing_flag)).lower(),
                 str(is_dlg_new_entry_allowed(dealing_flag)).lower(),
-                str(delayed_price).lower(),
+                str(delayed_price).lower(), delay_status,
             )
         if bid is None or offer is None or bid <= 0 or offer <= 0 or offer < bid:
             self.builder.invalid_ticks += 1
