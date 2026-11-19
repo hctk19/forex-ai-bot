@@ -58,6 +58,7 @@ class IGStreamHealth:
     last_mid: float | None = None
     dealing_flag: str = "UNKNOWN"
     delayed_price: bool = True
+    delay_status: str = "UNKNOWN"
     price_updates_received: int = 0
     chart_updates_received: int = 0
     timestamp_source: str = "UNAVAILABLE"
@@ -89,6 +90,7 @@ class IGM5CandleBuilder:
     def on_tick(
         self, symbol: str, bid: object, offer: object,
         timestamp: datetime, *, received_at: datetime | None = None,
+        persist: bool = True,
     ) -> Candle | None:
         received_at = (received_at or datetime.now(UTC)).astimezone(UTC)
         timestamp = _utc(timestamp)
@@ -136,8 +138,9 @@ class IGM5CandleBuilder:
             self._open[symbol] = _OpenM5(
                 boundary, midpoint, midpoint, midpoint, midpoint, timestamp, key,
             )
-        self.store.upsert(symbol, Timeframe.M5, (completed,), source="IG_STREAM", completed=True)
-        self._promote(symbol, received_at)
+        if persist:
+            self.store.upsert(symbol, Timeframe.M5, (completed,), source="IG_STREAM", completed=True)
+            self._promote(symbol, received_at)
         return completed
 
     def open_candle(self, symbol: str) -> Candle | None:
@@ -333,6 +336,7 @@ class IGStreamingManager:
         timestamp_source = "IG_TIMESTAMP_EPOCH_MS"
         dealing_flag = normalize_dlg_flag(values.get("DLG_FLAG"))
         delayed_price = _delayed_price(values.get("DELAY"))
+        delay_status = _delay_status(values.get("DELAY"))
         with self._lock:
             state = self._health[symbol]
             status_changed = (
@@ -342,6 +346,7 @@ class IGStreamingManager:
             state.price_connected = True
             state.dealing_flag = dealing_flag
             state.delayed_price = delayed_price
+            state.delay_status = delay_status
             state.price_updates_received += 1
             if not delayed_price:
                 self._reference_rejection_logs.discard((symbol, "DELAYED_PRICE"))
@@ -350,11 +355,11 @@ class IGStreamingManager:
         if status_changed:
             LOG.info(
                 "IG_DEALING_STATUS | symbol=%s | dlg_flag=%s | market_active=%s | "
-                "new_entry_allowed=%s | delayed_price=%s",
+                "new_entry_allowed=%s | delayed_price=%s | delay_status=%s",
                 symbol, dealing_flag,
                 str(is_dlg_market_active(dealing_flag)).lower(),
                 str(is_dlg_new_entry_allowed(dealing_flag)).lower(),
-                str(delayed_price).lower(),
+                str(delayed_price).lower(), delay_status,
             )
         if bid is None or offer is None or bid <= 0 or offer <= 0 or offer < bid:
             self.builder.invalid_ticks += 1
@@ -382,8 +387,11 @@ class IGStreamingManager:
         # bid/offer updates were observed, and normal execution/session gates
         # still decide whether a new trade is allowed.  A later CHART candle
         # for the same timestamp overwrites this less-complete IG_STREAM row.
+        completed = self.builder.on_tick(
+            symbol, bid, offer, timestamp, received_at=received_at, persist=False,
+        )
         fallback_after = max(300, int(os.getenv(
-            "IG_CHART_PRICE_TICK_FALLBACK_AFTER_SEC", "600",
+            "IG_CHART_PRICE_TICK_FALLBACK_AFTER_SEC", "300",
         )))
         chart_stale = (
             last_chart_m5 is None
@@ -395,10 +403,9 @@ class IGStreamingManager:
             and chart_stale
             and is_dlg_market_active(dealing_flag)
         ):
-            completed = self.builder.on_tick(
-                symbol, bid, offer, timestamp, received_at=received_at,
-            )
             if completed is not None:
+                self.store.upsert(symbol, Timeframe.M5, (completed,), source="IG_STREAM", completed=True)
+                self.builder._promote(symbol, received_at)
                 with self._lock:
                     state = self._health[symbol]
                     if (
@@ -454,6 +461,7 @@ class IGStreamingManager:
                 "age_seconds": round(age, 3), "market_state": state.dealing_flag,
                 "dealing_flag": state.dealing_flag,
                 "delayed_price": state.delayed_price,
+                "delay_status": state.delay_status,
                 "new_entry_allowed": True,
                 "timestamp_source": state.timestamp_source,
             }
@@ -512,6 +520,7 @@ class IGStreamingManager:
                 "market_active": is_dlg_market_active(state.dealing_flag),
                 "new_entry_allowed": is_dlg_new_entry_allowed(state.dealing_flag),
                 "delayed_price": state.delayed_price,
+                "delay_status": state.delay_status,
             }
 
     def statuses(self, *, now: datetime | None = None) -> tuple[Mapping[str, object], ...]:
@@ -541,6 +550,7 @@ class IGStreamingManager:
                 "market_active": is_dlg_market_active(state.dealing_flag),
                 "new_entry_allowed": is_dlg_new_entry_allowed(state.dealing_flag),
                 "delayed_price": state.delayed_price,
+                "delay_status": state.delay_status,
                 "price_updates_received": state.price_updates_received,
                 "chart_updates_received": state.chart_updates_received,
                 # Legacy keys remain diagnostic aliases only.
@@ -841,6 +851,21 @@ def is_dlg_market_active(value: object) -> bool:
 
 def is_dlg_new_entry_allowed(value: object) -> bool:
     return normalize_dlg_flag(value) in _DLG_NEW_ENTRY_FLAGS
+
+
+def _delay_status(value: object) -> str:
+    normalized = str(value).strip().casefold()
+    if normalized in {"0", "false", "no"}:
+        return "REALTIME"
+    if normalized in {"1", "true", "yes"}:
+        return "DELAYED"
+    try:
+        seconds = float(normalized)
+        if seconds > 0:
+            return "DELAYED"
+    except (TypeError, ValueError):
+        pass
+    return "UNKNOWN"
 
 
 def _delayed_price(value: object) -> bool:
