@@ -402,6 +402,7 @@ class PaperJournal:
             closed = db.execute("SELECT * FROM v3_paper_trades WHERE status NOT IN ('OPEN','TRACKING') ORDER BY id DESC LIMIT 100").fetchall()
             events = db.execute('SELECT * FROM v3_paper_events ORDER BY id DESC LIMIT 200').fetchall()
             reviews = db.execute('SELECT * FROM v3_paper_reviews ORDER BY id DESC LIMIT 50').fetchall()
+            sessions = db.execute('SELECT at,symbol,review_json FROM v3_agent_team_sessions ORDER BY id DESC LIMIT 20').fetchall() if self.team_lab else []
         def clean(value):
             return str(value).replace('\r', ' ').replace('\n', ' ')
         def position(row):
@@ -429,6 +430,14 @@ class PaperJournal:
                  '\nSON AJAN KARARLARI (BEKLEYEN ADAYLAR DAHIL)',
                  *[f"{r['at']} | {clean(r['symbol'])} | {r['decision']} | {clean(r['blockers']) or 'Engel yok'}" for r in reversed(reviews)],
                  '\nNot: Islem yoksa veri/kalender/risk engelleri kontrol edilmelidir. Sentetik testler bu deftere yazilmaz.']
+        lines.append('\nAJAN KARAR VE GELISTIRME DEFTERI')
+        lines.append('Kurallara dayali mesajlar; bagimsiz LLM sohbeti veya otomatik kod degisikligi yok.')
+        for session in reversed(sessions):
+            review = json.loads(session['review_json'])
+            lines.append(f"{session['at']} | {clean(session['symbol'])} | {clean(review.get('decision'))}")
+            for round_ in review.get('collaboration', {}).get('rounds', ()):
+                for message in round_.get('messages', ()):
+                    lines.append(clean(json.dumps(message, ensure_ascii=True, allow_nan=False)))
         lines.extend(team_lines)
         lines.extend(['\nPIYASA GRUPLARI - AYRI PAPER SONUCLARI', json.dumps(self.group_metrics(),allow_nan=False)])
         temporary = None
