@@ -53,7 +53,12 @@ def build_trade_plan(
 ) -> tuple[TradeIdea | None, TradePlanValidation]:
     """Build levels from actual zones, then use ATR/RR only as validation."""
     configured_minimum_rr = float(minimum_rr)
-    if scalp_target_mode:
+    paper_reference = os.getenv("V3_REFERENCE_DEMO_ENABLED", "false").strip().lower() == "true"
+    if paper_reference:
+        from .market_groups import group_policy
+        minimum_rr = max(configured_minimum_rr, group_policy(audit_symbol)['minimum_rr'])
+        configured_minimum_rr = minimum_rr
+    if scalp_target_mode and not paper_reference:
         try:
             scalp_rr_floor = max(1.0, float(os.getenv("SCALP_MIN_RR_FLOOR", "1.15")))
         except ValueError:
