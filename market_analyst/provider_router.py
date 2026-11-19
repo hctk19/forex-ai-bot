@@ -1029,6 +1029,11 @@ class HybridMarketDataProvider:
         if market_open is False:
             return True, "MARKET_CLOSED_LAST_COMPLETED_VALID", expected
 
+        if (timeframe == Timeframe.M5
+                and os.getenv("V3_REFERENCE_DEMO_ENABLED", "false").strip().lower() == "true"
+                and expected is not None and latest < expected):
+            return False, "EXPECTED_COMPLETED_CANDLE_MISSING", expected
+
         if timeframe == Timeframe.H4:
             grace_active, grace_reason = self._week_open_h4_grace(
                 symbol, latest, now,
