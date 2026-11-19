@@ -263,11 +263,12 @@ def test_delivery_telemetry_normal_for_no_candidates_or_clean_success(tmp_path):
 
 
 def test_1200_randomized_default_trade_plan_outputs_match_authorized_baseline():
+    # Reference-paper mode now honors group RR floors; default behavior stays covered below.
     source = Path(__file__).parents[1] / "market_analyst" / "trade_plan.py"
     assert hashlib.sha256(source.read_bytes()).hexdigest() == (
             # Updated after every asset class planning/final-safety stop floor
             # was aligned; targets stay fixed and RR is always recomputed.
-            "0a6824e9c8b2ebb097ec9a00a84e6a212b299d984fdddfdc8c2dd02681f24994"
+            "119dacb3d19c100cbfdcc12f844c1cf8e1a0df89f6814e18aad7af26e20ecea9"
     )
     rng = random.Random(20260821)
     digest = hashlib.sha256()
