@@ -196,6 +196,12 @@ class PaperJournal:
                    for record in recent for when in map(timestamp, record)):
                 self.last_admission_reason = 'DIRECTIONAL_COOLDOWN'
                 return False
+            history=db.execute("SELECT id,opened_at,closed_at,entry,original_stop,status,net_r FROM v3_paper_trades WHERE symbol=? AND side=? ORDER BY id DESC LIMIT 3",
+                               (candidate.symbol,candidate.side)).fetchall()
+            review=dict(review)
+            audit=dict(review.get('entry_audit',{}))
+            audit['previous_same_side']=[dict(zip(('id','opened_at','closed_at','entry','original_stop','status','net_r'),r)) for r in history]
+            review['entry_audit']=audit
             cursor = db.execute('''INSERT OR IGNORE INTO v3_paper_trades
                 (symbol,side,opened_at,entry,original_stop,stop,tp1,tp2,review_json,friction,costs_verified)
                 VALUES (?,?,?,?,?,?,?,?,?,?,?)''',
