@@ -30,6 +30,7 @@ class Candidate:
     costs_verified: bool = False
     reference_only: bool = False
     confidence: float = 0.0
+    entry_context: dict = field(default_factory=dict)
 
 @dataclass(frozen=True)
 class Finding:
