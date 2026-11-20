@@ -44,7 +44,7 @@ class AgentLab:
             if not path.exists():
                 lanes[policy] = {'closed': 0, 'open': 0, 'validation_sample': 0}
                 continue
-            with closing(sqlite3.connect('file:'+str(path)+'?mode=ro', uri=True)) as db:
+            with closing(sqlite3.connect(path.resolve().as_uri()+'?mode=ro', uri=True, timeout=2)) as db:
                 values = [r[0] for r in db.execute(
                     "SELECT net_r FROM v3_paper_trades WHERE status='CLOSED' ORDER BY opened_at,id")]
                 active = db.execute("SELECT count(*) FROM v3_paper_trades WHERE status IN ('OPEN','TRACKING')").fetchone()[0]
