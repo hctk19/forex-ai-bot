@@ -136,6 +136,12 @@ def opening_range(symbol, bars, now):
     return dict(high=max(b.high for b in opening), low=min(b.low for b in opening),
                 session_start=start.isoformat(), timezone=zone)
 
+def weekly_pause(now):
+    """Weekly strategy pause anchored at 17:00 New York, including DST."""
+    local=now.astimezone(ZoneInfo('America/New_York'))
+    return (local.weekday()==5 or (local.weekday()==6 and local.hour<17)
+            or (local.weekday()==4 and local.hour>=17))
+
 def propose(snapshot, *, now):
     symbol = getattr(snapshot, 'symbol', 'UNKNOWN')
     group = group_for(symbol)
@@ -145,7 +151,7 @@ def propose(snapshot, *, now):
     if error:
         return _failure(symbol, group, error)
     utc = now.astimezone(UTC)
-    if utc.weekday() == 5 or (utc.weekday() == 6 and utc.hour < 22) or (utc.weekday() == 4 and utc.hour >= 21):
+    if weekly_pause(utc):
         return _failure(symbol, group, 'STRATEGY_MARKET_WEEKEND')
     if group != 'indices' and not assess_session(PROFILES[symbol], utc).relevant:
         return _failure(symbol, group, 'STRATEGY_INACTIVE_SESSION')

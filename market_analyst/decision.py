@@ -1183,7 +1183,8 @@ def _price_action_rejection_ai_path(
         and confirmation.contradictions <= 1
         and regime.regime in {MarketRegime.STRONG_TREND, MarketRegime.BREAKOUT, MarketRegime.EXPANSION}
         and technical is not None
-        and not technical.serious_contradiction
+        and adx is not None
+        and not adx.serious_contradiction
         and technical.adx >= _env_float("SCALP_FAMILY_PA_MIN_ADX", 30.0)
     )
     if family_ai_bridge:
