@@ -1,0 +1,72 @@
+"""Bounded evidence reports. Formatting never changes strategy or journal state."""
+import json
+import re
+
+def blocker_summary(value):
+    if isinstance(value,(tuple,list)):
+        value=', '.join(str(x) for x in value)
+    codes=re.findall(r'(?:^|,\s*)([A-Z][A-Z0-9_]+)(?=:|,|$)',str(value or ''))
+    return ', '.join(dict.fromkeys(codes)) or 'Kayitli engel yok'
+
+def team_report(session):
+    if not session:
+        return ['Kayitli ajan gorusmesi yok. Son veto bir gorusme yapildigini kanitlamaz.']
+    review=json.loads(session['review_json'])
+    lines=[f"GORUSME UTC {session['at']} | {session['symbol']} | karar={review.get('decision','bilinmiyor')}"]
+    for round_ in review.get('collaboration',{}).get('rounds',()):
+        for message in round_.get('messages',())[:16]:
+            action=json.dumps(message.get('action'),ensure_ascii=False,allow_nan=False)
+            lines.append(f"{message.get('sender')} > {message.get('recipient')}: {message.get('issue')}\nEylem: {action[:650]}")
+    for finding in review.get('findings',()):
+        if finding.get('agent')=='performance':
+            lines.append('Performans kaniti: '+json.dumps(finding.get('metrics',{}),ensure_ascii=False)[:900])
+    return lines
+
+def experiment_report(report):
+    lines=['AYRI ILERI DEMO DENEYLERI - KARSILASTIRMA KAZANC GARANTISI DEGIL']
+    for policy,lane in report['lanes'].items():
+        lines.append(f"{policy}: kapanan={lane.get('closed',0)} acik={lane.get('open',0)} belirsiz={lane.get('ambiguous',0)} toplam_R={lane.get('total_r','yok')}")
+        lines.append(f"Dogrulama ornegi={lane.get('validation_sample',0)} ortalama_R={lane.get('validation_mean_r','yok')}")
+    lines.append('Her kol: ilk 20 kapanis sonrasi en az 20 dogrulama kapanisi gerekir (toplam en az 40).')
+    lines.append('Oneriler: '+json.dumps(report.get('proposals',[]),ensure_ascii=False))
+    lines.append('Otomatik terfi YOK. Maliyetler dogrulanmadi. Esit olmayan islem secimi sonuclari yaniltabilir.')
+    return lines
+
+def nonfx_veto_report(rows):
+    from .market_groups import group_for
+    seen=set();lines=['SON FOREX DISI YONLU ADAY KANITLARI']
+    for scan in rows:
+        for symbol,row in json.loads(scan['payload']).get('assets',{}).items():
+            if (group_for(symbol) not in {'metals','energy','indices'} or symbol in seen
+                    or row.get('decision') not in {'BUY','SELL'}):
+                continue
+            seen.add(symbol)
+            lines.append(f"{scan['at']} | {symbol} {row['decision']} | guven={row.get('confidence','yok')} | son karar={row.get('final_decision','eski kayitta yok')}")
+            lines.append('Engeller: '+blocker_summary(row.get('blockers',())))
+            policy=row.get('group_policy') or row.get('reference_diagnostics') or {}
+            if 'net_rr' in policy:
+                lines.append(f"Net RR={policy['net_rr']} | gereken={policy.get('minimum_rr','yok')}")
+            for finding in row.get('agent_findings',()):
+                if not finding.get('passed'):
+                    lines.append(f"Ajan {finding.get('agent')}: {finding.get('reason')}")
+    if not seen:
+        lines.append('Bu donemde kayitli yonlu aday yok; bu durum veri akisinin saglikli oldugunu kanitlamaz.')
+    lines.append(f"Gozlenen tarama kaydi: {len(rows)}. Tekrarlanan adaylar bagimsiz islem sayilmaz.")
+    return lines
+
+def loss_report(db):
+    rows=db.execute("SELECT id,symbol,side,opened_at,closed_at,entry,original_stop,tp1,tp2,net_r,review_json,costs_verified FROM v3_paper_trades WHERE status='CLOSED' AND net_r<0 ORDER BY id DESC LIMIT 6").fetchall()
+    lines=['SON 6 KAYIP - GIRIS KANITLARI (NEDEN ANALIZI ICIN; NEDENSELLIK KANITI DEGIL)']
+    for row in rows:
+        review=json.loads(row['review_json']);audit=review.get('entry_audit',{})
+        lines.append(f"#{row['id']} {row['symbol']} {row['side']} | {row['net_r']:.3f}R | acilis UTC {row['opened_at']}")
+        lines.append(f"Giris={row['entry']} ilk_SL={row['original_stop']} TP1={row['tp1']} TP2={row['tp2']}")
+        if audit:
+            lines.append('Giris kaniti: '+json.dumps(audit,ensure_ascii=False)[:650])
+        else:
+            lines.append('Eski kayitta giris kaniti yok; geriye donuk uydurulmadi.')
+        event=db.execute("SELECT detail FROM v3_paper_events WHERE trade_id=? AND event='CLOSED' ORDER BY id DESC LIMIT 1",(row['id'],)).fetchone()
+        lines.append('Cikis: '+(str(event[0])[:220] if event else 'Kayit yok'))
+        lines.append('Maliyet dogrulamasi: '+str(bool(row['costs_verified'])))
+    if not rows: lines.append('Kayitli kapanmis kayip yok.')
+    return lines
