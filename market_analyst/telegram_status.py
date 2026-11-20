@@ -125,13 +125,16 @@ class StatusCommandService:
         return sent
 
     def _run(self):
-        try:
-            # Discard pre-start backlog; do not answer historical commands.
-            updates=self.fetch(-1)
-            self.offset=max((u['update_id']+1 for u in updates),default=0)
-        except Exception:
-            LOG.warning('TELEGRAM_STATUS_COMMANDS | reason=INITIAL_SYNC_FAILED')
-            return
+        while not self.stop_event.is_set():
+            try:
+                # Discard pre-start backlog; do not answer historical commands.
+                updates=self.fetch(-1)
+                self.offset=max((u['update_id']+1 for u in updates),default=0)
+                break
+            except Exception:
+                LOG.warning('TELEGRAM_STATUS_COMMANDS | reason=INITIAL_SYNC_FAILED | retry_seconds=60')
+                if self.stop_event.wait(60):
+                    return
         while not self.stop_event.is_set():
             wait=5
             try:
