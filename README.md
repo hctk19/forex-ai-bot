@@ -1,5 +1,26 @@
 # Forex AI Analyst V2
 
+> **Current V3 paper operation**
+>
+> This runtime is a demo with deterministic agent feedback, not eight independent LLM traders. Passing software tests does not validate profitability. Final AI approval is disabled by the production entry point; no broker orders are enabled.
+>
+> In the configured Telegram chat, send bare commands:
+> - `/durum`: scan freshness and aggregate paper results.
+> - `/pozisyonlar`: open positions and recent resolved/ambiguous outcomes.
+> - `/piyasalar`: observed non-FX instrument coverage and blocker counts.
+> - `/veri`: latest data-health warnings.
+> - `/ajanlar`: recent review codes plus timestamped agent messages and actions.
+> - `/adaylar`: most recent observed directional non-FX candidates and final veto evidence.
+> - `/kayiplar`: last six resolved losses, stored entry evidence and recorded exits.
+> - `/deneyler`: separate forward-paper experiment samples, results and proposals.
+>
+> Missing or stale records are not proof of zero positions or a healthy feed. Historical rows cannot reconstruct evidence that was never stored. All times in these reports are UTC.
+> Commands reuse existing Telegram credentials and restrict replies to `TG_CHAT_ID`. Set `TG_STATUS_COMMANDS_ENABLED=false` to disable them. Polling does not delete a webhook or take over another consumer; a webhook/other poller conflict requires deployment diagnosis.
+> The atomic notebook is `v3_pozisyon_defteri.txt` beside the state database. Main paper history is retained; scan diagnostics expire after five days. No automatic code changes or experiment promotion occur.
+>
+> **Deployment check:** a merged GitHub change is not proof that Render deployed it. Verify the running commit and fresh Telegram output separately.
+
+
 İnsan tarafından uygulanacak işlemler için analiz üreten, otomatik emir açmayan V2 piyasa tarayıcısıdır. Aktif evren 48 enstrümandır. `COPPER`, `PALLADIUM`, `PLATINUM` ve `RUS2000` aktif tarayıcıdan çıkarılmıştır.
 
 ## Çalıştırma
