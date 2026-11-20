@@ -17,5 +17,19 @@ def evaluate(c):
             return Finding("strategy", False, "TREND_NOT_ALIGNED")
     elif regime not in {"range", "mean_reversion"}:
         return Finding("strategy", False, "UNRECOGNIZED_REGIME")
+    if c.strategy_id != 'legacy_v3':
+        from ..family_strategies import VERSION, PARAMETERS
+        from ..market_groups import group_for
+        group = group_for(c.symbol)
+        if c.strategy_id != VERSION+'_'+group or group not in PARAMETERS:
+            return Finding('strategy', False, 'UNKNOWN_STRATEGY_VERSION')
+        evidence = c.strategy_evidence
+        if (not isinstance(evidence, dict) or not evidence.get('setup')
+                or not positive_finite(c.atr)
+                or not positive_finite(evidence.get('minimum_rr'), evidence.get('net_rr'))
+                or evidence['net_rr'] < evidence['minimum_rr']):
+            return Finding('strategy', False, 'FAMILY_STRATEGY_EVIDENCE_INVALID')
+        return Finding('strategy', True, 'FAMILY_PLAN_CONFIRMED',
+                       dict(regime=regime, strategy_id=c.strategy_id, **evidence))
     return Finding("strategy", True, "REGIME_COMPATIBLE", {"regime": regime})
 

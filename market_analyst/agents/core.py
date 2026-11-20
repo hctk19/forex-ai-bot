@@ -31,6 +31,8 @@ class Candidate:
     reference_only: bool = False
     confidence: float = 0.0
     entry_context: dict = field(default_factory=dict)
+    strategy_id: str = 'legacy_v3'
+    strategy_evidence: dict = field(default_factory=dict)
 
 @dataclass(frozen=True)
 class Finding:

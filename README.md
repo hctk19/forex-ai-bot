@@ -1,3 +1,11 @@
+# Current PAPER family strategies
+
+The production PAPER path now uses independent Forex, metals, energy and index
+planners. See [V3_FAMILY_STRATEGIES.md](V3_FAMILY_STRATEGIES.md) for frozen rules,
+activation, limitations, cleanup and validation. `/basari` reports all retained
+main-journal wins/losses by group, version and instrument; `/stratejiler` shows
+which rules and vetoes are active. No broker orders or automatic policy changes.
+
 # Forex AI Analyst V2
 
 > **Current V3 paper operation**

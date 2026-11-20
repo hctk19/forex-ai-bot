@@ -11,8 +11,9 @@ class AgentLab:
     def __init__(self, parent_path):
         self.directory = Path(parent_path).parent
 
-    def path(self, policy):
-        return self.directory / ('v3_team_'+policy+'.db')
+    def path(self, policy, *, family_v2=False):
+        prefix = 'v3_team_family_v2_' if family_v2 else 'v3_team_'
+        return self.directory / (prefix+policy+'.db')
 
     def consider(self, candidate, review, now):
         if not candidate.reference_only or review.get('decision') != 'PAPER_CANDIDATE':
@@ -20,13 +21,14 @@ class AgentLab:
         from .runtime import PaperJournal
         from .family_entry import family_entry
         family = family_entry(candidate)
+        family_v2 = candidate.strategy_id.startswith('family_v2_')
         for policy in POLICIES:
             accepted = (policy == 'baseline' or
                         policy == 'confidence_72' and candidate.confidence >= 72 or
                         policy == 'stop_atr_125' and candidate.atr > 0
                         and abs(candidate.entry-candidate.stop)/candidate.atr >= 1.25
                         or policy == 'family_confirmation_v1' and family['accepted'])
-            journal = PaperJournal(self.path(policy), team_lab=False)
+            journal = PaperJournal(self.path(policy, family_v2=family_v2), team_lab=False)
             experiment = dict(review, experiment_policy=policy,
                               experiment_accepted=accepted,
                               family_entry_evidence=family if policy=='family_confirmation_v1' else {})
@@ -36,15 +38,17 @@ class AgentLab:
 
     def observe(self, symbol, candles, now, bar_seconds):
         from .runtime import PaperJournal
-        for policy in POLICIES:
-            if self.path(policy).exists():
-                PaperJournal(self.path(policy), team_lab=False).observe(
-                    symbol, candles, now, bar_seconds=bar_seconds)
+        for family_v2 in (False,True):
+            for policy in POLICIES:
+                path=self.path(policy,family_v2=family_v2)
+                if path.exists():
+                    PaperJournal(path, team_lab=False).observe(
+                        symbol, candles, now, bar_seconds=bar_seconds)
 
-    def report(self):
+    def _report_lanes(self, *, family_v2=False):
         lanes = {}
         for policy in POLICIES:
-            path = self.path(policy)
+            path = self.path(policy, family_v2=family_v2)
             if not path.exists():
                 lanes[policy] = {'closed': 0, 'open': 0, 'validation_sample': 0}
                 continue
@@ -54,7 +58,11 @@ class AgentLab:
                 active = db.execute("SELECT count(*) FROM v3_paper_trades WHERE status IN ('OPEN','TRACKING')").fetchone()[0]
                 ambiguous = db.execute("SELECT count(*) FROM v3_paper_trades WHERE status='AMBIGUOUS'").fetchone()[0]
             validation = values[20:]
-            lanes[policy] = dict(closed=len(values), open=active, ambiguous=ambiguous,
+            from ..paper_statistics import summarize
+            stats=summarize(values)
+            lanes[policy] = dict(wins=stats['wins'],losses=stats['losses'],
+                                 breakeven=stats['breakeven'],win_rate_pct=stats['win_rate_pct'],
+                                 closed=len(values), open=active, ambiguous=ambiguous,
                                  total_r=sum(values), validation_sample=len(validation),
                                  validation_mean_r=sum(validation)/len(validation) if validation else None)
         baseline = lanes['baseline']
@@ -70,3 +78,9 @@ class AgentLab:
                     costs_verified=False, profitability_verified=False,
                     limitation='Independent portfolios; unequal trade selection and unresolved positions can bias comparisons.')
 
+
+    def report(self):
+        legacy=self._report_lanes()
+        fresh=self._report_lanes(family_v2=True)
+        legacy['family_v2']=fresh
+        return legacy
