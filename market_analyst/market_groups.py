@@ -44,6 +44,26 @@ def interleave_candidates(pending):
                 result.append(q.popleft())
     return result
 
+
+def refresh_scan_order(profiles, now):
+    """Rotate non-FX retry priority; all profiles still receive full analysis."""
+    buckets = {group:[] for group in GROUPS+('unknown',)}
+    for profile in profiles:
+        buckets[group_for(profile.symbol)].append(profile)
+    slot = int(now.timestamp()) // 300
+    for group in ('metals','energy','indices'):
+        items = buckets[group]
+        if items:
+            offset = (slot*2) % len(items)
+            buckets[group] = items[offset:]+items[:offset]
+    queues = [deque(items) for items in buckets.values()]
+    result = []
+    while any(queues):
+        for queue in queues:
+            if queue:
+                result.append(queue.popleft())
+    return tuple(result)
+
 def group_blockers(candidate, analysis):
     policy = group_policy(candidate.symbol)
     if policy['group'] == 'unknown':
