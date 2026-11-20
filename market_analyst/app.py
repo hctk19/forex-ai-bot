@@ -401,7 +401,9 @@ def _scan_once_impl(
     analysis_seconds = 0.0
     pending_analyses: list[dict[str, object]] = []
     group_refresh_attempts = {}
-    for profile in profiles:
+    from .market_groups import refresh_scan_order
+    scan_profiles = profiles if final_ai_enabled else refresh_scan_order(profiles, scan_started_at)
+    for profile in scan_profiles:
         data_started = time.monotonic()
         data_finished = False
         analysis_started = None
