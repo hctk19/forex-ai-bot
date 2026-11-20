@@ -66,3 +66,21 @@ def test_three_reply_cap(monkeypatch,tmp_path):
     s=StatusCommandService(tmp_path/'x',fetch=lambda _:updates,send=send,clock=NOW.timestamp)
     assert s.poll_once()==3
     assert send.call_count==3
+
+def test_initial_sync_retries_and_discards_backlog_without_reply(monkeypatch,tmp_path,caplog):
+    send=Mock();calls=[]
+    s=StatusCommandService(tmp_path/'x',send=send,clock=NOW.timestamp)
+    def fetch(offset):
+        calls.append(offset)
+        if len(calls)==1:
+            raise RuntimeError('secret-token-must-not-be-logged')
+        if len(calls)==2:
+            return [update()]
+        s.stop_event.set()
+        return []
+    s.fetch=fetch
+    monkeypatch.setattr(s.stop_event,'wait',lambda seconds:False)
+    s._run()
+    assert calls==[-1,-1,11]
+    send.assert_not_called()
+    assert 'secret-token-must-not-be-logged' not in caplog.text
