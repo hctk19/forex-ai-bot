@@ -387,6 +387,7 @@ class PaperJournal:
 
     def export_notebook(self, *, now=None):
         """Regenerate an atomic, human-readable view; SQLite is the source of truth."""
+        from ..evidence_reports import blocker_summary
         now = now or datetime.now(UTC)
         configured = os.getenv('V3_POSITION_NOTEBOOK_PATH', '').strip()
         output = Path(configured) if configured else Path(self.path).parent / 'v3_pozisyon_defteri.txt'
@@ -413,7 +414,8 @@ class PaperJournal:
                     f"Giris: {row['entry']} | Ilk SL: {row['original_stop']} | Guncel SL: {row['stop']}\n"
                     f"TP1: {row['tp1']} | TP2: {row['tp2'] if row['tp2'] is not None else '-'} | Yari kapandi: {bool(row['partial'])}\n"
                     f"Paper miktar: {sizing.get('paper_quantity', 'Dogrulanmadi')} {clean(sizing.get('quantity_unit', ''))}\n"
-                    f"Tahmini sonuc R: {row['net_r'] if row['net_r'] is not None else 'Belirsiz'}\n")
+                    f"Tahmini sonuc R: {row['net_r'] if row['net_r'] is not None else 'Belirsiz'}\n"
+                    f"Giris kaniti: {json.dumps(review.get('entry_audit', {}), ensure_ascii=True)}\n")
         team_lines = []
         if self.team_lab:
             from .lab import AgentLab
@@ -428,7 +430,7 @@ class PaperJournal:
                  '\nSON TAKIP OLAYLARI',
                  *[f"{r['at']} | #{r['trade_id']} | {r['event']} | {clean(r['detail'])}" for r in reversed(events)],
                  '\nSON AJAN KARARLARI (BEKLEYEN ADAYLAR DAHIL)',
-                 *[f"{r['at']} | {clean(r['symbol'])} | {r['decision']} | {clean(r['blockers']) or 'Engel yok'}" for r in reversed(reviews)],
+                 *[f"{r['at']} | {clean(r['symbol'])} | {r['decision']} | {blocker_summary(r['blockers'])}" for r in reversed(reviews)],
                  '\nNot: Islem yoksa veri/kalender/risk engelleri kontrol edilmelidir. Sentetik testler bu deftere yazilmaz.']
         lines.append('\nAJAN KARAR VE GELISTIRME DEFTERI')
         lines.append('Kurallara dayali mesajlar; bagimsiz LLM sohbeti veya otomatik kod degisikligi yok.')

@@ -160,7 +160,11 @@ def coverage_payload(profiles, pending, unavailable, now):
             row = dict(group=group,stage='paper_opened' if final.get('paper_opened') else 'waiting',
                        decision=analysis.decision.value,confidence=analysis.confidence,
                        blockers=codes,health=health,repair=item.get('group_repair',{}),
-                       reference_diagnostics=final.get('reference_diagnostics',{}))
+                       reference_diagnostics=final.get('reference_diagnostics',{}),
+                       final_decision=final.get('decision'),
+                       group_policy=final.get('group_policy',{}),
+                       agent_findings=[dict(agent=f.get('agent'),passed=f.get('passed'),reason=f.get('reason'))
+                                       for f in final.get('findings',())])
         h = row['health'].get('5m',{})
         if not h.get('available') or not h.get('fresh'):
             stat['data_issues'] += 1
