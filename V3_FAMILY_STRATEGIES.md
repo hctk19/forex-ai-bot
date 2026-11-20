@@ -78,7 +78,7 @@ the seven-role chain; legacy WAIT independence; isolated experiment storage;
 transactional loss pause; versioned full-history success counts and read-only
 Telegram reports. The user's 4 wins/15 losses example is a counting regression,
 not a training dataset.
-Passing unit tests proves software behavior, not future profitability.
+Captured plans can be replayed read-only with\npython -m tools.replay_family_plans /var/data/market_analyst.db --limit 100\n(adjust the state database path if configured differently). It checks the input\ndigest and regenerates the original entry/stop/target; it does not test future\nprofit or use post-entry candles.\nPassing unit tests proves software behavior, not future profitability.
 Forward trades with known data/cost coverage are still needed. Reference prices
 are completed M5 closes; spread .04 ATR and slippage .02 ATR are stress
 assumptions. No executable broker fill or verified net broker profit is claimed.

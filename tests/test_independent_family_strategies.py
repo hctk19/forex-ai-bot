@@ -227,3 +227,27 @@ def test_input_history_digest_and_notebook_keep_full_statistics(monkeypatch,tmp_
     text=j.export_notebook(now=NOW).read_text(encoding='utf-8-sig')
     assert 'TUM GECMIS BASARI RAPORU' in text
     assert 'family_v2_forex' in text
+
+def test_recorded_plan_replays_and_detects_changed_inputs(monkeypatch,tmp_path):
+    from tools.replay_family_plans import replay
+    monkeypatch.setenv('V3_REFERENCE_DEMO_ENABLED','true')
+    path=tmp_path/'main.db';j=PaperJournal(path,team_lab=False)
+    result=finalize_snapshot(snapshot(),now=NOW,journal=j,calendar_batch=batch(),news_sources_verified=True)
+    assert result['paper_opened']
+    before=path.read_bytes()
+    assert replay(path)['verified']==1
+    assert path.read_bytes()==before
+    with sqlite3.connect(path) as db:
+        row=db.execute('SELECT review_json FROM v3_paper_trades').fetchone()
+        review=json.loads(row[0])
+        review['entry_audit']['strategy_history']['5m'][0]['close']+=.001
+        db.execute('UPDATE v3_paper_trades SET review_json=?',(json.dumps(review),))
+    assert replay(path)['details'][0]['reason']=='INPUT_DIGEST_MISMATCH'
+
+def test_all_48_profiles_have_an_explicit_supported_strategy_family():
+    from market_analyst.market_groups import group_for
+    assert len(PROFILES)==48
+    for symbol in PROFILES:
+        result=propose(snapshot(symbol),now=NOW)
+        assert result['strategy_id']=='family_v2_'+group_for(symbol)
+        assert result['reason']!='STRATEGY_GROUP_UNSUPPORTED'
