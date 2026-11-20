@@ -49,6 +49,7 @@ def build_candidate(analysis, snapshot, *, now, calendar_batch, related_events,
     news_status, blocked = calendar_clearance(calendar_batch, related_events, now)
     if not news_sources_verified and not blocked:
         news_status = "unknown"
+    from .family_entry import capture_entry_context
     return Candidate(
         symbol=analysis.asset, side=analysis.decision.value,
         entry=float(idea.reference_price if idea.reference_price is not None
@@ -64,6 +65,7 @@ def build_candidate(analysis, snapshot, *, now, calendar_batch, related_events,
         maximum_quantity=1e12, quantity_unit="DEMO_PRICE_UNIT",
         costs_verified=False, reference_only=True,
         confidence=float(analysis.confidence),
+        entry_context=capture_entry_context(snapshot),
         paper_metrics=journal.feedback(analysis.asset, analysis.decision.value, analysis.regime.value),
     )
 
