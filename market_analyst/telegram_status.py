@@ -1,6 +1,6 @@
 """Read-only Telegram paper status commands; no trading or settings authority."""
 from contextlib import closing
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 import json
 import logging
 import os
@@ -12,7 +12,7 @@ from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 LOG=logging.getLogger(__name__)
-COMMANDS={'/durum','/pozisyonlar','/veri','/ajanlar'}
+COMMANDS={'/durum','/pozisyonlar','/veri','/ajanlar','/piyasalar'}
 
 def authorized_command(update, chat_id, now):
     message=update.get('message') or {}
@@ -62,6 +62,15 @@ def status_text(path, command, *, now=None):
                 rows=db.execute("SELECT id,symbol,side,entry,stop,tp1,tp2,opened_at FROM v3_paper_trades WHERE status IN ('OPEN','TRACKING') ORDER BY id DESC LIMIT 10").fetchall()
                 lines.extend(f"#{r['id']} {r['symbol']} {r['side']}\nGiris {r['entry']} | SL {r['stop']} | TP1 {r['tp1']} | TP2 {r['tp2']}\nAcilis UTC: {r['opened_at']}" for r in rows)
                 if not rows: lines.append('Acik demo pozisyon yok.')
+                lines.append('SON KAPANAN / BELIRSIZ DEMO SONUCLAR')
+                closed=db.execute("SELECT id,symbol,side,status,net_r,closed_at FROM v3_paper_trades WHERE status IN ('CLOSED','AMBIGUOUS') ORDER BY id DESC LIMIT 5").fetchall()
+                for row in closed:
+                    event=db.execute("SELECT detail FROM v3_paper_events WHERE trade_id=? AND event='CLOSED' ORDER BY id DESC LIMIT 1",(row['id'],)).fetchone()
+                    lines.append(f"#{row['id']} {row['symbol']} {row['side']} | {row['status']} | {row['net_r']}R | UTC {row['closed_at']} | {str(event[0])[:100] if event else 'Cikis ayrintisi yok'}")
+            elif command=='/piyasalar':
+                rows=db.execute('SELECT at,payload FROM v3_market_group_scans WHERE at>=? ORDER BY id DESC LIMIT 288',
+                    ((now-timedelta(hours=24)).isoformat(),)).fetchall()
+                lines.extend(market_diagnostics(rows,payload))
             elif command=='/veri':
                 for group,stats in payload.get('groups',{}).items():
                     lines.append(f"{group}: {stats.get('analysed',0)}/{stats.get('scanned',0)} analiz | veri uyarisi {stats.get('data_issues',0)}")
@@ -83,6 +92,44 @@ def status_text(path, command, *, now=None):
             return '\n'.join(lines)[:6500]
     except (sqlite3.Error,ValueError,TypeError,KeyError):
         return header+'Durum kaydi henuz hazir degil veya okunamiyor. Bu, sifir pozisyon oldugu anlamina gelmez.'
+
+
+def market_diagnostics(rows, latest):
+    """Bounded observed evidence; no invented explanation or signal quotas."""
+    from collections import Counter
+    from .market_groups import group_for, LABELS
+    from .assets import list_asset_profiles
+    profiles=[p for p in list_asset_profiles() if group_for(p.symbol) in {'metals','energy','indices'}]
+    counters={p.symbol:dict(scans=0,directional=0,opened=0,m5_bad=0,blockers=Counter()) for p in profiles}
+    for scan in rows:
+        payload=json.loads(scan['payload'])
+        for symbol,record in payload.get('assets',{}).items():
+            if symbol not in counters: continue
+            item=counters[symbol]
+            item['scans']+=1
+            item['directional']+=int(record.get('decision') in {'BUY','SELL'})
+            item['opened']+=int(record.get('stage')=='paper_opened')
+            h=record.get('health',{}).get('5m',{})
+            item['m5_bad']+=int(not h.get('available') or not h.get('fresh'))
+            item['blockers'].update(record.get('blockers',()))
+    lines=[f"PIYASA TESHISI | son 24 saat icinden {len(rows)} kayit (en fazla 288)"]
+    if rows:
+        lines.append(f"Gozlenen donem UTC: {rows[-1]['at']} -> {rows[0]['at']}")
+    else:
+        lines.append('Donem kaniti yok; sinyal yok sonucu cikarilamaz.')
+    for group in ('metals','energy','indices'):
+        lines.append(LABELS[group])
+        for profile in profiles:
+            if group_for(profile.symbol)!=group: continue
+            item=counters[profile.symbol]
+            record=latest.get('assets',{}).get(profile.symbol,{})
+            h=record.get('health',{}).get('5m',{})
+            blockers=', '.join(f"{name}:{count}" for name,count in item['blockers'].most_common(2))
+            lines.append(f"{profile.symbol}: tarama={item['scans']} yon={item['directional']} acilan={item['opened']} M5_uyari={item['m5_bad']}")
+            lines.append(f"Son M5={str(h.get('candle_at','yok'))[:32]} kaynak={str(h.get('provider','bilinmiyor'))[:35]} | yenileme={record.get('repair',{}).get('status','bilinmiyor')}")
+            lines.append('Engeller: '+(blockers or 'Kayit yok'))
+    lines.append('Uyarilar seans kapanisini da kapsayabilir; acilan sayisi tarama anini gosterir, guncel acik pozisyon sayisi degildir.')
+    return lines
 
 class StatusCommandService:
     def __init__(self,path,*,fetch=None,send=None,clock=time.time):
