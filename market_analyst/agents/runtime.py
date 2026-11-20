@@ -196,6 +196,15 @@ class PaperJournal:
                    for record in recent for when in map(timestamp, record)):
                 self.last_admission_reason = 'DIRECTIONAL_COOLDOWN'
                 return False
+            if candidate.strategy_id.startswith('family_v2_'):
+                losses = db.execute(
+                    "SELECT closed_at,net_r,review_json FROM v3_paper_trades WHERE symbol=? AND side=? AND status='CLOSED' ORDER BY closed_at DESC,id DESC LIMIT 2",
+                    (candidate.symbol,candidate.side)).fetchall()
+                if (len(losses)==2 and all(row[1]<0 and json.loads(row[2]).get('strategy_id')==candidate.strategy_id for row in losses)
+                        and timestamp(losses[0][0]) is not None
+                        and (now-timestamp(losses[0][0])).total_seconds()<21600):
+                    self.last_admission_reason='FAMILY_CONSECUTIVE_LOSS_PAUSE'
+                    return False
             history=db.execute("SELECT id,opened_at,closed_at,entry,original_stop,status,net_r FROM v3_paper_trades WHERE symbol=? AND side=? ORDER BY id DESC LIMIT 3",
                                (candidate.symbol,candidate.side)).fetchall()
             review=dict(review)
@@ -384,7 +393,7 @@ class PaperJournal:
                 item['ambiguous']+=1
         return groups
 
-    def feedback(self, symbol, side, regime):
+    def feedback(self, symbol, side, regime, *, strategy_id=None):
         metrics = self.metrics()
         with closing(sqlite3.connect(self.path)) as db:
             rows = db.execute("SELECT net_r,review_json FROM v3_paper_trades WHERE symbol=? AND side=? AND status='CLOSED' ORDER BY closed_at,id", (symbol, side)).fetchall()
@@ -392,11 +401,11 @@ class PaperJournal:
         for result, review_json in rows:
             review = json.loads(review_json)
             matched = next((f['metrics'].get('regime') for f in review.get('findings', ()) if f['agent']=='strategy'), None)
-            if matched == regime:
+            if matched == regime and (strategy_id is None or review.get('strategy_id','legacy_v3') == strategy_id):
                 values.append(result)
         from ..market_groups import group_for
         metrics['market_group'] = self.group_metrics().get(group_for(symbol), {})
-        metrics['cohort'] = dict(symbol=symbol, side=side, regime=regime, sample=len(values),
+        metrics['cohort'] = dict(symbol=symbol, side=side, regime=regime, strategy_id=strategy_id, sample=len(values),
                                 mean_r=sum(values)/len(values) if values else None,
                                 total_r=sum(values), sufficient=len(values)>=30)
         return metrics

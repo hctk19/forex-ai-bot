@@ -1,0 +1,91 @@
+"""Independent family PAPER planning followed by all seven reviewers and supervisor."""
+import logging
+import os
+from math import isfinite
+from .core import Candidate
+from .family_entry import capture_entry_context
+from .runtime import calendar_clearance
+from .supervisor import review_candidate
+from ..family_strategies import propose
+from ..market_groups import group_blockers
+from ..models import Timeframe
+
+LOG = logging.getLogger(__name__)
+
+def finalize_snapshot(snapshot, *, now, journal, calendar_batch=None,
+                      related_events=(), news_sources_verified=False):
+    proposal = propose(snapshot, now=now)
+    def wait(reason):
+        result = dict(symbol=proposal['symbol'], side=proposal['side'], decision='WAIT',
+                      blockers=[reason], findings=[], strategy_id=proposal['strategy_id'],
+                      strategy_evidence=proposal['evidence'], market_group=proposal['group'],
+                      live_trading_allowed=False, telegram_live_signal_allowed=False,
+                      ai_api_required=False, paper_opened=False)
+        if journal is not None:
+            journal.record_review(result, now)
+        LOG.info('V3_FAMILY_DECISION | symbol=%s | strategy=%s | result=WAIT | reason=%s',
+                 result['symbol'], result['strategy_id'], reason)
+        return result
+    if os.getenv('V3_REFERENCE_DEMO_ENABLED', 'false').lower() != 'true':
+        return wait('FAMILY_REFERENCE_DEMO_REQUIRED')
+    if journal is None:
+        return wait('PAPER_JOURNAL_UNAVAILABLE')
+    if not proposal['accepted']:
+        return wait(proposal['reason'])
+    try:
+        equity = float(os.getenv('V3_DEMO_EQUITY', '1000'))
+    except (ValueError, TypeError):
+        return wait('INVALID_VIRTUAL_EQUITY')
+    if not isfinite(equity) or equity <= 0:
+        return wait('INVALID_VIRTUAL_EQUITY')
+    news_status, blocked = calendar_clearance(calendar_batch, related_events, now)
+    if not news_sources_verified and not blocked:
+        news_status = 'unknown'
+    a = proposal['atr']
+    price = proposal['entry']
+    bar = snapshot.get(Timeframe.M5).candles[-1]
+    age = (now-bar.timestamp).total_seconds()-300
+    candidate = Candidate(
+        symbol=proposal['symbol'], side=proposal['side'], entry=price,
+        stop=proposal['stop'], target=proposal['target'], target2=proposal['target2'],
+        bid=price-.02*a, ask=price+.02*a, quote_age_seconds=age, atr=a,
+        regime=proposal['regime'], trend=proposal['trend'], news_status=news_status,
+        news_blocked=blocked, equity=equity, contract_value_per_price_unit=1,
+        estimated_slippage=.02*a, quantity_step=.000001, minimum_quantity=.000001,
+        maximum_quantity=1e12, quantity_unit='DEMO_PRICE_UNIT', reference_only=True,
+        costs_verified=False, confidence=proposal['confidence'],
+        entry_context=capture_entry_context(snapshot),
+        strategy_id=proposal['strategy_id'], strategy_evidence=proposal['evidence'],
+        paper_metrics=journal.feedback(proposal['symbol'], proposal['side'], proposal['regime'],
+                                       strategy_id=proposal['strategy_id']))
+    review = review_candidate(candidate)
+    reasons, policy = group_blockers(candidate, candidate)
+    if reasons:
+        review['decision'] = 'WAIT'
+        review['blockers'].extend(reasons)
+    review.update(strategy_id=candidate.strategy_id, strategy_evidence=candidate.strategy_evidence,
+                  market_group=proposal['group'], group_policy=policy)
+    review['entry_audit'] = dict(
+        strategy_id=candidate.strategy_id, setup=proposal['reason'],
+        reference_candle_at=bar.timestamp.isoformat(), reference_close=price,
+        reference_age_seconds=age, atr=a, trend=candidate.trend,
+        confidence=candidate.confidence, confidence_is_probability=False,
+        planned_entry=price, simulated_entry=candidate.ask if candidate.side=='BUY' else candidate.bid,
+        assumed_costs=True, timeframe_candles=candidate.entry_context,
+        strategy_evidence=candidate.strategy_evidence)
+    review['paper_opened'] = journal.open(candidate, review, now, queue_notification=True)
+    if review['decision']=='PAPER_CANDIDATE' and not review['paper_opened']:
+        review['decision']='WAIT'
+        review['blockers']=[journal.last_admission_reason or 'PAPER_ADMISSION_BLOCKED']
+    # Portfolio vetoes occur after peer review, so record the actual final resolution.
+    if review['blockers']:
+        review['collaboration']['rounds'][-1]['messages'].append(dict(
+            sender='supervisor', recipient='all', issue='FINAL_ADMISSION_VETO',
+            action=dict(decision='WAIT', blockers=review['blockers'])))
+    journal.record_review(review, now)
+    if review['paper_opened']:
+        journal.consider_team_experiments(candidate, review, now)
+    LOG.info('V3_FAMILY_DECISION | symbol=%s | strategy=%s | setup=%s | result=%s | paper_opened=%s | blockers=%s',
+             candidate.symbol, candidate.strategy_id, proposal['reason'], review['decision'],
+             review['paper_opened'], ','.join(review['blockers']))
+    return review

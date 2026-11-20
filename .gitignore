@@ -5,3 +5,13 @@ __pycache__/
 .vscode/
 .idea/
 .DS_Store
+
+# Runtime state: keep journals out of new source commits
+*.db
+*.db-wal
+*.db-shm
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+v3_pozisyon_defteri.txt
+v3_team_*.db

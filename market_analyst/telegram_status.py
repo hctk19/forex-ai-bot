@@ -12,7 +12,7 @@ from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 LOG=logging.getLogger(__name__)
-COMMANDS={'/durum','/pozisyonlar','/veri','/ajanlar','/piyasalar','/adaylar','/kayiplar','/deneyler','/hareketler'}
+COMMANDS={'/durum','/pozisyonlar','/veri','/ajanlar','/piyasalar','/adaylar','/kayiplar','/deneyler','/hareketler','/basari','/stratejiler'}
 
 def authorized_command(update, chat_id, now):
     message=update.get('message') or {}
@@ -57,7 +57,15 @@ def status_text(path, command, *, now=None):
                 results=[r[0] for r in db.execute("SELECT net_r FROM v3_paper_trades WHERE status='CLOSED'")]
                 lines.extend(f"{r['status']}: {r['n']}" for r in states)
                 lines.append(f"Kapanan: {len(results)} | Toplam: {sum(results):.2f}R")
+                from .paper_statistics import report
+                lines.extend(report(db,compact=True))
                 lines.append('Gercek broker bakiyesi/pozisyonu degildir.')
+            elif command=='/basari':
+                from .paper_statistics import report
+                lines.extend(report(db))
+            elif command=='/stratejiler':
+                from .paper_statistics import strategy_report
+                lines.extend(strategy_report(db))
             elif command=='/pozisyonlar':
                 rows=db.execute("SELECT id,symbol,side,entry,stop,tp1,tp2,opened_at FROM v3_paper_trades WHERE status IN ('OPEN','TRACKING') ORDER BY id DESC LIMIT 10").fetchall()
                 lines.extend(f"#{r['id']} {r['symbol']} {r['side']}\nGiris {r['entry']} | SL {r['stop']} | TP1 {r['tp1']} | TP2 {r['tp2']}\nAcilis UTC: {r['opened_at']}" for r in rows)

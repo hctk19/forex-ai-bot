@@ -26,7 +26,17 @@ def experiment_report(report):
     lines=['AYRI ILERI DEMO DENEYLERI - KARSILASTIRMA KAZANC GARANTISI DEGIL']
     for policy,lane in report['lanes'].items():
         lines.append(f"{policy}: kapanan={lane.get('closed',0)} acik={lane.get('open',0)} belirsiz={lane.get('ambiguous',0)} toplam_R={lane.get('total_r','yok')}")
+        if 'wins' in lane:
+            rate=f"{lane['win_rate_pct']:.2f}%" if lane.get('win_rate_pct') is not None else 'hesaplanamaz'
+            lines.append(f"Basarili={lane['wins']} basarisiz={lane['losses']} basa_bas={lane['breakeven']} basari={rate}")
         lines.append(f"Dogrulama ornegi={lane.get('validation_sample',0)} ortalama_R={lane.get('validation_mean_r','yok')}")
+    fresh=report.get('family_v2')
+    if fresh:
+        lines.append('FAMILY_V2 AYRI VERITABANLARI - ESKI DENEYLE BIRLESTIRILMEZ')
+        for policy,lane in fresh['lanes'].items():
+            rate=f"{lane['win_rate_pct']:.2f}%" if lane.get('win_rate_pct') is not None else 'hesaplanamaz'
+            lines.append(f"{policy}: kapanan={lane.get('closed',0)} acik={lane.get('open',0)} basarili={lane.get('wins',0)} basarisiz={lane.get('losses',0)} basari={rate} toplam_R={lane.get('total_r',0)} dogrulama={lane.get('validation_sample',0)}")
+        lines.append('Family_v2 onerileri: '+json.dumps(fresh.get('proposals',[]),ensure_ascii=False))
     lines.append('Her kol: ilk 20 kapanis sonrasi en az 20 dogrulama kapanisi gerekir (toplam en az 40).')
     lines.append('Oneriler: '+json.dumps(report.get('proposals',[]),ensure_ascii=False))
     lines.append('Otomatik terfi YOK. Maliyetler dogrulanmadi. Esit olmayan islem secimi sonuclari yaniltabilir.')
@@ -72,10 +82,11 @@ def loss_report(db):
     return lines
 
 def movement_report(db):
-    rows=db.execute("SELECT id,symbol,side,status,mfe_r,mae_r,observed_bars,excursion_bars,measurement_since,last_bar FROM v3_paper_trades ORDER BY id DESC LIMIT 10").fetchall()
+    rows=db.execute("SELECT id,symbol,side,status,net_r,mfe_r,mae_r,observed_bars,excursion_bars,measurement_since,last_bar FROM v3_paper_trades ORDER BY id DESC LIMIT 10").fetchall()
     lines=['DEMO HAREKET IZLEME | FIYAT MESAFESI / ILK RISK (NET KAR DEGIL)']
     for row in rows:
         lines.append(f"#{row['id']} {row['symbol']} {row['side']} | {row['status']}")
+        lines.append(f"Gerceklesmis demo sonuc: {row['net_r']}R" if row['status']=='CLOSED' else 'Gerceklesmis kesin sonuc yok.')
         if row['mfe_r'] is None:
             lines.append('MFE/MAE: bilinmiyor; olculmus cikis-oncesi mum yok.')
         else:

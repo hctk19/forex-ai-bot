@@ -28,7 +28,13 @@ def feedback_round(candidate, findings):
         send('performance', 'strategy', 'NEGATIVE_MATCHED_COHORT',
              {'sample': sample, 'mean_r': mean, 'instruction': 'TEST_FILTER_IN_SEPARATE_PAPER_LAB'})
         send('strategy', 'performance', 'FILTER_HYPOTHESES',
-             ['confidence_72', 'stop_atr_125'])
+             ['confidence_72', 'stop_atr_125', 'family_confirmation_v1'])
+    if candidate.strategy_id.startswith('family_v2_'):
+        send('strategy', 'risk_manager', 'FAMILY_SPECIFIC_PLAN',
+             dict(strategy_id=candidate.strategy_id, evidence=candidate.strategy_evidence))
+        send('performance', 'supervisor', 'VERSIONED_FORWARD_VALIDATION',
+             dict(strategy_id=candidate.strategy_id, matched_cohort=cohort,
+                  automatic_promotion=False))
     send('trade_manager', 'performance', 'OUTCOME_ACCOUNTING',
          'COUNT_ONLY_RESOLVED_TRADES_KEEP_OPEN_AND_AMBIGUOUS_SEPARATE')
     send('risk_manager', 'supervisor', 'CAPITAL_AUTHORITY',

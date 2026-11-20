@@ -91,7 +91,7 @@ _PERSISTENT_STATE_FILES = (
 
 def main() -> None:
     defaults = {"FINAL_AI_APPROVAL_ENABLED": "false", "NEWS_AI_ENABLED": "false",
-                "V3_REFERENCE_DEMO_ENABLED": "true"}
+                "V3_REFERENCE_DEMO_ENABLED": "true", "V3_FAMILY_STRATEGIES_ENABLED": "true"}
     previous = {key: os.environ.get(key) for key in defaults}
     for key, value in defaults.items():
         os.environ.setdefault(key, value)
@@ -809,6 +809,30 @@ def _paper_only_finalization(pending, counts, quality_counts, *, provider=None,
     for item in interleave_candidates(pending):
         analysis = item["analysis"]
         quality_counts[analysis.setup_quality.value] += 1
+        if os.getenv("V3_FAMILY_STRATEGIES_ENABLED", "false").lower() == "true":
+            # Every available snapshot is evaluated, including legacy WAIT/NO_TRADE.
+            from .agents.family_gate import finalize_snapshot
+            try:
+                result = finalize_snapshot(
+                    item.get("snapshot"), now=datetime.now(UTC), journal=journal,
+                    calendar_batch=calendar_batch,
+                    related_events=relevant_calendar_events(analysis.asset, calendar_batch or ()),
+                    news_sources_verified=news_sources_verified)
+                item['v3_group_result'] = result
+                directional += int(result['side'] in {'BUY', 'SELL'})
+                approved += int(result.get('paper_opened', False))
+            except Exception:
+                result = dict(symbol=analysis.asset, side='WAIT', decision='WAIT',
+                              blockers=['FAMILY_EVALUATION_FAILED'], findings=[],
+                              paper_opened=False, live_trading_allowed=False,
+                              telegram_live_signal_allowed=False, ai_api_required=False,
+                              strategy_id='family_v2_'+group_for(analysis.asset))
+                item['v3_group_result'] = result
+                if journal is not None:
+                    journal.record_review(result, datetime.now(UTC))
+                LOG.exception("V3_FAMILY_EVALUATION_FAILED | symbol=%s", analysis.asset)
+            counts["WAIT"] += 1
+            continue
         if analysis.decision not in {Decision.BUY, Decision.SELL}:
             counts[analysis.decision.value] += 1
             continue
@@ -4278,6 +4302,8 @@ def _log_ai_status() -> None:
              os.getenv("NEWS_AI_ENABLED", "true").strip().lower())
     LOG.info("REFERENCE_DEMO_MODE | enabled=%s | quantity_unit=DEMO_PRICE_UNIT | broker_orders=false",
              os.getenv("V3_REFERENCE_DEMO_ENABLED", "false").strip().lower())
+    LOG.info("FAMILY_STRATEGY_MODE | enabled=%s | version=family_v2 | independent_of_legacy_direction=true | broker_orders=false",
+             os.getenv("V3_FAMILY_STRATEGIES_ENABLED", "false").lower())
     feeds = configured_news_feeds()
     news_model = os.getenv(
         "NEWS_AI_MODEL", os.getenv("OPENAI_NEWS_MODEL", "gpt-5-mini"),

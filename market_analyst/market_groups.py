@@ -149,8 +149,9 @@ def coverage_payload(profiles, pending, unavailable, now):
         else:
             analysis = item['analysis']
             stat['analysed'] += 1
-            stat['directional'] += int(analysis.decision in {Decision.BUY,Decision.SELL})
             final = item.get('v3_group_result') or {}
+            side = final.get('side') if final.get('strategy_id','').startswith('family_v2_') else analysis.decision.value
+            stat['directional'] += int(side in {'BUY','SELL'})
             diagnostic = item.get('diagnostic') or {}
             codes = blocker_codes(final.get('blockers') or [diagnostic.get('blocked_at') or 'NO_DIRECTION'])
             if final.get('paper_opened'):
@@ -158,7 +159,10 @@ def coverage_payload(profiles, pending, unavailable, now):
                 stat['paper_opened'] += 1
             health = reference_health(item.get('snapshot'),now)
             row = dict(group=group,stage='paper_opened' if final.get('paper_opened') else 'waiting',
-                       decision=analysis.decision.value,confidence=analysis.confidence,
+                       decision=side,confidence=final.get('entry_audit',{}).get('confidence',analysis.confidence),
+                       legacy_decision=analysis.decision.value,
+                       strategy_id=final.get('strategy_id','legacy_v3'),
+                       strategy_evidence=final.get('strategy_evidence',{}),
                        blockers=codes,health=health,repair=item.get('group_repair',{}),
                        reference_diagnostics=final.get('reference_diagnostics',{}),
                        final_decision=final.get('decision'),
