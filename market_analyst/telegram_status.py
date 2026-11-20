@@ -12,7 +12,7 @@ from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 LOG=logging.getLogger(__name__)
-COMMANDS={'/durum','/pozisyonlar','/veri','/ajanlar','/piyasalar'}
+COMMANDS={'/durum','/pozisyonlar','/veri','/ajanlar','/piyasalar','/adaylar','/kayiplar','/deneyler'}
 
 def authorized_command(update, chat_id, now):
     message=update.get('message') or {}
@@ -79,17 +79,27 @@ def status_text(path, command, *, now=None):
                     h=row.get('health',{}).get('5m',{})
                     lines.append(f"{symbol}: M5 yas={h.get('close_age_seconds','bilinmiyor')} sn | "+','.join(row.get('blockers',()))[:120])
                 lines.append('Piyasa kapaliysa eski son mum tek basina ariza kaniti degildir.')
+            elif command=='/adaylar':
+                from .evidence_reports import nonfx_veto_report
+                rows=db.execute('SELECT at,payload FROM v3_market_group_scans WHERE at>=? ORDER BY id DESC LIMIT 288',
+                    ((now-timedelta(hours=24)).isoformat(),)).fetchall()
+                lines.extend(nonfx_veto_report(rows))
+            elif command=='/kayiplar':
+                from .evidence_reports import loss_report
+                lines.extend(loss_report(db))
+            elif command=='/deneyler':
+                from .agents.lab import AgentLab
+                from .evidence_reports import experiment_report
+                lines.extend(experiment_report(AgentLab(path).report()))
             else:
+                from .evidence_reports import team_report, blocker_summary
                 rows=db.execute('SELECT at,symbol,decision,blockers FROM v3_paper_reviews ORDER BY id DESC LIMIT 8').fetchall()
-                lines.extend(f"{r['at']} | {r['symbol']} {r['decision']} | {str(r['blockers'])[:160]}" for r in rows)
-                session=db.execute('SELECT review_json FROM v3_agent_team_sessions ORDER BY id DESC LIMIT 1').fetchone()
-                if session:
-                    review=json.loads(session[0])
-                    for round_ in review.get('collaboration',{}).get('rounds',()):
-                        for message in round_.get('messages',())[:8]:
-                            lines.append(f"{message.get('sender')} > {message.get('recipient')}: {str(message.get('issue'))[:120]}")
+                lines.extend(f"{r['at']} | {r['symbol']} {r['decision']} | {blocker_summary(r['blockers'])}" for r in rows)
+                session=db.execute('SELECT at,symbol,review_json FROM v3_agent_team_sessions ORDER BY id DESC LIMIT 1').fetchone()
+                lines.extend(team_report(session))
                 lines.append('Kurallara dayali ajanlar; otomatik kod/strateji degisikligi yok.')
-            return '\n'.join(lines)[:6500]
+            text='\n'.join(lines)
+            return text if len(text)<=14000 else text[:13900]+'\nRapor uzunluk sinirinda kesildi; tum kayitlari kapsamiyor.'
     except (sqlite3.Error,ValueError,TypeError,KeyError):
         return header+'Durum kaydi henuz hazir degil veya okunamiyor. Bu, sifir pozisyon oldugu anlamina gelmez.'
 
