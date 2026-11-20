@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 import sqlite3
 
-POLICIES = ('baseline', 'confidence_72', 'stop_atr_125')
+POLICIES = ('baseline', 'confidence_72', 'stop_atr_125', 'family_confirmation_v1')
 
 
 class AgentLab:
@@ -18,14 +18,18 @@ class AgentLab:
         if not candidate.reference_only or review.get('decision') != 'PAPER_CANDIDATE':
             return
         from .runtime import PaperJournal
+        from .family_entry import family_entry
+        family = family_entry(candidate)
         for policy in POLICIES:
             accepted = (policy == 'baseline' or
                         policy == 'confidence_72' and candidate.confidence >= 72 or
                         policy == 'stop_atr_125' and candidate.atr > 0
-                        and abs(candidate.entry-candidate.stop)/candidate.atr >= 1.25)
+                        and abs(candidate.entry-candidate.stop)/candidate.atr >= 1.25
+                        or policy == 'family_confirmation_v1' and family['accepted'])
             journal = PaperJournal(self.path(policy), team_lab=False)
             experiment = dict(review, experiment_policy=policy,
-                              experiment_accepted=accepted)
+                              experiment_accepted=accepted,
+                              family_entry_evidence=family if policy=='family_confirmation_v1' else {})
             journal.record_review(experiment, now)
             if accepted:
                 journal.open(candidate, experiment, now, queue_notification=False)
