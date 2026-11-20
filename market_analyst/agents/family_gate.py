@@ -1,5 +1,7 @@
 """Independent family PAPER planning followed by all seven reviewers and supervisor."""
 import logging
+import hashlib
+import json
 import os
 from math import isfinite
 from .core import Candidate
@@ -73,6 +75,14 @@ def finalize_snapshot(snapshot, *, now, journal, calendar_batch=None,
         planned_entry=price, simulated_entry=candidate.ask if candidate.side=='BUY' else candidate.bid,
         assumed_costs=True, timeframe_candles=candidate.entry_context,
         strategy_evidence=candidate.strategy_evidence)
+    history = {tf.value: [dict(at=b.timestamp.isoformat(),open=b.open,high=b.high,
+                              low=b.low,close=b.close) for b in snapshot.get(tf).candles[-96:]]
+               for tf in (Timeframe.M5,Timeframe.M15,Timeframe.H1)}
+    review['entry_audit']['strategy_history'] = history
+    review['entry_audit']['providers'] = {tf.value:snapshot.get(tf).provider
+                                        for tf in (Timeframe.M5,Timeframe.M15,Timeframe.H1)}
+    review['entry_audit']['strategy_input_sha256'] = hashlib.sha256(
+        json.dumps(history,sort_keys=True,allow_nan=False).encode()).hexdigest()
     review['paper_opened'] = journal.open(candidate, review, now, queue_notification=True)
     if review['decision']=='PAPER_CANDIDATE' and not review['paper_opened']:
         review['decision']='WAIT'

@@ -14,7 +14,9 @@ reported unavailable and is not magically reconstructed by the new planner.
 These are new testable rules, not fitted parameters or proven improvements.
 All plans require 32 completed M5/M15/H1 candles, fresh final candles, ordered
 timestamps, intact recent intervals, valid OHLC and coherent price families.
-All features use only closed bars. ATR is the last 14 true ranges.
+All features use at most the last 96 closed bars per timeframe. ATR is the last
+14 true ranges. Each reviewed plan retains those actual OHLC inputs, provider
+names and a SHA-256 input digest for reproducible audits.
 
 | Group | Setup | Stop | Target |
 |---|---|---|---|

@@ -437,6 +437,8 @@ class PaperJournal:
             events = db.execute('SELECT * FROM v3_paper_events ORDER BY id DESC LIMIT 200').fetchall()
             reviews = db.execute('SELECT * FROM v3_paper_reviews ORDER BY id DESC LIMIT 50').fetchall()
             sessions = db.execute('SELECT at,symbol,review_json FROM v3_agent_team_sessions ORDER BY id DESC LIMIT 20').fetchall() if self.team_lab else []
+            from ..paper_statistics import report
+            success_lines=report(db)
         def clean(value):
             return str(value).replace('\r', ' ').replace('\n', ' ')
         def position(row):
@@ -460,6 +462,7 @@ class PaperJournal:
                  'YALNIZ PAPER SIMULASYON. Gercek broker pozisyonu veya emir kaydi degildir.',
                  f'Guncelleme (UTC): {now.isoformat()}',
                  'Bu gorunum otomatik yenilenir. Kalici kayit SQLite veritabanindadir.',
+                 '\nTUM GECMIS BASARI RAPORU', *success_lines,
                  '\nACIK PAPER POZISYONLAR', *([position(r) for r in opened] or ['Acik paper pozisyon yok.']),
                  '\nSON KAPANAN / BELIRSIZ POZISYONLAR', *([position(r) for r in closed] or ['Henuz kayit yok.']),
                  '\nSON TAKIP OLAYLARI',

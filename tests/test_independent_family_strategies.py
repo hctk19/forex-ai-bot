@@ -30,7 +30,7 @@ def snapshot(symbol='EUR/USD', side='BUY', now=NOW):
             close=100+i*.004
             bars.append(Candle(end-timedelta(seconds=seconds*(80-i)),close-.02,close+.3,close-.3,close))
         if tf != Timeframe.M5:
-            bars[8]=replace(bars[8],high=105)
+            bars[30]=replace(bars[30],high=105)
         else:
             if symbol=='EUR/USD':
                 bars[-2]=replace(bars[-2],open=100.1,high=100.5,low=100,close=100.3)
@@ -204,3 +204,26 @@ def test_full_report_matches_user_supplied_four_wins_fifteen_losses():
     assert result['closed']==19 and result['wins']==4 and result['losses']==15
     assert result['win_rate_pct']==pytest.approx(21.0526315789)
     assert result['total_r']==pytest.approx(-8.25)
+
+@pytest.mark.parametrize('symbol,group',[('NATGAS','energy'),('WTI','energy'),('XAG/USD','metals')])
+def test_additional_commodity_profiles_use_correct_family(symbol,group):
+    result=propose(snapshot(symbol),now=NOW)
+    assert result['accepted'],result
+    assert result['strategy_id']=='family_v2_'+group
+
+def test_expansion_does_not_force_signal():
+    data=snapshot();series=dict(data.series);bars=list(series[Timeframe.M5].candles)
+    bars[-1]=replace(bars[-1],high=106,close=105)
+    series[Timeframe.M5]=replace(series[Timeframe.M5],candles=bars)
+    assert propose(replace(data,series=series),now=NOW)['reason']=='STRATEGY_EXPANSION_OR_CHASE'
+
+def test_input_history_digest_and_notebook_keep_full_statistics(monkeypatch,tmp_path):
+    monkeypatch.setenv('V3_REFERENCE_DEMO_ENABLED','true')
+    j=PaperJournal(tmp_path/'main.db',team_lab=False)
+    result=finalize_snapshot(snapshot(),now=NOW,journal=j,calendar_batch=batch(),news_sources_verified=True)
+    assert result['paper_opened']
+    assert len(result['entry_audit']['strategy_history']['5m'])==80
+    assert len(result['entry_audit']['strategy_input_sha256'])==64
+    text=j.export_notebook(now=NOW).read_text(encoding='utf-8-sig')
+    assert 'TUM GECMIS BASARI RAPORU' in text
+    assert 'family_v2_forex' in text

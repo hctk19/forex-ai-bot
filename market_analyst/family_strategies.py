@@ -77,7 +77,7 @@ def _validated(snapshot, now):
     histories = {}
     for tf, seconds in DURATIONS.items():
         series = snapshot.series.get(tf)
-        bars = list(getattr(series, 'candles', ()))
+        bars = list(getattr(series, 'candles', ()))[-96:]
         if len(bars) < 32:
             return None, 'STRATEGY_HISTORY_INSUFFICIENT_'+tf.value
         if getattr(series, 'symbol', None) != snapshot.symbol or getattr(series, 'timeframe', None) != tf:
