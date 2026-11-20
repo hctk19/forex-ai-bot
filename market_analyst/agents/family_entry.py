@@ -9,7 +9,7 @@ def capture_entry_context(snapshot):
         series=snapshot.series.get(tf)
         bars=getattr(series,'candles',())
         context[tf.value]=[dict(at=b.timestamp.isoformat(),open=b.open,high=b.high,
-                               low=b.low,close=b.close) for b in bars[-3:]]
+                               low=b.low,close=b.close) for b in bars[-3:] if all(hasattr(b,key) for key in ('timestamp','open','high','low','close'))]
     return context
 
 def family_entry(candidate):
@@ -31,6 +31,8 @@ def family_entry(candidate):
     breakout=last['close']>previous['high'] if side==1 else last['close']<previous['low']
     directional=side*(last['close']-last['open'])>0
     extension=abs(last['close']-previous['close'])/candidate.atr
+    if not breakout or not directional:
+        return dict(result,reason='CLOSED_BREAKOUT_NOT_CONFIRMED')
     if group=='forex':
         retest=last['low']<=previous['close']+.1*candidate.atr if side==1 else last['high']>=previous['close']-.1*candidate.atr
         accepted=breakout and retest and directional and extension<=1
