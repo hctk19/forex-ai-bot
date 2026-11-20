@@ -117,6 +117,10 @@ def _main_impl() -> None:
     # ``python main.py`` wiring explicit and prevents an unused provider from
     # being authenticated while another instance performs the scan.
     provider.startup()
+    from .telegram_status import StatusCommandService
+    status_commands = StatusCommandService(_state_database_path())
+    if not once:
+        status_commands.start()
     try:
         while True:
             cycle_started = time.monotonic()
@@ -128,6 +132,7 @@ def _main_impl() -> None:
             LOG.info("NEXT_SCAN | wait_seconds=%.2f | cadence_seconds=%s", wait_seconds, interval)
             _sleep("SCAN_INTERVAL", wait_seconds)
     finally:
+        status_commands.stop()
         if hasattr(provider, "shutdown"):
             provider.shutdown()
 
