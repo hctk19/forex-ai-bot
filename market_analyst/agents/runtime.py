@@ -135,7 +135,10 @@ class PaperJournal:
                 partial INTEGER DEFAULT 0, status TEXT DEFAULT 'OPEN', net_r REAL,
                 last_bar TEXT, closed_at TEXT, review_json TEXT)''')
             columns = {r[1] for r in db.execute('PRAGMA table_info(v3_paper_trades)')}
-            for name, definition in (('friction', 'REAL DEFAULT 0'), ('costs_verified', 'INTEGER DEFAULT 0')):
+            for name, definition in (('friction', 'REAL DEFAULT 0'), ('costs_verified', 'INTEGER DEFAULT 0'),
+                                     ('mfe_r','REAL'), ('mae_r','REAL'),
+                                     ('observed_bars','INTEGER DEFAULT 0'), ('excursion_bars','INTEGER DEFAULT 0'),
+                                     ('measurement_since','TEXT')):
                 if name not in columns:
                     db.execute(f'ALTER TABLE v3_paper_trades ADD COLUMN {name} {definition}')
             db.execute("CREATE UNIQUE INDEX IF NOT EXISTS v3_one_open_symbol ON v3_paper_trades(symbol) WHERE status='OPEN'")
@@ -261,6 +264,9 @@ class PaperJournal:
             for row in rows:
                 opened = timestamp(row['opened_at'])
                 stop, partial = row['stop'], bool(row['partial'])
+                mfe, mae = row['mfe_r'], row['mae_r']
+                observed, measured = row['observed_bars'], row['excursion_bars']
+                measurement_since = row['measurement_since']
                 friction = row['friction']
                 risk = abs(row['entry'] - row['original_stop']) + friction
                 direction = 1 if row['side'] == 'BUY' else -1
@@ -302,6 +308,18 @@ class PaperJournal:
                             result = (direction * (target - row['entry']) - friction) / risk
                             result = .5 * (direction * (row['tp1'] - row['entry']) - friction) / risk + .5 * result if partial else result
                             status = 'CLOSED'
+                    observed += 1
+                    measurement_since = measurement_since or bar.timestamp.isoformat()
+                    # Price excursions from wholly observed bars before terminal exit.
+                    # Never infer whether a terminal bar's high/low occurred before the exit.
+                    if status == active_status and risk > 0:
+                        favorable = (bar.high-row['entry']) if direction == 1 else (row['entry']-bar.low)
+                        adverse = (row['entry']-bar.low) if direction == 1 else (bar.high-row['entry'])
+                        mfe = max(mfe or 0.0, favorable/risk, 0.0)
+                        mae = max(mae or 0.0, adverse/risk, 0.0)
+                        measured += 1
+                    db.execute('UPDATE v3_paper_trades SET mfe_r=?,mae_r=?,observed_bars=?,excursion_bars=?,measurement_since=? WHERE id=?',
+                               (mfe,mae,observed,measured,measurement_since,row['id']))
                     db.execute('''UPDATE v3_paper_trades SET stop=?,partial=?,status=?,net_r=?,last_bar=?,closed_at=? WHERE id=?''',
                                (stop, int(partial), status, result, bar.timestamp.isoformat(),
                                 (bar.timestamp + timedelta(seconds=bar_seconds)).isoformat() if status != active_status else None, row['id']))
@@ -415,7 +433,9 @@ class PaperJournal:
                     f"TP1: {row['tp1']} | TP2: {row['tp2'] if row['tp2'] is not None else '-'} | Yari kapandi: {bool(row['partial'])}\n"
                     f"Paper miktar: {sizing.get('paper_quantity', 'Dogrulanmadi')} {clean(sizing.get('quantity_unit', ''))}\n"
                     f"Tahmini sonuc R: {row['net_r'] if row['net_r'] is not None else 'Belirsiz'}\n"
-                    f"Giris kaniti: {json.dumps(review.get('entry_audit', {}), ensure_ascii=True)}\n")
+                    f"Giris kaniti: {json.dumps(review.get('entry_audit', {}), ensure_ascii=True)}\n"
+                    f"Olculen MFE/MAE (R): {row['mfe_r']}/{row['mae_r']} | gozlenen/olculen mum: {row['observed_bars']}/{row['excursion_bars']} | baslangic UTC: {row['measurement_since']}\n"
+                    "Cikis mumu haric; eski veriye geriye donuk olcum yapilmaz.\n")
         team_lines = []
         if self.team_lab:
             from .lab import AgentLab
