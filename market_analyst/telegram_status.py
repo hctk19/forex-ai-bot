@@ -12,7 +12,7 @@ from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 LOG=logging.getLogger(__name__)
-COMMANDS={'/durum','/pozisyonlar','/veri','/ajanlar','/piyasalar','/adaylar','/kayiplar','/deneyler'}
+COMMANDS={'/durum','/pozisyonlar','/veri','/ajanlar','/piyasalar','/adaylar','/kayiplar','/deneyler','/hareketler'}
 
 def authorized_command(update, chat_id, now):
     message=update.get('message') or {}
@@ -84,6 +84,9 @@ def status_text(path, command, *, now=None):
                 rows=db.execute('SELECT at,payload FROM v3_market_group_scans WHERE at>=? ORDER BY id DESC LIMIT 288',
                     ((now-timedelta(hours=24)).isoformat(),)).fetchall()
                 lines.extend(nonfx_veto_report(rows))
+            elif command=='/hareketler':
+                from .evidence_reports import movement_report
+                lines.extend(movement_report(db))
             elif command=='/kayiplar':
                 from .evidence_reports import loss_report
                 lines.extend(loss_report(db))

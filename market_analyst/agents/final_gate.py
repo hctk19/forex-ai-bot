@@ -63,6 +63,9 @@ def finalize_candidate(analysis, execution, *, now, journal, calendar_batch=None
             'planned_entry': candidate.entry,
             'simulated_entry': candidate.ask if candidate.side == 'BUY' else candidate.bid,
             'assumed_costs': True,
+            'timeframe_candles': candidate.entry_context,
+            'trend_alignment_score': analysis.review_context.get('trend_alignment_score'),
+            'trend_opposing_weight': analysis.review_context.get('trend_opposing_weight'),
         }
         result["paper_opened"] = journal.open(candidate, result, now, queue_notification=True)
         if result['decision']=='PAPER_CANDIDATE' and not result['paper_opened']:
