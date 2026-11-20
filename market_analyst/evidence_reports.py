@@ -70,3 +70,17 @@ def loss_report(db):
         lines.append('Maliyet dogrulamasi: '+str(bool(row['costs_verified'])))
     if not rows: lines.append('Kayitli kapanmis kayip yok.')
     return lines
+
+def movement_report(db):
+    rows=db.execute("SELECT id,symbol,side,status,mfe_r,mae_r,observed_bars,excursion_bars,measurement_since,last_bar FROM v3_paper_trades ORDER BY id DESC LIMIT 10").fetchall()
+    lines=['DEMO HAREKET IZLEME | FIYAT MESAFESI / ILK RISK (NET KAR DEGIL)']
+    for row in rows:
+        lines.append(f"#{row['id']} {row['symbol']} {row['side']} | {row['status']}")
+        if row['mfe_r'] is None:
+            lines.append('MFE/MAE: bilinmiyor; olculmus cikis-oncesi mum yok.')
+        else:
+            lines.append(f"Olculen lehte MFE={row['mfe_r']:.3f}R | aleyhte MAE={row['mae_r']:.3f}R")
+        lines.append(f"Gozlenen/olculen mum={row['observed_bars']}/{row['excursion_bars']} | olcum baslangici UTC={row['measurement_since']} | son mum={row['last_bar']}")
+    lines.append('Cikis mumundaki sira bilinmediginden o mum MFE/MAE hesabina katilmaz. Olcum eksik gecmisteki gercek maksimum hareketi kanitlamaz.')
+    lines.append('Eski kapanmis islemlere geriye donuk veri uydurulmaz. Gercek emir/fiyat akisi kaydi degildir.')
+    return lines
