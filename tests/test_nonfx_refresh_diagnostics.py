@@ -63,3 +63,19 @@ def test_scan_history_is_bounded_to_last_24_hours(tmp_path):
     j.record_group_scan([],[],{},NOW)
     text=status_text(path,'/piyasalar',now=NOW)
     assert 'son 24 saat icinden 1 kayit' in text
+
+def test_positions_report_contains_resolved_stop_loss_evidence(tmp_path):
+    from market_analyst.agents.core import Candidate
+    from market_analyst.agents.supervisor import review_candidate
+    from market_analyst.models import Candle
+    path=tmp_path/'main.db';j=PaperJournal(path,team_lab=False)
+    candidate=Candidate(symbol='EURUSD',side='BUY',entry=1.1000,stop=1.0950,
+        target=1.1110,bid=1.0999,ask=1.1001,regime='strong_trend',
+        trend='bullish',news_status='verified_clear',equity=1000,
+        contract_value_per_price_unit=100000,atr=.002)
+    assert j.open(candidate,review_candidate(candidate),NOW)
+    j.observe('EURUSD',(Candle(NOW+timedelta(minutes=5),1.1000,1.1002,1.0940,1.0945),),
+        NOW+timedelta(minutes=10))
+    text=status_text(path,'/pozisyonlar',now=NOW+timedelta(minutes=10))
+    assert 'EURUSD BUY | CLOSED' in text
+    assert 'exit=SL' in text
