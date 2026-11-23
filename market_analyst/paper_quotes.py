@@ -137,7 +137,7 @@ class PaperQuoteCache:
 def clock_seconds(value):
     if not isinstance(value,str):
         return None
-    match=re.search(r"(?:^|[ T])(\\d{2}):(\\d{2}):(\\d{2})(?:\\.\\d+)?$",value)
+    match=re.search(r"(?:^|[ T])(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?$",value)
     if match is None:
         return None
     h,m,s=map(int,match.groups())
