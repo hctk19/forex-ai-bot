@@ -67,8 +67,9 @@ def capture_quote(provider,snapshot,now,*,allow_http=False,clock=None):
     result=normalize_quote(raw,snapshot,clock() if clock is not None else now)
     cache=getattr(ig,'_paper_quote_cache',None)
     if cache is not None and callable(getattr(cache,'quote',None)) and not result.get('entry_veto'):
-        batch=normalize_quote(cache.quote(snapshot.symbol),snapshot,clock() if clock is not None else now)
-        if batch.get('entry_veto') or (batch['available'] and (not result['available'] or result.get('delay_status')=='UNKNOWN')):
+        batch_raw=cache.quote(snapshot.symbol)
+        batch=normalize_quote(batch_raw,snapshot,clock() if clock is not None else now)
+        if batch.get('entry_veto') or (batch['available'] and (not result['available'] or result.get('delay_status')=='UNKNOWN')) or (not result['available'] and isinstance(batch_raw,dict)):
             result=batch
     if result['available'] or result.get('entry_veto') or not allow_http or not callable(getattr(ig,'execution_quality',None)):
         return result

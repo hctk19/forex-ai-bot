@@ -50,6 +50,10 @@ class PaperQuoteCache:
             payload = self.ig._request("GET", "/markets", version="2",
                 params={"epics": ",".join(by_epic), "filter": "SNAPSHOT_ONLY"})
             details = payload.get("marketDetails", ())
+            first=next((d.get("snapshot") or {} for d in details if isinstance(d,dict)),{})
+            LOG.info("V3_BATCH_TIME_SCHEMA | updateTime=%s | updateTimeUTC=%s | updateTimestampUTC=%s",
+                     str(first.get("updateTime"))[:64],str(first.get("updateTimeUTC"))[:64],
+                     str(first.get("updateTimestampUTC"))[:64])
             anchor = self.clock_anchor(details, by_epic)
             for detail in details:
                 if not isinstance(detail, dict):
@@ -105,10 +109,13 @@ class PaperQuoteCache:
                 continue
             try:
                 response=self.ig._request("GET","/markets/"+quote(epic,safe=""),version="4")
-                utc=(response.get("snapshot") or {}).get("updateTimestampUTC")
+                anchor_snap=response.get("snapshot") or {}
+                utc=anchor_snap.get("updateTimestampUTC")
+                LOG.info("V3_BATCH_ANCHOR_SCHEMA | updateTimestampUTC=%s | updateTime=%s | updateTimeUTC=%s",
+                         str(utc)[:64],str(anchor_snap.get("updateTime"))[:64],str(anchor_snap.get("updateTimeUTC"))[:64])
                 if type(utc) not in (int,float) or not isfinite(utc):
                     return None
-                stamp=datetime.fromtimestamp(utc,UTC)
+                stamp=datetime.fromtimestamp(utc/1000 if utc>10_000_000_000 else utc,UTC)
                 if not 0 <= (datetime.now(UTC)-stamp).total_seconds() <= 30:
                     return None
                 seconds=clock_seconds(snap["updateTime"])
@@ -122,18 +129,19 @@ class PaperQuoteCache:
                 return stamp,rounded
             except IGRateLimited:
                 raise
-            except Exception:
+            except Exception as exc:
+                LOG.warning("V3_BATCH_ANCHOR_FAILED | error_type=%s",type(exc).__name__)
                 return None
         return None
 
 def clock_seconds(value):
-    if not isinstance(value,str) or re.fullmatch(r"\d{2}:\d{2}:\d{2}",value) is None:
+    if not isinstance(value,str):
         return None
-    try:
-        clock=datetime.strptime(value,"%H:%M:%S")
-        return clock.hour*3600+clock.minute*60+clock.second
-    except ValueError:
+    match=re.search(r"(?:^|[ T])(\\d{2}):(\\d{2}):(\\d{2})(?:\\.\\d+)?$",value)
+    if match is None:
         return None
+    h,m,s=map(int,match.groups())
+    return h*3600+m*60+s if h<24 and m<60 and s<60 else None
 
 def anchored_timestamp(snap,anchor):
     seconds=clock_seconds(snap.get("updateTime"))
