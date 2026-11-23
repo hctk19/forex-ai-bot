@@ -75,6 +75,9 @@ def loss_report(db):
             lines.append('Giris kaniti: '+json.dumps(audit,ensure_ascii=False)[:650])
         else:
             lines.append('Eski kayitta giris kaniti yok; geriye donuk uydurulmadi.')
+        if audit.get('strategy_evidence'):
+            lines.append('Kurulum kaniti: '+json.dumps(audit['strategy_evidence'],ensure_ascii=False)[:900])
+        lines.append('Fiyat/maliyet kaniti: '+json.dumps(audit.get('cost_evidence',{}),ensure_ascii=False)[:900])
         event=db.execute("SELECT detail FROM v3_paper_events WHERE trade_id=? AND event='CLOSED' ORDER BY id DESC LIMIT 1",(row['id'],)).fetchone()
         lines.append('Cikis: '+(str(event[0])[:220] if event else 'Kayit yok'))
         lines.append('Maliyet dogrulamasi: '+str(bool(row['costs_verified'])))
