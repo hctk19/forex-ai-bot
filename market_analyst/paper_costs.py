@@ -13,6 +13,9 @@ def normalize_quote(raw, snapshot, now):
                 commission_status='UNKNOWN',slippage_status='ASSUMED_NOT_MEASURED')
     if not isinstance(raw,dict):
         return result
+    # A closed/edits-only authenticated market veto survives missing/stale prices.
+    if raw.get('new_entry_allowed') is False:
+        return dict(result,reason='QUOTE_MARKET_NOT_OPEN',entry_veto=True)
     stamp=raw.get('timestamp')
     if isinstance(stamp,str):
         try: stamp=datetime.fromisoformat(stamp.replace('Z','+00:00'))
@@ -30,7 +33,12 @@ def normalize_quote(raw, snapshot, now):
     bars=snapshot.get(Timeframe.M5).candles
     reference=bars[-1].close
     midpoint=(bid+ask)/2
-    scale=min(SCALES.get(snapshot.symbol,(1.,)),key=lambda s:abs(midpoint*s-reference))
+    scales=SCALES.get(snapshot.symbol,(1.,))
+    # IG currency quotes may use pip display units; only these documented
+    # currency display factors and the authenticated batch source are eligible.
+    if raw.get('provider')=='ig_market_batch' and '/' in snapshot.symbol and snapshot.symbol not in SCALES:
+        scales=(1.,.01) if snapshot.symbol.endswith('/JPY') else (1.,.0001)
+    scale=min(scales,key=lambda s:abs(midpoint*s-reference))
     # Restrict to known IG display-unit conversions; never infer arbitrary scaling.
     if abs(midpoint*scale-reference)/reference>.02:
         return dict(result,reason='QUOTE_PRICE_FAMILY_MISMATCH')
@@ -46,6 +54,7 @@ def normalize_quote(raw, snapshot, now):
                 provider=raw.get('provider','ig_price_stream'),scale=scale,
                 delay_status=delay,timestamp_source=raw.get('timestamp_source','provider'),
                 new_entry_allowed=True,spread_observed=True,
+                delay_source=raw.get('delay_source','IG_PRICE_DELAY_FIELD'),
                 commission_assumed_zero=True)
 
 def capture_quote(provider,snapshot,now,*,allow_http=False,clock=None):
@@ -55,6 +64,11 @@ def capture_quote(provider,snapshot,now,*,allow_http=False,clock=None):
     if stream is not None and callable(getattr(stream,'paper_quote',None)):
         raw=stream.paper_quote(snapshot.symbol,now=now)
     result=normalize_quote(raw,snapshot,clock() if clock is not None else now)
+    cache=getattr(ig,'_paper_quote_cache',None)
+    if cache is not None and callable(getattr(cache,'quote',None)) and not result.get('entry_veto'):
+        batch=normalize_quote(cache.quote(snapshot.symbol),snapshot,clock() if clock is not None else now)
+        if batch.get('entry_veto') or (batch['available'] and (not result['available'] or result.get('delay_status')=='UNKNOWN')):
+            result=batch
     if result['available'] or result.get('entry_veto') or not allow_http or not callable(getattr(ig,'execution_quality',None)):
         return result
     try:
@@ -63,7 +77,7 @@ def capture_quote(provider,snapshot,now,*,allow_http=False,clock=None):
             return dict(result,at=(clock() if clock is not None else now).isoformat(),
                         reason='QUOTE_MARKET_NOT_OPEN',entry_veto=True)
         raw=dict(bid=q.bid,ask=q.ask,timestamp=q.quote_timestamp,
-                 provider=str(q.provider),new_entry_allowed=q.market_open is True,
+                 provider=str(q.provider),new_entry_allowed=q.market_open if type(q.market_open) is bool else None,
                  delay_status='REALTIME' if q.delayed_price is False else 'DELAYED' if q.delayed_price is True else 'UNKNOWN')
         return normalize_quote(raw,snapshot,clock() if clock is not None else now)
     except Exception as exc:
