@@ -26,7 +26,7 @@ def normalize_quote(raw, snapshot, now):
     if not all(type(v) in (int,float) and isfinite(v) and v>0 for v in (bid,ask)) or ask<bid:
         return dict(result,reason='QUOTE_BID_ASK_INVALID')
     if raw.get('new_entry_allowed') is not True:
-        return dict(result,reason='QUOTE_MARKET_NOT_OPEN')
+        return dict(result,reason='QUOTE_MARKET_NOT_OPEN',entry_veto=raw.get('new_entry_allowed') is False)
     bars=snapshot.get(Timeframe.M5).candles
     reference=bars[-1].close
     midpoint=(bid+ask)/2
@@ -55,10 +55,13 @@ def capture_quote(provider,snapshot,now,*,allow_http=False,clock=None):
     if stream is not None and callable(getattr(stream,'paper_quote',None)):
         raw=stream.paper_quote(snapshot.symbol,now=now)
     result=normalize_quote(raw,snapshot,clock() if clock is not None else now)
-    if result['available'] or not allow_http or not callable(getattr(ig,'execution_quality',None)):
+    if result['available'] or result.get('entry_veto') or not allow_http or not callable(getattr(ig,'execution_quality',None)):
         return result
     try:
         q=ig.execution_quality(snapshot,allow_http=True)
+        if q.market_open is False:
+            return dict(result,at=(clock() if clock is not None else now).isoformat(),
+                        reason='QUOTE_MARKET_NOT_OPEN',entry_veto=True)
         raw=dict(bid=q.bid,ask=q.ask,timestamp=q.quote_timestamp,
                  provider=str(q.provider),new_entry_allowed=q.market_open is True,
                  delay_status='REALTIME' if q.delayed_price is False else 'DELAYED' if q.delayed_price is True else 'UNKNOWN')

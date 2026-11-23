@@ -225,3 +225,18 @@ def test_admission_timestamp_and_calendar_are_rechecked_after_quote(monkeypatch,
     assert result['paper_opened'],result
     with sqlite3.connect(path) as db:
         assert db.execute('SELECT opened_at FROM v3_paper_trades').fetchone()[0]==sampled.isoformat()
+
+def test_closed_stream_market_is_not_replaced_with_reference_fallback():
+    http=Mock()
+    provider=NS(ig=NS(stream=NS(paper_quote=lambda *a,**k:raw(new_entry_allowed=False)),
+                     execution_quality=http))
+    quote=capture_quote(provider,snapshot(),NOW,allow_http=True)
+    http.assert_not_called()
+    assert quote['entry_veto']
+    _,evidence=apply_quote(candidate(),quote)
+    assert evidence['entry_veto'] and not evidence['applied']
+
+def test_closed_rest_market_vetoes_even_when_no_bid_ask_is_available():
+    provider=NS(ig=NS(execution_quality=lambda *a,**k:NS(market_open=False)))
+    quote=capture_quote(provider,snapshot(),NOW,allow_http=True)
+    assert quote['reason']=='QUOTE_MARKET_NOT_OPEN' and quote['entry_veto']
