@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from math import isfinite
+from datetime import datetime
 from .core import Candidate
 from .family_entry import capture_entry_context
 from .runtime import calendar_clearance
@@ -15,7 +16,7 @@ from ..models import Timeframe
 LOG = logging.getLogger(__name__)
 
 def finalize_snapshot(snapshot, *, now, journal, calendar_batch=None,
-                      related_events=(), news_sources_verified=False, provider=None):
+                      related_events=(), news_sources_verified=False, provider=None, quote_clock=None):
     proposal = propose(snapshot, now=now)
     def wait(reason):
         result = dict(symbol=proposal['symbol'], side=proposal['side'], decision='WAIT',
@@ -64,7 +65,19 @@ def finalize_snapshot(snapshot, *, now, journal, calendar_batch=None,
                        reason='QUOTE_PROVIDER_UNAVAILABLE',costs_verified=False)
     if provider is not None:
         from ..paper_costs import capture_quote,apply_quote
-        observed=capture_quote(provider,snapshot,now,allow_http=True)
+        observed=capture_quote(provider,snapshot,now,allow_http=True,clock=quote_clock)
+        if quote_clock is not None:
+            now=datetime.fromisoformat(observed['at'])
+            rechecked=propose(snapshot,now=now)
+            if not rechecked['accepted']:
+                journal.record_quote_evidence(observed,now)
+                return wait(rechecked['reason'])
+            age=(now-bar.timestamp).total_seconds()-300
+            updated_news,updated_blocked=calendar_clearance(calendar_batch,related_events,now)
+            if not news_sources_verified and not updated_blocked:
+                updated_news='unknown'
+            from dataclasses import replace
+            candidate=replace(candidate,quote_age_seconds=age,news_status=updated_news,news_blocked=updated_blocked)
         journal.record_quote_evidence(observed,now)
         candidate,cost_evidence=apply_quote(candidate,observed)
         from dataclasses import replace
