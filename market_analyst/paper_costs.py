@@ -77,7 +77,7 @@ def capture_quote(provider,snapshot,now,*,allow_http=False,clock=None):
             return dict(result,at=(clock() if clock is not None else now).isoformat(),
                         reason='QUOTE_MARKET_NOT_OPEN',entry_veto=True)
         raw=dict(bid=q.bid,ask=q.ask,timestamp=q.quote_timestamp,
-                 provider=str(q.provider),new_entry_allowed=q.market_open is True,
+                 provider=str(q.provider),new_entry_allowed=q.market_open if type(q.market_open) is bool else None,
                  delay_status='REALTIME' if q.delayed_price is False else 'DELAYED' if q.delayed_price is True else 'UNKNOWN')
         return normalize_quote(raw,snapshot,clock() if clock is not None else now)
     except Exception as exc:

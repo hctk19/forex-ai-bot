@@ -118,3 +118,10 @@ def test_batch_fx_pip_display_units_are_reconciled_with_actual_snapshot(symbol,s
     q=normalize_quote(raw,snap,NOW)
     assert q["available"] and q["scale"]==scale
     assert q["spread"]==pytest.approx(.02)
+
+def test_unknown_http_market_state_is_not_converted_to_false_closed_veto():
+    ig=NS(execution_quality=Mock(return_value=NS(
+        market_open=None,bid=None,ask=None,quote_timestamp=None,
+        provider="IG",delayed_price=None)))
+    q=capture_quote(NS(ig=ig),snapshot(),NOW,allow_http=True)
+    assert not q["available"] and not q.get("entry_veto")
