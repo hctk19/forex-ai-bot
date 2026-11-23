@@ -55,6 +55,7 @@ def normalize_quote(raw, snapshot, now):
                 delay_status=delay,timestamp_source=raw.get('timestamp_source','provider'),
                 new_entry_allowed=True,spread_observed=True,
                 delay_source=raw.get('delay_source','IG_PRICE_DELAY_FIELD'),
+                timestamp_date_status=raw.get('timestamp_date_status','PROVIDER_TIMESTAMP'),
                 commission_assumed_zero=True)
 
 def capture_quote(provider,snapshot,now,*,allow_http=False,clock=None):
@@ -114,7 +115,7 @@ def costs_report(db):
     lines=['GOZLENEN FIYAT / MALIYET KANITI - broker dolumu degildir']
     for symbol,row in sorted(latest.items()):
         if row.get('available'):
-            lines.append(f"{symbol}: bid={row['bid']} ask={row['ask']} spread={row['spread']} | kaynak={row['provider']} | UTC={row['quote_at']} | gecikme={row['delay_status']}")
+            lines.append(f"{symbol}: bid={row['bid']} ask={row['ask']} spread={row['spread']} | kaynak={row['provider']} | UTC={row['quote_at']} | gecikme={row['delay_status']} | zaman={row.get('timestamp_source','UNKNOWN')} | tarih={row.get('timestamp_date_status','UNKNOWN')}")
         else:
             lines.append(f"{symbol}: {row.get('reason','UNAVAILABLE')} | UTC={row.get('at')}")
     lines.append('Spread gozlenebilir; komisyon bilinmiyor, kayma ve gelecekteki cikis spreadi varsayimdir. costs_verified=false.')

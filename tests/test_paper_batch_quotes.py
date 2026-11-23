@@ -125,3 +125,58 @@ def test_unknown_http_market_state_is_not_converted_to_false_closed_veto():
         provider="IG",delayed_price=None)))
     q=capture_quote(NS(ig=ig),snapshot(),NOW,allow_http=True)
     assert not q["available"] and not q.get("entry_veto")
+
+from market_analyst.paper_quotes import anchored_timestamp,clock_seconds
+import market_analyst.paper_quotes as quote_module
+
+def freeze_quotes(monkeypatch,now):
+    class Frozen(datetime):
+        @classmethod
+        def now(cls,tz=None):
+            return now if tz else now.replace(tzinfo=None)
+    monkeypatch.setattr(quote_module,"datetime",Frozen)
+
+@pytest.mark.parametrize("offset",[0,-3600])
+def test_time_only_batch_is_anchored_to_independent_v4_epoch(monkeypatch,offset):
+    freeze_quotes(monkeypatch,NOW)
+    local=(NOW-timedelta(seconds=offset)).strftime("%H:%M:%S")
+    ig,c=provider(rows=[detail("FX.0",updateTime=local)])
+    ig._request.side_effect=[
+        dict(marketDetails=[detail("FX.0",updateTime=local)]),
+        dict(snapshot=dict(updateTimestampUTC=NOW.timestamp()))]
+    q=capture_quote(NS(ig=ig),snapshot(),NOW)
+    assert q["available"] and q["quote_age_seconds"]==0
+    assert q["timestamp_source"]=="IG_BATCH_CLOCK_ANCHORED_TO_V4_UTC"
+    assert q["timestamp_date_status"]=="DATE_INFERRED_FROM_V4_ANCHOR"
+    assert ig._request.call_count==2
+
+@pytest.mark.parametrize("offset",[15,900,3600])
+def test_anchor_does_not_fit_an_arbitrary_shift_to_old_prices(monkeypatch,offset):
+    freeze_quotes(monkeypatch,NOW)
+    clock=(NOW-timedelta(seconds=offset)).strftime("%H:%M:%S")
+    ig,c=provider()
+    ig._request.side_effect=[
+        dict(marketDetails=[detail("FX.0",updateTime=clock)]),
+        dict(snapshot=dict(updateTimestampUTC=NOW.timestamp()))]
+    q=capture_quote(NS(ig=ig),snapshot(),NOW)
+    assert not q["available"]
+
+def test_missing_v4_anchor_keeps_wall_clock_unverified(monkeypatch):
+    freeze_quotes(monkeypatch,NOW)
+    ig,c=provider()
+    ig._request.side_effect=[
+        dict(marketDetails=[detail("FX.0",updateTime=NOW.strftime("%H:%M:%S"))]),
+        dict(snapshot={})]
+    q=capture_quote(NS(ig=ig),snapshot(),NOW)
+    assert not q["available"]
+
+def test_midnight_anchor_preserves_previous_day_and_staleness():
+    anchor=datetime(2026,11,23,0,0,5,tzinfo=UTC)
+    stamp=anchored_timestamp({"updateTime":"23:59:58"},(anchor,0))
+    assert stamp==datetime(2026,11,22,23,59,58,tzinfo=UTC)
+    old=anchored_timestamp({"updateTime":"23:50:00"},(anchor,0))
+    assert (anchor-old).total_seconds()==605
+
+@pytest.mark.parametrize("clock",["24:00:00","14:60:00","bad",None,"00:00"])
+def test_invalid_time_only_clock_is_not_accepted(clock):
+    assert clock_seconds(clock) is None

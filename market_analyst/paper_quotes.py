@@ -1,8 +1,10 @@
 """Read-only IG batch quote sampler; never subscribes extra streams or sends orders."""
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from math import isfinite
 import logging
 import time
+import re
+from urllib.parse import quote
 from .ig_provider import IGMarketDataProvider, IGRateLimited
 LOG = logging.getLogger("market_analyst.paper_quotes")
 
@@ -47,7 +49,9 @@ class PaperQuoteCache:
                 return
             payload = self.ig._request("GET", "/markets", version="2",
                 params={"epics": ",".join(by_epic), "filter": "SNAPSHOT_ONLY"})
-            for detail in payload.get("marketDetails", ()):
+            details = payload.get("marketDetails", ())
+            anchor = self.clock_anchor(details, by_epic)
+            for detail in details:
                 if not isinstance(detail, dict):
                     continue
                 instrument = detail.get("instrument") or {}
@@ -59,12 +63,14 @@ class PaperQuoteCache:
                 known = type(delay) in (int,float) and isfinite(delay) and delay >= 0
                 self.quotes[symbol] = dict(
                     bid=snap.get("bid"),offer=snap.get("offer"),
-                    timestamp=batch_timestamp(snap),
+                    timestamp=batch_timestamp(snap) or anchored_timestamp(snap,anchor),
                     delay_status=("DELAYED" if delay > 0 else "REALTIME") if known else "UNKNOWN",
                     delayed_price=(delay > 0) if known else None,
                     new_entry_allowed=(True if snap.get("marketStatus") == "TRADEABLE" else
                         False if snap.get("marketStatus") in {"CLOSED","EDITS_ONLY","OFFLINE","SUSPENDED","ON_AUCTION","ON_AUCTION_NO_EDITS"} else None),
-                    provider="ig_market_batch",timestamp_source="IG_BATCH_EPOCH_MS",
+                    provider="ig_market_batch",
+                    timestamp_source="IG_BATCH_EPOCH_MS" if batch_timestamp(snap) else "IG_BATCH_CLOCK_ANCHORED_TO_V4_UTC",
+                    timestamp_date_status="PROVIDER_EPOCH" if batch_timestamp(snap) else "DATE_INFERRED_FROM_V4_ANCHOR",
                     delay_source="IG_REST_SNAPSHOT_DELAY_TIME",
                     received_at=datetime.now(UTC).isoformat())
             LOG.info("V3_BATCH_QUOTES | requested=%s | returned=%s | discovery_remaining=%s | delay_known=%s | timestamp_valid=%s",
@@ -79,6 +85,64 @@ class PaperQuoteCache:
             LOG.warning("V3_BATCH_QUOTES_FAILED | error_type=%s",type(exc).__name__)
         finally:
             self.next_refresh = max(self.next_refresh,self.clock()+self.TTL)
+
+    def clock_anchor(self,details,by_epic):
+        """Calibrate a time-only clock with the same market's v4 UTC epoch.
+        No London/UTC assumption or receipt-time substitution. One extra GET.
+        Other markets' dates are inferred from this anchor and disclosed.
+        """
+        for detail in details:
+            if not isinstance(detail,dict):
+                continue
+            epic=(detail.get("instrument") or {}).get("epic")
+            snap=detail.get("snapshot") or {}
+            if epic not in by_epic or clock_seconds(snap.get("updateTime")) is None:
+                continue
+            if snap.get("marketStatus")!="TRADEABLE":
+                continue
+            symbol=by_epic[epic]
+            if "/" not in symbol or symbol.startswith(("XAU/","XAG/")):
+                continue
+            try:
+                response=self.ig._request("GET","/markets/"+quote(epic,safe=""),version="4")
+                utc=(response.get("snapshot") or {}).get("updateTimestampUTC")
+                if type(utc) not in (int,float) or not isfinite(utc):
+                    return None
+                stamp=datetime.fromtimestamp(utc,UTC)
+                if not 0 <= (datetime.now(UTC)-stamp).total_seconds() <= 30:
+                    return None
+                seconds=clock_seconds(snap["updateTime"])
+                utc_seconds=stamp.hour*3600+stamp.minute*60+stamp.second
+                offset=(utc_seconds-seconds+43200)%86400-43200
+                # Do not fit an arbitrary time shift to an old quote.
+                rounded=round(offset/900)*900
+                if rounded not in (0,-3600) or abs(offset-rounded)>5:
+                    return None
+                LOG.info("V3_BATCH_CLOCK_ANCHOR | symbol=%s | offset_seconds=%s | date_status=INFERRED_FROM_V4_UTC",symbol,rounded)
+                return stamp,rounded
+            except IGRateLimited:
+                raise
+            except Exception:
+                return None
+        return None
+
+def clock_seconds(value):
+    if not isinstance(value,str) or re.fullmatch(r"\d{2}:\d{2}:\d{2}",value) is None:
+        return None
+    try:
+        clock=datetime.strptime(value,"%H:%M:%S")
+        return clock.hour*3600+clock.minute*60+clock.second
+    except ValueError:
+        return None
+
+def anchored_timestamp(snap,anchor):
+    seconds=clock_seconds(snap.get("updateTime"))
+    if seconds is None or anchor is None:
+        return None
+    stamp,offset=anchor
+    midnight=stamp.replace(hour=0,minute=0,second=0,microsecond=0)
+    candidates=[midnight+timedelta(days=day,seconds=seconds+offset) for day in (-1,0,1)]
+    return min(candidates,key=lambda t:abs((t-stamp).total_seconds()))
 
 def batch_timestamp(snap):
     # Official /markets v2 updateTime is epoch milliseconds. Never reinterpret
