@@ -30,9 +30,11 @@ def statistics(db):
         try:
             review = json.loads(raw)
             version = review.get('strategy_id','legacy_v3')
+            fill_model=review.get('entry_audit',{}).get('cost_evidence',{}).get('fill_model','LEGACY_REFERENCE_ASSUMED')
         except (ValueError,TypeError,AttributeError):
             version = 'VERSION_UNKNOWN'
-        for key in ('ALL', 'group:'+group_for(symbol), 'version:'+version, 'symbol:'+symbol):
+            fill_model='UNKNOWN'
+        for key in ('ALL', 'group:'+group_for(symbol), 'version:'+version, 'symbol:'+symbol, 'fill:'+fill_model):
             item = bucket(key)
             if status=='CLOSED':
                 item['values'].append(result)
@@ -59,7 +61,7 @@ def report(db, *, compact=False):
     lines = ['TUM KAYITLI PAPER GECMISI - GERCEKLESMIS SONUC',
              _line('TOPLAM', result['ALL'])]
     if not compact:
-        for prefix,label in (('group:','GRUPLAR'),('version:','STRATEJI SURUMLERI'),('symbol:','ENSTRUMANLAR')):
+        for prefix,label in (('group:','GRUPLAR'),('version:','STRATEJI SURUMLERI'),('symbol:','ENSTRUMANLAR'),('fill:','FIYAT/MALIYET MODELI')):
             lines.append(label)
             for key,item in sorted(result.items()):
                 if key.startswith(prefix):

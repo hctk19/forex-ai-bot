@@ -35,6 +35,13 @@ def feedback_round(candidate, findings):
         send('performance', 'supervisor', 'VERSIONED_FORWARD_VALIDATION',
              dict(strategy_id=candidate.strategy_id, matched_cohort=cohort,
                   automatic_promotion=False))
+    trials=metrics.get('exit_trials')
+    if isinstance(trials,dict):
+        send('performance','strategy','MATCHED_EXIT_COMPARISON',
+             dict(matched_closed=trials.get('matched_closed',0),arms=trials.get('arms',{})))
+        send('strategy','supervisor','FORWARD_VALIDATION_REQUIRED',
+             dict(minimum_matched=40,automatic_policy_promotion=False,
+                  decision='KEEP_FROZEN_POLICY'))
     send('trade_manager', 'performance', 'OUTCOME_ACCOUNTING',
          'COUNT_ONLY_RESOLVED_TRADES_KEEP_OPEN_AND_AMBIGUOUS_SEPARATE')
     send('risk_manager', 'supervisor', 'CAPITAL_AUTHORITY',

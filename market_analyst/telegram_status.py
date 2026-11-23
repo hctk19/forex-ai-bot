@@ -12,7 +12,7 @@ from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 LOG=logging.getLogger(__name__)
-COMMANDS={'/durum','/pozisyonlar','/veri','/ajanlar','/piyasalar','/adaylar','/kayiplar','/deneyler','/hareketler','/basari','/stratejiler'}
+COMMANDS={'/durum','/pozisyonlar','/veri','/ajanlar','/piyasalar','/adaylar','/kayiplar','/deneyler','/hareketler','/basari','/stratejiler','/maliyetler','/cikislar'}
 
 def authorized_command(update, chat_id, now):
     message=update.get('message') or {}
@@ -66,6 +66,12 @@ def status_text(path, command, *, now=None):
             elif command=='/stratejiler':
                 from .paper_statistics import strategy_report
                 lines.extend(strategy_report(db))
+            elif command=='/maliyetler':
+                from .paper_costs import costs_report
+                lines.extend(costs_report(db))
+            elif command=='/cikislar':
+                from .exit_trials import report_lines
+                lines.extend(report_lines(db))
             elif command=='/pozisyonlar':
                 rows=db.execute("SELECT id,symbol,side,entry,stop,tp1,tp2,opened_at FROM v3_paper_trades WHERE status IN ('OPEN','TRACKING') ORDER BY id DESC LIMIT 10").fetchall()
                 lines.extend(f"#{r['id']} {r['symbol']} {r['side']}\nGiris {r['entry']} | SL {r['stop']} | TP1 {r['tp1']} | TP2 {r['tp2']}\nAcilis UTC: {r['opened_at']}" for r in rows)

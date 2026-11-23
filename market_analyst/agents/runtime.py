@@ -128,6 +128,7 @@ class PaperJournal:
         self.path = str(path)
         self.team_lab = team_lab
         self.last_admission_reason = None
+        self._last_diagnostic_signature = None
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute('''CREATE TABLE IF NOT EXISTS v3_paper_trades (
                 id INTEGER PRIMARY KEY, symbol TEXT, side TEXT, opened_at TEXT,
@@ -155,6 +156,10 @@ class PaperJournal:
             db.execute('''CREATE TABLE IF NOT EXISTS v3_paper_notifications (
                 trade_id INTEGER PRIMARY KEY, symbol TEXT, side TEXT, body TEXT,
                 status TEXT DEFAULT 'PENDING', attempted_at TEXT, sent_at TEXT, error TEXT)''')
+            from ..exit_trials import initialize
+            initialize(db)
+            db.execute("""CREATE TABLE IF NOT EXISTS v3_quote_evidence (
+                id INTEGER PRIMARY KEY,symbol TEXT,at TEXT,payload TEXT)""")
             # Resume legacy timeouts without overwriting a newer OPEN position.
             # TRACKING is an active historical simulation, never a new notice/order.
             resumed = db.execute("SELECT id FROM v3_paper_trades WHERE status='EXPIRED' AND net_r IS NULL").fetchall()
@@ -219,6 +224,8 @@ class PaperJournal:
                  candidate.estimated_slippage + candidate.extra_cost_price_units, int(candidate.costs_verified)))
             opened = cursor.rowcount == 1
             if opened:
+                from ..exit_trials import admit
+                admit(db,cursor.lastrowid,candidate,review,now)
                 db.execute('INSERT INTO v3_paper_events(trade_id,at,event,detail) VALUES (?,?,?,?)',
                            (cursor.lastrowid, now.isoformat(), 'ACILIS', 'PAPER - broker emri gonderilmedi'))
                 if queue_notification:
@@ -289,7 +296,16 @@ class PaperJournal:
                 bars = tuple(candles)
                 if any(b.timestamp >= a.timestamp for b, a in zip(bars, bars[1:])):
                     continue
-                for bar in bars:
+                audit=json.loads(row['review_json']).get('entry_audit',{})
+                quote=audit.get('cost_evidence',{})
+                half_spread=quote.get('spread',0)/2 if quote.get('applied') else 0
+                for source_bar in bars:
+                    bar=source_bar
+                    if half_spread:
+                        from dataclasses import replace
+                        offset=-direction*half_spread
+                        bar=replace(source_bar,open=source_bar.open+offset,high=source_bar.high+offset,
+                                    low=source_bar.low+offset,close=source_bar.close+offset)
                     if (bar.timestamp < opened or bar.timestamp + timedelta(seconds=bar_seconds) > now
                             or row['last_bar'] and bar.timestamp <= timestamp(row['last_bar'])):
                         continue
@@ -346,12 +362,60 @@ class PaperJournal:
                     if status != active_status:
                         break
 
+        from ..exit_trials import observe as observe_exit_trials
+        with closing(sqlite3.connect(self.path)) as db,db:
+            observe_exit_trials(db,symbol,candles,now,bar_seconds)
         if self.team_lab:
             try:
                 from .lab import AgentLab
                 AgentLab(self.path).observe(symbol, candles, now, bar_seconds)
             except Exception:
                 logging.getLogger(__name__).exception('V3_AGENT_LAB_OBSERVATION_FAILED')
+
+    def record_quote_evidence(self,evidence,now):
+        with closing(sqlite3.connect(self.path)) as db,db:
+            db.execute('INSERT INTO v3_quote_evidence(symbol,at,payload) VALUES(?,?,?)',
+                       (evidence['symbol'],now.isoformat(),json.dumps(evidence,allow_nan=False)))
+            db.execute('DELETE FROM v3_quote_evidence WHERE at<?',((now-timedelta(days=5)).isoformat(),))
+
+    def log_diagnostics(self):
+        """Emit bounded decision evidence, never credentials or fabricated old candles."""
+        log=logging.getLogger(__name__)
+        from ..paper_statistics import statistics
+        from ..exit_trials import report as exit_report
+        with closing(sqlite3.connect(self.path)) as db:
+            db.row_factory=sqlite3.Row
+            stats=statistics(db)
+            trials=exit_report(db)
+            quotes=db.execute('SELECT payload FROM v3_quote_evidence ORDER BY id DESC LIMIT 500').fetchall()
+            latest={}
+            for row in quotes:
+                q=json.loads(row[0]);latest.setdefault(q['symbol'],q)
+            log.info('V3_QUOTE_COVERAGE | %s',json.dumps(dict(
+                sampled=len(latest),available=sum(bool(q.get('available')) for q in latest.values()),
+                realtime=sum(q.get('delay_status')=='REALTIME' for q in latest.values()),
+                delay_unknown=sum(q.get('delay_status')=='UNKNOWN' for q in latest.values()),
+                unavailable={symbol:q.get('reason') for symbol,q in latest.items() if not q.get('available')},
+                costs_verified=False),allow_nan=False))
+            log.info('V3_MATCHED_EXIT_TRIALS | %s',json.dumps(trials,allow_nan=False))
+            log.info('V3_OUTCOME_COUNTS | %s',json.dumps(stats,allow_nan=False))
+            rows=db.execute("SELECT * FROM v3_paper_trades WHERE status='CLOSED' AND net_r<0 ORDER BY id DESC LIMIT 6").fetchall()
+            signature=tuple((r['id'],r['net_r']) for r in rows)
+            if signature!=self._last_diagnostic_signature:
+                for row in rows:
+                    audit=json.loads(row['review_json']).get('entry_audit',{})
+                    event=db.execute("SELECT detail FROM v3_paper_events WHERE trade_id=? AND event='CLOSED' ORDER BY id DESC LIMIT 1",(row['id'],)).fetchone()
+                    evidence=dict(id=row['id'],symbol=row['symbol'],side=row['side'],opened_at=row['opened_at'],
+                        closed_at=row['closed_at'],entry=row['entry'],initial_stop=row['original_stop'],
+                        tp1=row['tp1'],tp2=row['tp2'],net_r=row['net_r'],mfe_r=row['mfe_r'],mae_r=row['mae_r'],
+                        measured_bars=row['excursion_bars'],entry_atr=audit.get('atr'),
+                        strategy=audit.get('strategy_id','legacy_v3'),setup=audit.get('setup'),
+                        features=audit.get('strategy_evidence',{}),costs=audit.get('cost_evidence',{}),
+                        exit=event[0] if event else None,
+                        observation='INSUFFICIENT_EXCURSION_EVIDENCE' if not row['excursion_bars'] else 'GAVE_BACK_AT_LEAST_1R' if (row['mfe_r'] or 0)>=1 else 'PRE_EXIT_MFE_BELOW_1R',
+                        causality_proven=False)
+                    log.info('V3_TRADE_AUDIT | %s',json.dumps(evidence,allow_nan=False))
+                self._last_diagnostic_signature=signature
 
     def record_review(self, review, now):
         with closing(sqlite3.connect(self.path)) as db, db:
@@ -393,7 +457,7 @@ class PaperJournal:
                 item['ambiguous']+=1
         return groups
 
-    def feedback(self, symbol, side, regime, *, strategy_id=None):
+    def feedback(self, symbol, side, regime, *, strategy_id=None, fill_model=None):
         metrics = self.metrics()
         with closing(sqlite3.connect(self.path)) as db:
             rows = db.execute("SELECT net_r,review_json FROM v3_paper_trades WHERE symbol=? AND side=? AND status='CLOSED' ORDER BY closed_at,id", (symbol, side)).fetchall()
@@ -401,11 +465,15 @@ class PaperJournal:
         for result, review_json in rows:
             review = json.loads(review_json)
             matched = next((f['metrics'].get('regime') for f in review.get('findings', ()) if f['agent']=='strategy'), None)
-            if matched == regime and (strategy_id is None or review.get('strategy_id','legacy_v3') == strategy_id):
+            if (matched == regime and (strategy_id is None or review.get('strategy_id','legacy_v3') == strategy_id)
+                    and (fill_model is None or review.get('entry_audit',{}).get('cost_evidence',{}).get('fill_model','REFERENCE_ASSUMED')==fill_model)):
                 values.append(result)
         from ..market_groups import group_for
         metrics['market_group'] = self.group_metrics().get(group_for(symbol), {})
-        metrics['cohort'] = dict(symbol=symbol, side=side, regime=regime, strategy_id=strategy_id, sample=len(values),
+        from ..exit_trials import report as exit_report
+        with closing(sqlite3.connect(self.path)) as db:
+            metrics['exit_trials']=exit_report(db)
+        metrics['cohort'] = dict(symbol=symbol, side=side, regime=regime, strategy_id=strategy_id, fill_model=fill_model, sample=len(values),
                                 mean_r=sum(values)/len(values) if values else None,
                                 total_r=sum(values), sufficient=len(values)>=30)
         return metrics
@@ -439,6 +507,9 @@ class PaperJournal:
             sessions = db.execute('SELECT at,symbol,review_json FROM v3_agent_team_sessions ORDER BY id DESC LIMIT 20').fetchall() if self.team_lab else []
             from ..paper_statistics import report
             success_lines=report(db)
+            from ..exit_trials import report_lines
+            from ..paper_costs import costs_report
+            validation_lines=report_lines(db)+costs_report(db)
         def clean(value):
             return str(value).replace('\r', ' ').replace('\n', ' ')
         def position(row):
@@ -463,6 +534,7 @@ class PaperJournal:
                  f'Guncelleme (UTC): {now.isoformat()}',
                  'Bu gorunum otomatik yenilenir. Kalici kayit SQLite veritabanindadir.',
                  '\nTUM GECMIS BASARI RAPORU', *success_lines,
+                 '\nMALIYET VE ESLESMIS CIKIS DENEYLERI', *validation_lines,
                  '\nACIK PAPER POZISYONLAR', *([position(r) for r in opened] or ['Acik paper pozisyon yok.']),
                  '\nSON KAPANAN / BELIRSIZ POZISYONLAR', *([position(r) for r in closed] or ['Henuz kayit yok.']),
                  '\nSON TAKIP OLAYLARI',

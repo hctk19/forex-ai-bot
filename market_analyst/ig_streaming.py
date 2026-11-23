@@ -466,6 +466,18 @@ class IGStreamingManager:
                 "timestamp_source": state.timestamp_source,
             }
 
+    def paper_quote(self, symbol: str, *, now: datetime | None = None):
+        """Read raw observed PRICE evidence; never grants execution authority."""
+        with self._lock:
+            state=self._health.get(symbol)
+            if state is None or not state.price_connected:
+                return None
+            return dict(bid=state.last_bid,offer=state.last_offer,
+                        timestamp=state.last_price_at,provider='ig_price_stream',
+                        delay_status=state.delay_status,delayed_price=state.delayed_price,
+                        new_entry_allowed=is_dlg_new_entry_allowed(state.dealing_flag),
+                        timestamp_source=state.timestamp_source)
+
     def delayed_manual_reference(
         self, symbol: str, *, now: datetime | None = None,
     ) -> Mapping[str, object] | None:

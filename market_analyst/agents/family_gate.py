@@ -15,7 +15,7 @@ from ..models import Timeframe
 LOG = logging.getLogger(__name__)
 
 def finalize_snapshot(snapshot, *, now, journal, calendar_batch=None,
-                      related_events=(), news_sources_verified=False):
+                      related_events=(), news_sources_verified=False, provider=None):
     proposal = propose(snapshot, now=now)
     def wait(reason):
         result = dict(symbol=proposal['symbol'], side=proposal['side'], decision='WAIT',
@@ -60,6 +60,22 @@ def finalize_snapshot(snapshot, *, now, journal, calendar_batch=None,
         strategy_id=proposal['strategy_id'], strategy_evidence=proposal['evidence'],
         paper_metrics=journal.feedback(proposal['symbol'], proposal['side'], proposal['regime'],
                                        strategy_id=proposal['strategy_id']))
+    cost_evidence=dict(available=False,applied=False,fill_model='REFERENCE_ASSUMED',
+                       reason='QUOTE_PROVIDER_UNAVAILABLE',costs_verified=False)
+    if provider is not None:
+        from ..paper_costs import capture_quote,apply_quote
+        observed=capture_quote(provider,snapshot,now,allow_http=True)
+        journal.record_quote_evidence(observed,now)
+        candidate,cost_evidence=apply_quote(candidate,observed)
+        from dataclasses import replace
+        candidate=replace(candidate,paper_metrics=journal.feedback(candidate.symbol,candidate.side,candidate.regime,
+            strategy_id=candidate.strategy_id,fill_model=cost_evidence['fill_model']))
+        if cost_evidence.get('entry_veto'):
+            result=wait(cost_evidence['reason'])
+            result['cost_evidence']=cost_evidence
+            return result
+    LOG.info('V3_ENTRY_COST_MODEL | symbol=%s | model=%s | evidence=%s',
+             candidate.symbol,cost_evidence['fill_model'],json.dumps(cost_evidence,allow_nan=False))
     review = review_candidate(candidate)
     reasons, policy = group_blockers(candidate, candidate)
     if reasons:
@@ -74,7 +90,8 @@ def finalize_snapshot(snapshot, *, now, journal, calendar_batch=None,
         confidence=candidate.confidence, confidence_is_probability=False,
         planned_entry=price, simulated_entry=candidate.ask if candidate.side=='BUY' else candidate.bid,
         assumed_costs=True, timeframe_candles=candidate.entry_context,
-        strategy_evidence=candidate.strategy_evidence)
+        strategy_evidence=candidate.strategy_evidence,cost_evidence=cost_evidence,
+        exit_spread_assumption='ENTRY_HALF_SPREAD_HELD_CONSTANT' if cost_evidence.get('applied') else 'LEGACY_REFERENCE_LEVELS')
     history = {tf.value: [dict(at=b.timestamp.isoformat(),open=b.open,high=b.high,
                               low=b.low,close=b.close) for b in snapshot.get(tf).candles[-96:]]
                for tf in (Timeframe.M5,Timeframe.M15,Timeframe.H1)}
