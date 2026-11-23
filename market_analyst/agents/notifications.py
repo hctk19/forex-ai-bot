@@ -27,7 +27,9 @@ def paper_notification_text(candidate, review, *, trade_id, created_at=None):
         f"Grup: {LABELS[group_for(candidate.symbol)]}",
         f"Strateji: {candidate.strategy_id} | kurulum: {candidate.strategy_evidence.get('setup', 'legacy')}",
         f"V3 #{trade_id} | {candidate.symbol} | Simülasyon yönü: {candidate.side}",
-        ("PAPER DEMO: giriş/maliyet modeli aşağıda belirtilir; kayma ve komisyon doğrulanmamıştır, broker lotu değildir."
+        ("PAPER DEMO: gözlenen bid/ask; gecikme, kayma ve komisyon ayrıca belirtilir, broker lotu değildir."
+         if review.get('entry_audit',{}).get('cost_evidence',{}).get('applied')
+         else "REFERANS DEMO: kapanmış M5 mum; spread/kayma varsayımdır, broker lotu değildir."
          if candidate.reference_only else "Doğrulanmış broker verisiyle paper simülasyon."),
         f"Maliyet modeli: {review.get('entry_audit',{}).get('cost_evidence',{}).get('fill_model','REFERENCE_ASSUMED')} | tam maliyet doğrulanmadı",
         f"Kayıt zamanı (UTC): {created_at or '-'}",

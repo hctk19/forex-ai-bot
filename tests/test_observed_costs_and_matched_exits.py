@@ -174,3 +174,24 @@ def test_loss_diagnostics_show_saved_evidence_without_reconstructing_past(tmp_pa
     assert sum('V3_TRADE_AUDIT' in r.message for r in caplog.records)==1
     assert 'INSUFFICIENT_EXCURSION_EVIDENCE' in caplog.text
     assert 'causality_proven' in caplog.text
+
+@pytest.mark.parametrize('side',['BUY','SELL'])
+def test_observed_spread_exit_basis_is_identical_in_main_and_baseline(monkeypatch,tmp_path,side):
+    monkeypatch.setenv('V3_REFERENCE_DEMO_ENABLED','true')
+    market=snapshot(side=side)
+    mid=market.get(Timeframe.M5).candles[-1].close
+    quote=raw(bid=mid-.01,offer=mid+.01)
+    provider=NS(ig=NS(stream=NS(paper_quote=lambda *a,**k:quote)))
+    path=tmp_path/'main.db';j=PaperJournal(path,team_lab=False)
+    review=finalize_snapshot(market,now=NOW,journal=j,calendar_batch=batch(),
+                            news_sources_verified=True,provider=provider)
+    assert review['paper_opened'],review
+    with sqlite3.connect(path) as db:
+        stop=db.execute('SELECT original_stop FROM v3_paper_trades').fetchone()[0]
+    bar=(Candle(NOW+timedelta(minutes=5),mid,mid+.1,stop-.1,stop)
+         if side=='BUY' else Candle(NOW+timedelta(minutes=5),mid,stop+.1,mid-.1,stop))
+    j.observe('EUR/USD',[bar],NOW+timedelta(minutes=10))
+    with sqlite3.connect(path) as db:
+        main=db.execute('SELECT net_r FROM v3_paper_trades').fetchone()[0]
+        trial=db.execute("SELECT net_r FROM v3_exit_trials WHERE policy='baseline'").fetchone()[0]
+    assert main==trial==pytest.approx(-1)
