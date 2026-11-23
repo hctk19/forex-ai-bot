@@ -180,3 +180,7 @@ def test_midnight_anchor_preserves_previous_day_and_staleness():
 @pytest.mark.parametrize("clock",["24:00:00","14:60:00","bad",None,"00:00"])
 def test_invalid_time_only_clock_is_not_accepted(clock):
     assert clock_seconds(clock) is None
+
+@pytest.mark.parametrize("value",["14:05:09.123","2026-11-23 14:05:09","2026/11/23 14:05:09","2026-11-23T14:05:09.123"])
+def test_clock_with_date_or_fraction_preserves_provider_clock(value):
+    assert clock_seconds(value)==14*3600+5*60+9
