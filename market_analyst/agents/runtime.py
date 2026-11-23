@@ -397,6 +397,12 @@ class PaperJournal:
                 delay_unknown=sum(q.get('delay_status')=='UNKNOWN' for q in latest.values()),
                 unavailable={symbol:q.get('reason') for symbol,q in latest.items() if not q.get('available')},
                 costs_verified=False),allow_nan=False))
+            from ..execution_costs import import_receipt_file,receipt_summary
+            import_receipt_file(db,Path(self.path).parent/'mt5_demo_execution_receipts.json')
+            log.info('V3_EXECUTION_RECEIPTS | %s',json.dumps(receipt_summary(db),allow_nan=False))
+            for symbol,q in latest.items():
+                if q.get('reason')=='QUOTE_PRICE_FAMILY_MISMATCH':
+                    log.info('V3_QUOTE_MISMATCH | symbol=%s | %s',symbol,json.dumps(q,allow_nan=False))
             log.info('V3_MATCHED_EXIT_TRIALS | %s',json.dumps(trials,allow_nan=False))
             log.info('V3_OUTCOME_COUNTS | %s',json.dumps(stats,allow_nan=False))
             rows=db.execute("SELECT * FROM v3_paper_trades WHERE status='CLOSED' AND net_r<0 ORDER BY id DESC LIMIT 6").fetchall()
