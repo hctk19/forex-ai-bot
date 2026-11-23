@@ -195,3 +195,33 @@ def test_observed_spread_exit_basis_is_identical_in_main_and_baseline(monkeypatc
         main=db.execute('SELECT net_r FROM v3_paper_trades').fetchone()[0]
         trial=db.execute("SELECT net_r FROM v3_exit_trials WHERE policy='baseline'").fetchone()[0]
     assert main==trial==pytest.approx(-1)
+
+def test_sampling_clock_is_read_after_price_arrives_not_before_snapshot():
+    received=NOW+timedelta(seconds=2)
+    provider=NS(ig=NS(stream=NS(paper_quote=lambda *a,**k:raw(now=received))))
+    q=capture_quote(provider,snapshot(),NOW,clock=lambda:received+timedelta(seconds=1))
+    assert q['available'] and q['quote_age_seconds']==1
+    assert q['at']==(received+timedelta(seconds=1)).isoformat()
+
+def test_a_truly_future_quote_still_fails_after_clock_fix():
+    provider=NS(ig=NS(stream=NS(paper_quote=lambda *a,**k:raw(now=NOW+timedelta(seconds=3)))))
+    q=capture_quote(provider,snapshot(),NOW,clock=lambda:NOW+timedelta(seconds=2))
+    assert q['reason']=='QUOTE_STALE_OR_FUTURE' and not q['available']
+
+def test_rest_response_clock_is_evaluated_after_fetch():
+    received=NOW+timedelta(seconds=2)
+    quality=NS(bid=100.79,ask=100.81,quote_timestamp=received,provider='IG',market_open=True,delayed_price=False)
+    provider=NS(ig=NS(execution_quality=lambda *a,**k:quality))
+    q=capture_quote(provider,snapshot(),NOW,allow_http=True,clock=lambda:received)
+    assert q['available'] and q['quote_age_seconds']==0
+
+def test_admission_timestamp_and_calendar_are_rechecked_after_quote(monkeypatch,tmp_path):
+    monkeypatch.setenv('V3_REFERENCE_DEMO_ENABLED','true')
+    sampled=NOW+timedelta(seconds=2)
+    provider=NS(ig=NS(stream=NS(paper_quote=lambda *a,**k:raw(now=sampled))))
+    path=tmp_path/'main.db';j=PaperJournal(path,team_lab=False)
+    result=finalize_snapshot(snapshot(),now=NOW,journal=j,calendar_batch=batch(),
+        news_sources_verified=True,provider=provider,quote_clock=lambda:sampled)
+    assert result['paper_opened'],result
+    with sqlite3.connect(path) as db:
+        assert db.execute('SELECT opened_at FROM v3_paper_trades').fetchone()[0]==sampled.isoformat()

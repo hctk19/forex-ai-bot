@@ -430,7 +430,7 @@ def _scan_once_impl(
             if paper_journal is not None and Timeframe.M5 in snapshot.series:
                 try:
                     from .paper_costs import capture_quote
-                    paper_journal.record_quote_evidence(capture_quote(provider,snapshot,now),now)
+                    paper_journal.record_quote_evidence(capture_quote(provider,snapshot,now,clock=lambda:datetime.now(UTC)),now)
                     paper_journal.observe(profile.symbol, snapshot.get(Timeframe.M5).candles, now)
                 except Exception:
                     LOG.exception('V3_PAPER_OBSERVATION_FAILED | symbol=%s', profile.symbol)
@@ -820,7 +820,8 @@ def _paper_only_finalization(pending, counts, quality_counts, *, provider=None,
                     item.get("snapshot"), now=datetime.now(UTC), journal=journal,
                     calendar_batch=calendar_batch,
                     related_events=relevant_calendar_events(analysis.asset, calendar_batch or ()),
-                    news_sources_verified=news_sources_verified,provider=provider)
+                    news_sources_verified=news_sources_verified,provider=provider,
+                    quote_clock=lambda:datetime.now(UTC))
                 item['v3_group_result'] = result
                 directional += int(result['side'] in {'BUY', 'SELL'})
                 approved += int(result.get('paper_opened', False))
