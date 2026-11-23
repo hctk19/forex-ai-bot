@@ -95,3 +95,15 @@ requires timestamped broker execution reports; no orders are authorized.
 A broker's advertised slippageFactor is not an actual fill measurement.
 References: https://labs.ig.com/reference/markets.html and
 https://labs.ig.com/streaming-api-reference.html .
+
+## Actual IG time-only batch responses
+Production /markets v2 returned HH:MM:SS despite the reference describing epoch
+milliseconds. Such a clock alone remains unusable. The sampler makes one
+additional read-only v4 GET for the same currency EPIC and requires a fresh
+provider updateTimestampUTC. Only a zero or minus-one-hour conversion within
+five seconds is accepted; there is no arbitrary fitted offset.
+Batch dates are inferred from that independent provider UTC anchor, including
+midnight rollover, and explicitly labelled DATE_INFERRED_FROM_V4_ANCHOR in
+evidence and /maliyetler. Missing/old/mismatching anchors fail closed. This is
+a disclosed date reconstruction, not an exact epoch furnished for every market.
+Commission/slippage and future exit-spread assumptions remain unverified.
