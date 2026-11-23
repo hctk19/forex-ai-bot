@@ -67,16 +67,23 @@ class PaperQuoteCache:
                 known = type(delay) in (int,float) and isfinite(delay) and delay >= 0
                 self.quotes[symbol] = dict(
                     bid=snap.get("bid"),offer=snap.get("offer"),
+                    epic=instrument.get("epic"),account_type=getattr(self.ig,"_account_type","UNKNOWN"),
+                    environment=getattr(self.ig,"environment","UNKNOWN"),scaling_factor=snap.get("scalingFactor"),
                     timestamp=batch_timestamp(snap) or anchored_timestamp(snap,anchor),
                     delay_status=("DELAYED" if delay > 0 else "REALTIME") if known else "UNKNOWN",
                     delayed_price=(delay > 0) if known else None,
-                    new_entry_allowed=(True if snap.get("marketStatus") == "TRADEABLE" else
-                        False if snap.get("marketStatus") in {"CLOSED","EDITS_ONLY","OFFLINE","SUSPENDED","ON_AUCTION","ON_AUCTION_NO_EDITS"} else None),
+                    new_entry_allowed=(True if snap.get("marketStatus") in {"TRADEABLE","DEAL_NO_EDIT"} else
+                        False if snap.get("marketStatus") in {"CLOSED","EDITS_ONLY","OFFLINE","SUSPENDED","ON_AUCTION","ON_AUCTION_NO_EDITS","CLOSINGS_ONLY"} else None),
                     provider="ig_market_batch",
                     timestamp_source="IG_BATCH_EPOCH_MS" if batch_timestamp(snap) else "IG_BATCH_CLOCK_ANCHORED_TO_V4_UTC",
                     timestamp_date_status="PROVIDER_EPOCH" if batch_timestamp(snap) else "DATE_INFERRED_FROM_V4_ANCHOR",
                     delay_source="IG_REST_SNAPSHOT_DELAY_TIME",
                     received_at=datetime.now(UTC).isoformat())
+            nas=self.quotes.get("NAS100")
+            if nas is not None:
+                LOG.info("V3_NAS100_QUOTE | epic=%s | bid=%s | ask=%s | open=%s | delay=%s | scaling_factor=%s",
+                    nas.get("epic"),nas.get("bid"),nas.get("offer"),nas.get("new_entry_allowed"),
+                    nas.get("delay_status"),nas.get("scaling_factor"))
             LOG.info("V3_BATCH_QUOTES | requested=%s | returned=%s | discovery_remaining=%s | delay_known=%s | timestamp_valid=%s",
                 len(by_epic),len(self.quotes),len(self.symbols)-len(markets),
                 sum(q["delay_status"]!="UNKNOWN" for q in self.quotes.values()),

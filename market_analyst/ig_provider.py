@@ -168,6 +168,7 @@ class IGMarketDataProvider:
         self._security_token = ""
         self._lightstreamer_endpoint = ""
         self._account_id = ""
+        self._account_type = "UNKNOWN"
         self._authenticated = False
         self._auth_cooldown_until = 0.0
         self._auth_cooldown_last_log = 0.0
@@ -354,6 +355,10 @@ class IGMarketDataProvider:
                 session_payload.get("currentAccountId")
                 or session_payload.get("accountId") or self.identifier
             )
+            accounts=session_payload.get("accounts") or ()
+            self._account_type=next((str(a.get("accountType") or "UNKNOWN").upper()
+                for a in accounts if isinstance(a,Mapping) and a.get("accountId")==self._account_id),"UNKNOWN")
+            LOG.info("IG_ACCOUNT_PRODUCT | account_type=%s | environment=%s",self._account_type,self.environment)
             LOG.info(
                 "IG_AUTH_HTTP | status=%s | success=%s",
                 response.status, str(self._authenticated).lower(),
@@ -837,8 +842,10 @@ class IGMarketDataProvider:
         market_status = str(snap.get("marketStatus") or "").upper()
         if market_status in {"CLOSED", "OFFLINE", "SUSPENDED"}:
             return _market_closed_execution(snapshot, fresh, "IG")
-        bid = _number(snap.get("bid"))
-        ask = _number(snap.get("offer", snap.get("ask")))
+        ladder=snap.get("priceLadder") or ()
+        top=ladder[0] if isinstance(ladder,(list,tuple)) and ladder and isinstance(ladder[0],Mapping) else {}
+        bid = _number(snap.get("bid",top.get("bid")))
+        ask = _number(snap.get("offer", snap.get("ask",top.get("ask"))))
         if bid is None or ask is None or bid <= 0 or ask < bid:
             canonical_quality = self._canonical_m5_execution(snapshot.symbol, now=now)
             if canonical_quality is not None:

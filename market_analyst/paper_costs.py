@@ -41,12 +41,17 @@ def normalize_quote(raw, snapshot, now):
     scale=min(scales,key=lambda s:abs(midpoint*s-reference))
     # Restrict to known IG display-unit conversions; never infer arbitrary scaling.
     if abs(midpoint*scale-reference)/reference>.02:
-        return dict(result,reason='QUOTE_PRICE_FAMILY_MISMATCH')
+        return dict(result,reason='QUOTE_PRICE_FAMILY_MISMATCH',
+                    raw_bid=bid,raw_ask=ask,reference_close=reference,scale=scale,
+                    price_ratio=midpoint*scale/reference,
+                    reference_provider=snapshot.get(Timeframe.M5).provider)
     delay=raw.get('delay_status','UNKNOWN')
     if delay not in {'REALTIME','DELAYED','UNKNOWN'}:
         delay='UNKNOWN'
     if delay=='UNKNOWN' and raw.get('delayed_price') is False:
         delay='REALTIME'
+    from .execution_costs import commission_schedule
+    schedule=commission_schedule(raw,snapshot.symbol)
     bid,ask=bid*scale,ask*scale
     return dict(result,available=True,reason='OBSERVED_BID_ASK',
                 bid=bid,ask=ask,spread=ask-bid,mid=(bid+ask)/2,
@@ -56,7 +61,7 @@ def normalize_quote(raw, snapshot, now):
                 new_entry_allowed=True,spread_observed=True,
                 delay_source=raw.get('delay_source','IG_PRICE_DELAY_FIELD'),
                 timestamp_date_status=raw.get('timestamp_date_status','PROVIDER_TIMESTAMP'),
-                commission_assumed_zero=True)
+                commission_assumed_zero=schedule['commission_status']=='UNKNOWN',**schedule)
 
 def capture_quote(provider,snapshot,now,*,allow_http=False,clock=None):
     raw=None
@@ -119,6 +124,11 @@ def costs_report(db):
             lines.append(f"{symbol}: bid={row['bid']} ask={row['ask']} spread={row['spread']} | kaynak={row['provider']} | UTC={row['quote_at']} | gecikme={row['delay_status']} | zaman={row.get('timestamp_source','UNKNOWN')} | tarih={row.get('timestamp_date_status','UNKNOWN')}")
         else:
             lines.append(f"{symbol}: {row.get('reason','UNAVAILABLE')} | UTC={row.get('at')}")
-    lines.append('Spread gozlenebilir; komisyon bilinmiyor, kayma ve gelecekteki cikis spreadi varsayimdir. costs_verified=false.')
+    from .execution_costs import receipt_report
+    schedules={q.get('commission_status','UNKNOWN') for q in latest.values() if q.get('available')}
+    lines.append('Komisyon siniflari: '+', '.join(sorted(schedules)))
+    lines.append('PUBLIC_OTC_CFD_SCHEDULE_ZERO: standart IG OTC CFD tarifesi; hesaba tahsil edilmis ucret kaniti degildir.')
+    lines.extend(receipt_report(db))
+    lines.append('Gelecekteki kayma, cikis spreadi, finansman ve kur cevirme maliyeti tam dogrulanmadi. costs_verified=false.')
     lines.append('Gecikme UNKNOWN ise fiyat gercek zamanli diye sunulmaz. Kotasyon bulunamayan demo girisleri REFERENCE_ASSUMED olarak ayrilir.')
     return lines
