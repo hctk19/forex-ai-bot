@@ -398,7 +398,7 @@ class PaperJournal:
                 unavailable={symbol:q.get('reason') for symbol,q in latest.items() if not q.get('available')},
                 costs_verified=False),allow_nan=False))
             from ..execution_costs import import_receipt_file,receipt_summary
-            import_receipt_file(db,self.path.parent/'mt5_demo_execution_receipts.json')
+            import_receipt_file(db,Path(self.path).parent/'mt5_demo_execution_receipts.json')
             log.info('V3_EXECUTION_RECEIPTS | %s',json.dumps(receipt_summary(db),allow_nan=False))
             for symbol,q in latest.items():
                 if q.get('reason')=='QUOTE_PRICE_FAMILY_MISMATCH':

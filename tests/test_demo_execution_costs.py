@@ -129,3 +129,24 @@ def test_quote_mismatch_exposes_prices_for_diagnosis_instead_of_weakening_gate()
         new_entry_allowed=True),snapshot(),NOW)
     assert not q["available"] and q["reason"]=="QUOTE_PRICE_FAMILY_MISMATCH"
     assert q["raw_bid"]==150 and q["reference_close"]>0
+
+def test_official_v4_price_ladder_is_parsed_without_inventing_quotes():
+    from market_analyst.ig_provider import IGMarketDataProvider,IGMarket
+    ig=IGMarketDataProvider.__new__(IGMarketDataProvider)
+    ig.stream=NS(dealing_status=Mock(return_value=None),reference=Mock(return_value=None))
+    ig.discover_market=Mock(return_value=IGMarket("EUR/USD","EUR/USD","FX.TEST","EURUSD"))
+    ig._request=Mock(return_value=dict(snapshot=dict(marketStatus="TRADEABLE",delayTime=0,
+        updateTimestampUTC=NOW.timestamp()*1000,priceLadder=[dict(bid="100.79",ask="100.81")])))
+    quality=ig.execution_quality(snapshot())
+    assert quality.bid==100.79 and quality.ask==100.81
+    assert quality.quote_timestamp==NOW and quality.delayed_price is False
+    assert quality.market_open is True
+    assert ig._request.call_args.kwargs["version"]=="4"
+
+def test_receipt_diagnostics_accept_journal_string_path(tmp_path,caplog):
+    import logging
+    from market_analyst.agents.runtime import PaperJournal
+    j=PaperJournal(str(tmp_path/"main.db"),team_lab=False)
+    with caplog.at_level(logging.INFO):
+        j.log_diagnostics()
+    assert "V3_EXECUTION_RECEIPTS" in caplog.text
