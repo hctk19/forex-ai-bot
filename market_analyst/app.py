@@ -403,6 +403,9 @@ def _scan_once_impl(
     group_refresh_attempts = {}
     from .market_groups import refresh_scan_order
     scan_profiles = profiles if final_ai_enabled else refresh_scan_order(profiles, scan_started_at)
+    if paper_journal is not None and not final_ai_enabled:
+        from .paper_quotes import prepare_quotes
+        prepare_quotes(provider,tuple(profile.symbol for profile in profiles))
     for profile in scan_profiles:
         data_started = time.monotonic()
         data_finished = False

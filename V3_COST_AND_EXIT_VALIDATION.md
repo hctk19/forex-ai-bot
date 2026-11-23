@@ -71,3 +71,27 @@ raises risk or sends an entry notification.
 PAPER only. Final AI approval remains disabled. Existing records and persistent
 disk are preserved. The independent family entry rules are not loosened to
 force signals or fitted to the two most recent losses.
+
+## Bounded batch quote sampler
+All 48 configured instruments are eligible for read-only IG /markets v2
+SNAPSHOT_ONLY sampling (official maximum 50 epics). One batch is cached for
+20 seconds; omitted instruments are never carried forward from an old batch.
+Persistent discovery is reused; at most eight missing markets are searched per
+five-minute window, with a rotating queue. Allowance failures pause batch retries for five
+minutes. No extra streaming subscriptions or broker orders are created.
+
+A known-delay fresh stream remains preferred. Missing quotes or UNKNOWN stream
+delay can use the batch quote's own bid/offer, timestamp and snapshot.delayTime.
+Only nonnegative numeric delayTime is accepted as provider delay evidence.
+The documented epoch-millisecond updateTime is required; missing or wall-clock
+timestamps remain unverified. Receipt time is never substituted.
+Closed market vetoes survive absent/stale timestamps. Currency pip display
+units (10000, JPY 100) are permitted only for authenticated batch source and
+must match the snapshot's price family within 2 percent.
+
+This is periodic quote coverage, not a continuously recorded tick tape.
+Commission remains UNKNOWN and slippage ASSUMED_NOT_MEASURED. Actual slippage
+requires timestamped broker execution reports; no orders are authorized.
+A broker's advertised slippageFactor is not an actual fill measurement.
+References: https://labs.ig.com/reference/markets.html and
+https://labs.ig.com/streaming-api-reference.html .
