@@ -650,6 +650,12 @@ class IGMarketDataProvider:
         prices=result.get("prices",())
         utc_rows=[r for r in prices if isinstance(r,Mapping) and r.get("snapshotTimeUTC")] if isinstance(prices,(list,tuple)) else []
         candles=_parse_prices(utc_rows,300,now)
+        if (latest is not None and (boundary-latest.timestamp).total_seconds()>=1800
+                and (not candles or candles[-1].timestamp<boundary)):
+            from .market_recovery import recover_cached_market
+            recovered=recover_cached_market(self,symbol,market,now=now,boundary=boundary,
+                start=start,points=points,reference=latest.close,last_candle_at=latest.timestamp)
+            if recovered:candles=recovered
         if candles:self.candle_store.upsert(symbol,Timeframe.M5,candles,source="IG_REST")
         LOG.info("IG_M5_UTC_GAP_REPAIR | symbol=%s | requested_from=%s | requested_to=%s | "
                  "rows=%s | completed=%s | latest=%s | expected=%s | account_offset_minutes=%s",
