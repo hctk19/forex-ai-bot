@@ -150,7 +150,7 @@ def coverage_payload(profiles, pending, unavailable, now):
             analysis = item['analysis']
             stat['analysed'] += 1
             final = item.get('v3_group_result') or {}
-            side = final.get('side') if final.get('strategy_id','').startswith('family_v2_') else analysis.decision.value
+            side = final.get('side') if final.get('strategy_id','').startswith(('family_v2_','instrument_v1_')) else analysis.decision.value
             stat['directional'] += int(side in {'BUY','SELL'})
             diagnostic = item.get('diagnostic') or {}
             codes = blocker_codes(final.get('blockers') or [diagnostic.get('blocked_at') or 'NO_DIRECTION'])

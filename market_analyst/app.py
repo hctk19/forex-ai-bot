@@ -730,7 +730,7 @@ def _scan_once_impl(
     )
     if not final_ai_enabled and paper_journal is not None:
         try:
-            paper_journal.record_group_scan(profiles,pending_analyses,unavailable_causes,datetime.now(UTC))
+            paper_journal.record_group_scan(profiles,pending_analyses,unavailable_causes,datetime.now(UTC),provider=provider)
         except Exception:
             LOG.exception('V3_MARKET_GROUP_COVERAGE_FAILED')
     _log_signal_funnel(pending_analyses, candidate_blockers, quality_counts)
