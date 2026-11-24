@@ -55,6 +55,19 @@ class MarketRecovery(unittest.TestCase):
         self.assertEqual(self.recover(p),())
         self.assertEqual(self.recover(p),())
         self.assertEqual(p._request.call_count,2)
+    def test_offline_catalog_is_retried_after_next_five_minute_boundary(self):
+        p=self.provider([dict(snapshot=dict(marketStatus="OFFLINE")),dict(markets=[]),
+            dict(snapshot=dict(marketStatus="OFFLINE")),dict(markets=[])])
+        self.recover(p)
+        recover_cached_market(p,"XAU/USD",IGMarket("XAU/USD","Old Gold","GOLD.OLD","XAUUSD"),
+            now=NOW+timedelta(minutes=5),boundary=NOW,start=NOW-timedelta(hours=2),points=24,reference=101)
+        self.assertEqual(p._request.call_count,4)
+    def test_regular_closure_still_avoids_five_minute_catalog_polling(self):
+        p=self.provider([dict(snapshot=dict(marketStatus="EDITS_ONLY"))])
+        self.recover(p)
+        recover_cached_market(p,"XAU/USD",IGMarket("XAU/USD","Old Gold","GOLD.OLD","XAUUSD"),
+            now=NOW+timedelta(minutes=5),boundary=NOW,start=NOW-timedelta(hours=2),points=24,reference=101)
+        self.assertEqual(p._request.call_count,1)
     def test_alternate_cfd_must_not_be_option_ratio_or_other_currency(self):
         items=[candidate(instrumentType="OPT_COMMODITIES"),candidate(instrumentName="Gold Silver Ratio"),
                candidate(instrumentName="Gold EUR"),candidate(marketStatus="CLOSED")]
