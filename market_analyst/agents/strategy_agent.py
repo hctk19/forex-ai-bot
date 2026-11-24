@@ -17,6 +17,36 @@ def evaluate(c):
             return Finding("strategy", False, "TREND_NOT_ALIGNED")
     elif regime not in {"range", "mean_reversion"}:
         return Finding("strategy", False, "UNRECOGNIZED_REGIME")
+    if c.strategy_id.startswith('instrument_v1_'):
+        from ..instrument_profiles import get_profile
+        from datetime import datetime
+        p=get_profile(c.symbol)
+        e=c.strategy_evidence
+        setup=e.get('setup')
+        checks=e.get('checks',{})
+        if (setup not in p.playbooks or c.strategy_id!=p.profile_id+'_'+str(setup)
+                or e.get('profile_fingerprint')!=p.fingerprint
+                or not checks or not all(v is True for v in checks.values())
+                or not e.get('session',{}).get('active')
+                or not positive_finite(c.atr,e.get('minimum_rr'),e.get('net_rr'))
+                or e['minimum_rr']<p.minimum_rr or e['net_rr']<e['minimum_rr']):
+            return Finding('strategy',False,'INSTRUMENT_EVIDENCE_INVALID')
+        try:
+            if datetime.fromisoformat(e['evaluated_at']).utcoffset() is None:raise ValueError()
+        except (TypeError,KeyError,ValueError):
+            return Finding('strategy',False,'INSTRUMENT_EVIDENCE_TIME_INVALID')
+        if setup in {'range_reversal','countertrend_reclaim'}:
+            required=('confirmed_zone','liquidity_sweep','two_closed_reclaims','trigger_structure','reversal_trend_ceiling')
+            if regime!='mean_reversion' or not all(checks.get(k) is True for k in required):
+                return Finding('strategy',False,'RECLAIM_PROOF_INCOMPLETE')
+        if setup=='countertrend_reclaim':
+            required=('opposing_h1_trend','h1_deceleration')
+            opposite='bearish' if c.side=='BUY' else 'bullish'
+            if (c.trend!=opposite or not e.get('countertrend') or
+                    not all(checks.get(k) is True for k in required)):
+                return Finding('strategy',False,'COUNTERTREND_PROOF_INCOMPLETE')
+        return Finding('strategy',True,'INSTRUMENT_MODEL_CONFIRMED',
+                       dict(regime=regime,strategy_id=c.strategy_id,**e))
     if c.strategy_id != 'legacy_v3':
         from ..family_strategies import VERSION, PARAMETERS
         from ..market_groups import group_for

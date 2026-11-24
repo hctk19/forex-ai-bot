@@ -7,6 +7,9 @@ def evaluate(c, *, min_net_rr=1.5, max_risk_fraction=0.005):
         return Finding("risk_manager", False, "POSITION_SIZING_INPUT_UNAVAILABLE")
     if not nonnegative_finite(c.estimated_slippage, c.extra_cost_price_units):
         return Finding("risk_manager", False, "INVALID_COST_INPUT")
+    if c.strategy_id.startswith('instrument_v1_'):
+        from ..instrument_profiles import get_profile
+        min_net_rr=max(min_net_rr,get_profile(c.symbol).minimum_rr)
     # BUY enters at ask, exits at bid; SELL enters at bid, exits at ask.
     # Entry is a reference level, not a guaranteed executable fill.
     executable_entry = max(c.entry, c.ask) if c.side == "BUY" else min(c.entry, c.bid)

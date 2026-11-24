@@ -147,6 +147,8 @@ class PaperJournal:
                 id INTEGER PRIMARY KEY, trade_id INTEGER, at TEXT, event TEXT, detail TEXT)''')
             from ..family_diagnostics import initialize as initialize_family_diagnostics
             initialize_family_diagnostics(db)
+            from ..instrument_journal import initialize as initialize_instruments
+            initialize_instruments(db)
             db.execute('''CREATE TABLE IF NOT EXISTS v3_paper_reviews (
                 id INTEGER PRIMARY KEY, at TEXT, symbol TEXT, decision TEXT, blockers TEXT)''')
 
@@ -203,7 +205,7 @@ class PaperJournal:
                    for record in recent for when in map(timestamp, record)):
                 self.last_admission_reason = 'DIRECTIONAL_COOLDOWN'
                 return False
-            if candidate.strategy_id.startswith('family_v2_'):
+            if candidate.strategy_id.startswith(('family_v2_','instrument_v1_')):
                 losses = db.execute(
                     "SELECT closed_at,net_r,review_json FROM v3_paper_trades WHERE symbol=? AND side=? AND status='CLOSED' ORDER BY closed_at DESC,id DESC LIMIT 2",
                     (candidate.symbol,candidate.side)).fetchall()
@@ -374,6 +376,24 @@ class PaperJournal:
             except Exception:
                 logging.getLogger(__name__).exception('V3_AGENT_LAB_OBSERVATION_FAILED')
 
+    def record_instrument_news(self,context,now):
+        from ..instrument_journal import record_news
+        with closing(sqlite3.connect(self.path)) as db,db:
+            record_news(db,context,now)
+
+    def instrument_portfolio_context(self,symbol):
+        with closing(sqlite3.connect(self.path)) as db:
+            opened=db.execute("SELECT symbol,side FROM v3_paper_trades WHERE status IN ('OPEN','TRACKING')").fetchall()
+        exposure={}
+        for asset,side in opened:
+            if "/" not in asset or asset.startswith(("XAU","XAG")):continue
+            base,quote=asset.split("/");direction=1 if side=="BUY" else -1
+            for currency,bias in ((base,direction),(quote,-direction)):
+                key=currency+("+" if bias>0 else "-")
+                exposure[key]=exposure.get(key,0)+1
+        return dict(open_positions=len(opened),currency_direction_counts=exposure,
+                    maximum_same_currency_direction=2,notional_correlation_verified=False)
+
     def record_quote_evidence(self,evidence,now):
         with closing(sqlite3.connect(self.path)) as db,db:
             db.execute('INSERT INTO v3_quote_evidence(symbol,at,payload) VALUES(?,?,?)',
@@ -431,6 +451,8 @@ class PaperJournal:
         with closing(sqlite3.connect(self.path)) as db, db:
             from ..family_diagnostics import record
             record(db,review,now)
+            from ..instrument_journal import record_review
+            record_review(db,review,now)
             db.execute('INSERT INTO v3_paper_reviews(at,symbol,decision,blockers) VALUES (?,?,?,?)',
                        (now.isoformat(), review['symbol'], review['decision'], ', '.join(review['blockers'])))
             db.execute('DELETE FROM v3_paper_reviews WHERE id NOT IN (SELECT id FROM v3_paper_reviews ORDER BY id DESC LIMIT 500)')
@@ -522,6 +544,8 @@ class PaperJournal:
             from ..exit_trials import report_lines
             from ..paper_costs import costs_report
             validation_lines=report_lines(db)+costs_report(db)
+            from ..instrument_journal import notes_report
+            research_lines=notes_report(db)
         def clean(value):
             return str(value).replace('\r', ' ').replace('\n', ' ')
         def position(row):
@@ -562,6 +586,7 @@ class PaperJournal:
             for round_ in review.get('collaboration', {}).get('rounds', ()):
                 for message in round_.get('messages', ()):
                     lines.append(clean(json.dumps(message, ensure_ascii=True, allow_nan=False)))
+        lines.extend(research_lines)
         lines.extend(team_lines)
         lines.extend(['\nPIYASA GRUPLARI - AYRI PAPER SONUCLARI', json.dumps(self.group_metrics(),allow_nan=False)])
         temporary = None

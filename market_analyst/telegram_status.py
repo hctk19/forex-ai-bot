@@ -12,7 +12,7 @@ from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 LOG=logging.getLogger(__name__)
-COMMANDS={'/nedenyok','/durum','/pozisyonlar','/veri','/ajanlar','/piyasalar','/adaylar','/kayiplar','/deneyler','/hareketler','/basari','/stratejiler','/maliyetler','/cikislar'}
+COMMANDS={'/profiller','/haberler','/ajannotlari','/nedenyok','/durum','/pozisyonlar','/veri','/ajanlar','/piyasalar','/adaylar','/kayiplar','/deneyler','/hareketler','/basari','/stratejiler','/maliyetler','/cikislar'}
 
 def authorized_command(update, chat_id, now):
     message=update.get('message') or {}
@@ -52,7 +52,18 @@ def status_text(path, command, *, now=None):
                     freshness+=' | DIKKAT: GUNCELLIGI DOGRULANMADI'
                 payload=json.loads(scan['payload'])
             lines=[header,freshness]
-            if command=='/durum':
+            if command=='/profiller':
+                from .instrument_journal import profiles_report
+                lines.extend(profiles_report())
+            elif command=='/haberler':
+                from .instrument_news import report
+                from .specialty_feeds import health_report
+                lines.extend(health_report(db))
+                lines.extend(report(db))
+            elif command=='/ajannotlari':
+                from .instrument_journal import notes_report
+                lines.extend(notes_report(db))
+            elif command=='/durum':
                 states=db.execute('SELECT status,count(*) n FROM v3_paper_trades GROUP BY status').fetchall()
                 results=[r[0] for r in db.execute("SELECT net_r FROM v3_paper_trades WHERE status='CLOSED'")]
                 lines.extend(f"{r['status']}: {r['n']}" for r in states)

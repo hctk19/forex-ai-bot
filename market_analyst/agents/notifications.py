@@ -42,4 +42,12 @@ def paper_notification_text(candidate, review, *, trade_id, created_at=None):
         *[f"• {f['agent']}: {f['reason']}" for f in findings],
         "Takip: v3_pozisyon_defteri.txt | Broker emri gönderilmedi.",
     ]
+    if candidate.strategy_id.startswith('instrument_v1_'):
+        e=candidate.strategy_evidence
+        lines.extend([f"Profil: {e.get('profile_id')} | {str(e.get('profile_fingerprint',''))[:12]}",
+            f"H1 gercek trend: {candidate.trend} | ters yon teyit: {bool(e.get('countertrend'))}",
+            f"Haber: {candidate.news_context.get('state')} | kapsam: {candidate.news_context.get('source_coverage',{}).get('available',0)} kaynak"])
+        for item in candidate.news_context.get('articles',[])[:2]:
+            lines.append(f"Haber [{item['role']}]: {item['title']} | {item['url']}")
+        lines.append("Enstruman modeli ileri demo hipotezidir; skor kazanma olasiligi degildir.")
     return "\n".join(lines)

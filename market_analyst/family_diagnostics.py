@@ -12,7 +12,7 @@ def initialize(db):
     db.execute("CREATE INDEX IF NOT EXISTS v3_family_diagnostic_time ON v3_family_diagnostics(at)")
 
 def record(db,review,now):
-    if not str(review.get("strategy_id","")).startswith("family_v"):
+    if not str(review.get("strategy_id","")).startswith(("family_v","instrument_v1_")):
         return
     checks=(review.get("strategy_evidence") or {}).get("checks",{})
     checks={k:v for k,v in checks.items() if isinstance(k,str) and (v is None or type(v) is bool)}

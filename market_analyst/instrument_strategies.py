@@ -1,0 +1,205 @@
+"""Instrument-specific closed-candle planner. Every result is a PAPER hypothesis."""
+from datetime import UTC,timedelta
+from math import isfinite
+from zoneinfo import ZoneInfo
+from .family_strategies import (_validated,atr,ema,efficiency,trend,
+    opposing_targets,opening_range,weekly_pause,INDEX_CLOCKS)
+from .instrument_profiles import get_profile,VERSION
+from .market_groups import group_policy
+
+SESSION_CLOCKS={
+ "Tokyo":("Asia/Tokyo",9*60,16*60),
+ "Sydney":("Australia/Sydney",8*60,17*60),
+ "London":("Europe/London",8*60,16*60+30),
+ "New York":("America/New_York",8*60,16*60),
+}
+def session_evidence(profile,now):
+    if profile.group=="indices":
+        zone,h,m=INDEX_CLOCKS[profile.symbol]
+        local=now.astimezone(ZoneInfo(zone));minute=local.hour*60+local.minute
+        close={"NAS100":960,"SPX500":960,"US30":960,"GER40":1050,"FRA40":1050,
+               "EU50":1050,"UK100":990,"JPN225":930,"HK50":960,"AUS200":960}[profile.symbol]
+        lunch=(profile.symbol=="JPN225" and 690<=minute<750 or
+               profile.symbol=="HK50" and 720<=minute<780)
+        active=local.weekday()<5 and h*60+m+30<=minute<close and not lunch
+        return dict(active=active,sessions=[zone] if active else [],local_clock=local.isoformat())
+    active=[]
+    for name in profile.sessions:
+        zone,start,end=SESSION_CLOCKS[name]
+        local=now.astimezone(ZoneInfo(zone));minute=local.hour*60+local.minute
+        if local.weekday()<5 and start<=minute<end:
+            active.append(name)
+    ny=now.astimezone(ZoneInfo("America/New_York"))
+    rollover=16*60+45<=ny.hour*60+ny.minute<17*60+15
+    return dict(active=bool(active) and not rollover,sessions=active,rollover=rollover)
+
+def _failure(p,reason,evidence):
+    return dict(symbol=p.symbol,group=p.group,strategy_id=p.profile_id,
+                accepted=False,side="WAIT",reason=reason,evidence=evidence)
+
+def _zone(histories,side,entry,vol):
+    levels=[]
+    from .models import Timeframe
+    for tf in (Timeframe.M15,Timeframe.H1):
+        bars=histories[tf][-64:]
+        for i in range(2,len(bars)-2):
+            window=bars[i-2:i+3]
+            level=bars[i].low if side==1 else bars[i].high
+            if level==(min(b.low for b in window) if side==1 else max(b.high for b in window)):
+                if 0<=side*(entry-level)<=1.5*vol:
+                    levels.append(level)
+    return max(levels) if side==1 and levels else min(levels) if levels else None
+
+def _decelerating(h1):
+    changes=[abs(b.close-a.close) for a,b in zip(h1[-8:-1],h1[-7:])]
+    before=sum(changes[:4])/4
+    recent=sum(changes[-3:])/3
+    return before>0 and recent<=.8*before
+
+def _pattern(name,p,histories,side,vol,now):
+    from .models import Timeframe
+    m5,m15,h1=(histories[tf] for tf in (Timeframe.M5,Timeframe.M15,Timeframe.H1))
+    last,previous=m5[-1],m5[-2]
+    hdir,mdir=trend(h1),trend(m15)
+    eff=efficiency(h1)
+    common=dict(candle_direction=side*(last.close-last.open)>0,
+                candle_body=abs(last.close-last.open)/(last.high-last.low or 1)>=p.minimum_body)
+    info=dict(model=name,side="BUY" if side==1 else "SELL",checks=common)
+    if name=="trend_pullback":
+        fast=ema([b.close for b in m5[:-1]],8)
+        touched=False;opposite=False
+        for i in range(max(1,len(m5)-1-p.pullback_lookback),len(m5)-1):
+            level=ema([b.close for b in m5[:i+1]],8)
+            touched|=m5[i].low<=level+.2*vol and m5[i].high>=level-.2*vol
+            opposite|=side*(m5[i].close-m5[i].open)<0
+        recovered=side*(last.close-fast)>.05*vol
+        advance=side*(last.close-previous.close)>0
+        structure=(last.low>=previous.low if side==1 else last.high<=previous.high)
+        m15_recovered=mdir==side or (mdir==0 and side*(m15[-1].close-ema([b.close for b in m15],8))>0)
+        common.update(h1_direction=hdir==side,mtf_alignment=m15_recovered,
+            h1_efficiency=eff>=p.minimum_efficiency,pullback_touch=touched,
+            pullback_opposite_candle=opposite,ema_reclaim=recovered,
+            trigger_structure=advance and (side*(last.close-(previous.high if side==1 else previous.low))>0 or structure))
+        info.update(pullback_ema=fast,pullback_lookback=p.pullback_lookback)
+    elif name in ("break_retest","opening_range"):
+        if name=="opening_range":
+            opening=opening_range(p.symbol,m5,now)
+            if opening is None:
+                common["opening_range_data"]=False
+                return info
+            level=opening["high"] if side==1 else opening["low"]
+            info["opening_range"]=opening
+        else:
+            old=m5[-p.breakout_lookback-3:-3]
+            level=max(b.high for b in old) if side==1 else min(b.low for b in old)
+        broke=m5[-3]
+        retest=(previous.low<=level+.2*vol and previous.low>=level-.6*vol if side==1 else
+                previous.high>=level-.2*vol and previous.high<=level+.6*vol)
+        common.update(h1_direction=hdir==side,mtf_alignment=mdir==side,
+            h1_efficiency=eff>=p.minimum_efficiency,
+            breakout_close=side*(broke.close-level)>0,retest=retest,
+            hold_level=side*(previous.close-level)>0,
+            trigger_structure=side*(last.close-(previous.high if side==1 else previous.low))>0)
+        info["breakout_level"]=level
+    else:
+        zone=_zone(histories,side,last.close,vol)
+        swept=(min(b.low for b in m5[-5:-2])<zone-.05*vol if side==1 and zone is not None else
+               max(b.high for b in m5[-5:-2])>zone+.05*vol if zone is not None else False)
+        reclaimed=(zone is not None and side*(previous.close-zone)>0 and side*(last.close-zone)>0)
+        trigger=side*(last.close-(previous.high if side==1 else previous.low))>0
+        common.update(confirmed_zone=zone is not None,liquidity_sweep=swept,
+            two_closed_reclaims=reclaimed,trigger_structure=trigger,
+            reversal_trend_ceiling=eff<=p.maximum_reversal_efficiency)
+        info.update(zone=zone,zone_source="CONFIRMED_M15_H1_PIVOT",two_closed_reclaims=reclaimed,
+                    liquidity_sweep=swept,trigger_structure=trigger)
+        if name=="countertrend_reclaim":
+            slow=_decelerating(h1)
+            common.update(opposing_h1_trend=hdir==-side,h1_deceleration=slow)
+            info.update(countertrend=True,h1_deceleration=slow,actual_h1_trend=hdir)
+        else:
+            common["range_regime"]=eff<.25
+            common["range_trend_not_opposing"]=hdir in (0,side)
+            bounds=m15[-32:-1]
+            lo,hi=min(b.low for b in bounds),max(b.high for b in bounds)
+            position=(last.close-lo)/(hi-lo) if hi>lo else .5
+            common["range_edge"]=position<=.3 if side==1 else position>=.7
+            info.update(range_position=position,range_low=lo,range_high=hi)
+    return info
+
+def propose(snapshot,*,now):
+    from .models import Timeframe
+    symbol=getattr(snapshot,"symbol",None)
+    try:p=get_profile(symbol)
+    except KeyError:
+        return dict(symbol=symbol,group="unknown",strategy_id=VERSION,accepted=False,
+                    side="WAIT",reason="INSTRUMENT_PROFILE_MISSING",evidence={})
+    histories,error=_validated(snapshot,now)
+    evidence=dict(profile_id=p.profile_id,profile_fingerprint=p.fingerprint,
+        evaluated_at=now.isoformat(),profile_version=VERSION,setup="INSTRUMENT_MODELS",news_topics=list(p.news_topics),
+        profile_rationale=p.rationale,profitability_verified=False,costs_verified=False)
+    if error:return _failure(p,error,evidence)
+    if weekly_pause(now):return _failure(p,"STRATEGY_MARKET_WEEKEND",evidence)
+    session=session_evidence(p,now)
+    evidence["session"]=session
+    if not session["active"]:return _failure(p,"INSTRUMENT_INACTIVE_SESSION",evidence)
+    m5,m15,h1=(histories[tf] for tf in (Timeframe.M5,Timeframe.M15,Timeframe.H1))
+    vol=atr(m5);last=m5[-1]
+    if not isfinite(vol) or vol<=0:return _failure(p,"STRATEGY_ZERO_VOLATILITY",evidence)
+    bar_size=(last.high-last.low)/vol
+    extension=abs(last.close-m5[-2].close)/vol
+    base_checks=dict(bar_size=bar_size<=p.maximum_bar_atr,
+                     extension=extension<=p.maximum_extension_atr)
+    evidence.update(atr=vol,checks=base_checks,h1_efficiency=efficiency(h1),
+        h1_trend=trend(h1),m15_trend=trend(m15),reference_candle_at=last.timestamp.isoformat(),
+        body_ratio=abs(last.close-last.open)/(last.high-last.low or 1),
+        extension_atr=extension)
+    if not all(base_checks.values()):return _failure(p,"STRATEGY_EXPANSION_OR_CHASE",evidence)
+    attempts=[];closest=None
+    for model in p.playbooks:
+        for side in (1,-1):
+            pattern=_pattern(model,p,histories,side,vol,now)
+            passed=all(pattern["checks"].values())
+            failed=[k for k,v in pattern["checks"].items() if not v]
+            attempts.append(dict(model=model,side=pattern["side"],passed=passed,failed=failed,checks=dict(pattern["checks"])))
+            if closest is None or len(failed)<len(closest["failed"]):
+                closest=dict(pattern,failed=failed)
+            if not passed:continue
+            structural=(min(b.low for b in m5[-5:])-p.stop_buffer*vol if side==1 else
+                        max(b.high for b in m5[-5:])+p.stop_buffer*vol)
+            distance=max(abs(last.close-structural),p.stop_floor*vol)
+            if distance>p.stop_ceiling*vol:
+                attempts[-1].update(passed=False,failed=["stop_ceiling"])
+                attempts[-1]["checks"]["stop_ceiling"]=False
+                continue
+            stop=last.close-side*distance
+            targets=opposing_targets(histories,side,last.close)
+            if stop<=0 or not targets:
+                attempts[-1].update(passed=False,failed=["target_structure"])
+                attempts[-1]["checks"]["target_structure"]=False
+                continue
+            executable=last.close+side*.02*vol
+            risk=abs(executable-stop)+.02*vol
+            reward=side*(targets[0]-executable)-.02*vol
+            rr=reward/risk
+            minimum=max(p.minimum_rr,group_policy(symbol)["minimum_rr"])
+            if rr<minimum:
+                attempts[-1].update(passed=False,failed=["net_rr"])
+                attempts[-1]["checks"]["net_rr"]=False
+                continue
+            ev=dict(evidence)
+            ev.update(pattern)
+            ev.update(setup=model,checks=dict(base_checks,**pattern["checks"]),
+                attempts=attempts,net_rr=rr,minimum_rr=minimum,stop_atr=distance/vol,
+                target_source="NEAREST_CONFIRMED_M15_H1_PIVOT_OR_EXTREME",
+                countertrend=model=="countertrend_reclaim")
+            score=min(85,66+int(evidence["body_ratio"]*10)+int(efficiency(h1)*8))
+            mean_reversion=model in ("range_reversal","countertrend_reclaim")
+            return dict(symbol=symbol,group=p.group,strategy_id=p.profile_id+"_"+model,
+                accepted=True,side=pattern["side"],reason=model,entry=last.close,stop=stop,
+                target=targets[0],target2=targets[1] if len(targets)>1 else None,
+                atr=vol,confidence=score,regime="mean_reversion" if mean_reversion else "strong_trend",
+                trend="bullish" if trend(h1)==1 else "bearish" if trend(h1)==-1 else "neutral",evidence=ev)
+    best=min(attempts,key=lambda a:len(a["failed"])) if attempts else None
+    evidence.update(attempts=attempts,closest_model=best["model"] if best else None,
+                    checks=dict(base_checks,**(best["checks"] if best else {})))
+    return _failure(p,"INSTRUMENT_SETUPS_NOT_CONFIRMED",evidence)
