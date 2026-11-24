@@ -412,8 +412,17 @@ class AnalysisMemory:
             ).fetchall()
             if not rows:
                 return None
+            def delivered_signal(row):
+                if int(row[2])>0:
+                    return True
+                try:
+                    payload=json.loads(row[3])
+                    pipeline=payload.get("pipeline",{})
+                    return int(pipeline.get("paper_telegram_sent",0))>0
+                except (TypeError,ValueError,AttributeError):
+                    return False
             last_real_signal = next(
-                (row for row in reversed(rows) if int(row[2]) > 0), None,
+                (row for row in reversed(rows) if delivered_signal(row)), None,
             )
             if last_real_signal is not None:
                 # The next no-signal period starts after this scan. Moving the

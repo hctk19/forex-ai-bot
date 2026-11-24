@@ -145,6 +145,8 @@ class PaperJournal:
             db.execute("CREATE UNIQUE INDEX IF NOT EXISTS v3_one_open_symbol ON v3_paper_trades(symbol) WHERE status='OPEN'")
             db.execute('''CREATE TABLE IF NOT EXISTS v3_paper_events (
                 id INTEGER PRIMARY KEY, trade_id INTEGER, at TEXT, event TEXT, detail TEXT)''')
+            from ..family_diagnostics import initialize as initialize_family_diagnostics
+            initialize_family_diagnostics(db)
             db.execute('''CREATE TABLE IF NOT EXISTS v3_paper_reviews (
                 id INTEGER PRIMARY KEY, at TEXT, symbol TEXT, decision TEXT, blockers TEXT)''')
 
@@ -403,6 +405,8 @@ class PaperJournal:
             for symbol,q in latest.items():
                 if q.get('reason')=='QUOTE_PRICE_FAMILY_MISMATCH':
                     log.info('V3_QUOTE_MISMATCH | symbol=%s | %s',symbol,json.dumps(q,allow_nan=False))
+            from ..family_diagnostics import summary as family_summary
+            log.info('V3_FAMILY_FUNNEL | %s',json.dumps(family_summary(db,datetime.now(UTC)),allow_nan=False))
             log.info('V3_MATCHED_EXIT_TRIALS | %s',json.dumps(trials,allow_nan=False))
             log.info('V3_OUTCOME_COUNTS | %s',json.dumps(stats,allow_nan=False))
             rows=db.execute("SELECT * FROM v3_paper_trades WHERE status='CLOSED' AND net_r<0 ORDER BY id DESC LIMIT 6").fetchall()
@@ -425,6 +429,8 @@ class PaperJournal:
 
     def record_review(self, review, now):
         with closing(sqlite3.connect(self.path)) as db, db:
+            from ..family_diagnostics import record
+            record(db,review,now)
             db.execute('INSERT INTO v3_paper_reviews(at,symbol,decision,blockers) VALUES (?,?,?,?)',
                        (now.isoformat(), review['symbol'], review['decision'], ', '.join(review['blockers'])))
             db.execute('DELETE FROM v3_paper_reviews WHERE id NOT IN (SELECT id FROM v3_paper_reviews ORDER BY id DESC LIMIT 500)')
