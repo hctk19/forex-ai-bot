@@ -169,6 +169,7 @@ class IGMarketDataProvider:
         self._lightstreamer_endpoint = ""
         self._account_id = ""
         self._account_type = "UNKNOWN"
+        self._history_offset_minutes = None
         self._authenticated = False
         self._auth_cooldown_until = 0.0
         self._auth_cooldown_last_log = 0.0
@@ -358,6 +359,13 @@ class IGMarketDataProvider:
             accounts=session_payload.get("accounts") or ()
             self._account_type=next((str(a.get("accountType") or "UNKNOWN").upper()
                 for a in accounts if isinstance(a,Mapping) and a.get("accountId")==self._account_id),"UNKNOWN")
+            offset=_number(session_payload.get("timezoneOffset"))
+            if isinstance(session_payload.get("timezoneOffset"),bool):offset=None
+            if offset is not None and -14<=offset<=14 and (offset*60)%15==0:
+                self._history_offset_minutes=int(offset*60)
+                LOG.info("IG_ACCOUNT_TIMEZONE | offset_minutes=%s | source=SESSION_METADATA",
+                         self._history_offset_minutes)
+            else:self._history_offset_minutes=None
             LOG.info("IG_ACCOUNT_PRODUCT | account_type=%s | environment=%s",self._account_type,self.environment)
             LOG.info(
                 "IG_AUTH_HTTP | status=%s | success=%s",
@@ -572,6 +580,7 @@ class IGMarketDataProvider:
             raise
         delta = tuple(_parse_prices(
             payload.get("prices", ()), seconds, datetime.now(UTC),
+            local_offset_minutes=self._history_offset_minutes,
         )[-limit:])
         if not delta and timeframe in {Timeframe.M5,Timeframe.M15}:
             delta=self._recover_empty_intraday(market,timeframe,seconds,source_limit,payload)
@@ -621,9 +630,11 @@ class IGMarketDataProvider:
         market=self.discover_market(symbol)
         if market is None:return ()
         start=boundary-timedelta(minutes=5*(points-1))
+        offset=getattr(self,"_history_offset_minutes",None)
+        request_shift=timedelta(minutes=offset if offset is not None else 0)
         params=dict(resolution="MINUTE_5",pageSize=points,pageNumber=1,
-                    **{"from":start.strftime("%Y-%m-%dT%H:%M:%S"),
-                       "to":now.strftime("%Y-%m-%dT%H:%M:%S")})
+                    **{"from":(start+request_shift).strftime("%Y-%m-%dT%H:%M:%S"),
+                       "to":(now+request_shift).strftime("%Y-%m-%dT%H:%M:%S")})
         path="/prices/"+quote(market.ig_epic,safe="")+"?"+urlencode(params)
         self._metrics["historical_requests"]+=1
         self._metrics["historical_points_requested"]+=points
@@ -641,9 +652,9 @@ class IGMarketDataProvider:
         candles=_parse_prices(utc_rows,300,now)
         if candles:self.candle_store.upsert(symbol,Timeframe.M5,candles,source="IG_REST")
         LOG.info("IG_M5_UTC_GAP_REPAIR | symbol=%s | requested_from=%s | requested_to=%s | "
-                 "rows=%s | completed=%s | latest=%s | expected=%s",
+                 "rows=%s | completed=%s | latest=%s | expected=%s | account_offset_minutes=%s",
                  symbol,params["from"],params["to"],len(utc_rows),len(candles),
-                 candles[-1].timestamp.isoformat() if candles else "missing",boundary.isoformat())
+                 candles[-1].timestamp.isoformat() if candles else "missing",boundary.isoformat(),offset)
         return self.candle_store.completed_candles(symbol,Timeframe.M5,limit,sources=IG_CANONICAL_SOURCES)
 
     def _recover_empty_intraday(self,market,timeframe,seconds,source_limit,payload):
@@ -740,7 +751,8 @@ class IGMarketDataProvider:
                 self._open_historical_circuit()
             self._log_price_error(symbol, market, timeframe, resolution, exc)
             return canonical
-        repaired = _parse_prices(payload.get("prices", ()), seconds, now)
+        repaired = _parse_prices(payload.get("prices", ()), seconds, now,
+                                 local_offset_minutes=self._history_offset_minutes)
         if repaired:
             self.candle_store.upsert(symbol, timeframe, repaired, source="IG_REST")
             self._recover_historical_circuit()
@@ -1345,14 +1357,23 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
-def _parse_prices(prices: object, duration_seconds: int, now: datetime) -> tuple[Candle, ...]:
+def _parse_prices(prices: object, duration_seconds: int, now: datetime, *,
+                  local_offset_minutes: int | None = 0) -> tuple[Candle, ...]:
     if not isinstance(prices, Sequence) or isinstance(prices, (str, bytes)):
         return ()
     parsed: list[Candle] = []
     for item in prices:
         if not isinstance(item, Mapping):
             continue
-        timestamp = _parse_timestamp(item.get("snapshotTimeUTC") or item.get("snapshotTime"))
+        if item.get("snapshotTimeUTC"):
+            timestamp=_parse_timestamp(item["snapshotTimeUTC"])
+        else:
+            if local_offset_minutes is None:continue
+            raw=str(item.get("snapshotTime") or "")
+            timestamp=_parse_timestamp(raw)
+            explicit_zone=raw.endswith("Z") or (len(raw)>=6 and raw[-6] in "+-" and raw[-3]==":")
+            if timestamp is not None and not explicit_zone:
+                timestamp-=timedelta(minutes=local_offset_minutes)
         if timestamp is None or timestamp + timedelta(seconds=duration_seconds) > now:
             continue
         values = [_price(item.get(key)) for key in ("openPrice", "highPrice", "lowPrice", "closePrice")]
