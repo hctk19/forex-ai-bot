@@ -35,3 +35,12 @@ lost status, stale candles, closed-market/initial-warmup behavior, cooldowns,
 discarded partial windows, same-session SDK refresh and its maintenance hook.
 Run the complete repository suite before deploying, then verify real closed
 M5 availability in Render logs. Passing tests cannot guarantee provider uptime.
+
+## Live integration follow-up
+The commodity M5 router previously skipped all historical REST for a real
+persistent store, so the UTC recovery capability must be called explicitly
+after a stale/no-valid persistent candidate and before Yahoo. It now requests
+one bounded explicit UTC from/to window per symbol/M5 boundary, sizes it to
+the actual gap (6-60 points), respects allowance circuits, re-reads canonical
+history, and applies the unchanged freshness/continuity/price-family checks.
+Fresh persisted history still makes zero historical HTTP requests.

@@ -152,5 +152,50 @@ class SDKRecovery(unittest.TestCase):
         connection.wait(stop)
         callback.assert_called_once()
 
+class RoutedGapRecovery(unittest.TestCase):
+    setUp=RestRecovery.setUp
+    def test_explicit_gap_window_is_utc_bounded_and_deduplicated(self):
+        self.p._request=Mock(return_value=dict(prices=[row(NOW-timedelta(minutes=5)),row(NOW)]))
+        with patch("market_analyst.ig_provider.datetime",Mock(wraps=datetime,now=Mock(return_value=NOW))):
+            first=self.p.repair_intraday_gap("XAU/USD",32)
+            second=self.p.repair_intraday_gap("XAU/USD",32)
+        self.assertEqual(first,second)
+        self.assertEqual(first[-1].timestamp,NOW-timedelta(minutes=5))
+        self.assertEqual(self.p._request.call_count,1)
+        self.assertIn("from=",self.p._request.call_args.args[1])
+        self.assertIn("to=",self.p._request.call_args.args[1])
+        self.assertEqual(self.p._request.call_args.kwargs["version"],"3")
+    def test_empty_gap_read_preserves_unknown_instead_of_relabeling_old_data(self):
+        self.p._request=Mock(return_value=dict(prices=[]))
+        with patch("market_analyst.ig_provider.datetime",Mock(wraps=datetime,now=Mock(return_value=NOW))):
+            got=self.p.repair_intraday_gap("XAU/USD",32)
+        self.assertEqual(got,())
+    def test_router_calls_utc_repair_before_yahoo_when_persistent_tail_is_stale(self):
+        from market_analyst.provider_router import HybridMarketDataProvider
+        history=tuple(Candle(NOW-timedelta(minutes=5*i),100,104,99,102) for i in reversed(range(10,42)))
+        self.p.candle_store.upsert("XAU/USD",Timeframe.M5,history,source="IG_REST")
+        self.p._request=Mock(return_value=dict(prices=[row(NOW-timedelta(minutes=5*i)) for i in reversed(range(1,11))]))
+        yahoo=NS(get_completed_candles=Mock(side_effect=AssertionError("fresh broker data must precede Yahoo")))
+        router=HybridMarketDataProvider(twelve_data=NS(),yfinance=yahoo,ig=self.p)
+        router.commodity_twelvedata_enabled=False
+        clock=Mock(wraps=datetime,now=Mock(return_value=NOW))
+        with patch("market_analyst.ig_provider.datetime",clock),patch("market_analyst.market_data.datetime",clock):
+            got=router.get_completed_candles("XAU/USD",Timeframe.M5,32)
+        self.assertEqual(got[-1].timestamp,NOW-timedelta(minutes=5))
+        self.assertEqual(len(got),32)
+        yahoo.get_completed_candles.assert_not_called()
+    def test_router_keeps_zero_http_when_persistent_history_is_fresh(self):
+        from market_analyst.provider_router import HybridMarketDataProvider
+        history=tuple(Candle(NOW-timedelta(minutes=5*i),100,104,99,102) for i in reversed(range(1,33)))
+        self.p.candle_store.upsert("XAU/USD",Timeframe.M5,history,source="IG_REST")
+        self.p._request=Mock(side_effect=AssertionError("must not poll when current"))
+        router=HybridMarketDataProvider(twelve_data=NS(),yfinance=NS(),ig=self.p)
+        router.commodity_twelvedata_enabled=False
+        clock=Mock(wraps=datetime,now=Mock(return_value=NOW))
+        with patch("market_analyst.ig_provider.datetime",clock),patch("market_analyst.market_data.datetime",clock):
+            got=router.get_completed_candles("XAU/USD",Timeframe.M5,32)
+        self.assertEqual(len(got),32);self.p._request.assert_not_called()
+
 if __name__=="__main__":unittest.main()
+
 

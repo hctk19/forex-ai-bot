@@ -513,6 +513,22 @@ class HybridMarketDataProvider:
                     received_points=received, persisted=persisted_count,
                     provider_reason=provider_reason,
                 )
+            # A stale durable M5 is not the end of the IG route. Repair with
+            # one bounded, explicit UTC window before switching price families.
+            repair=getattr(type(self.ig),"repair_intraday_gap",None)
+            if callable(repair):
+                try:
+                    repaired=tuple(self.ig.repair_intraday_gap(symbol,target))
+                    accepted,repair_reason=self._valid_commodity_history(
+                        symbol,timeframe,repaired,target,**kwargs)
+                    if accepted:
+                        return self._accept_commodity_series(
+                            symbol,timeframe,limit,repaired,self.ig,kwargs,
+                            requested_points=60,received_points=len(repaired),persisted=0,
+                            provider_reason="IG_UTC_M5_GAP_REPAIRED")
+                    ig_reason=repair_reason
+                except (MarketDataUnavailable,TypeError) as exc:
+                    ig_reason=_ig_failure_reason(exc)
             # Lightweight injected adapters used by integrations before the
             # persistent store interface gained alias parameters retain their
             # existing canonical method. Runtime CommodityCandleStore never
