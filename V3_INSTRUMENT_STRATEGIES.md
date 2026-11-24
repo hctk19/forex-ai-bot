@@ -93,7 +93,7 @@ existing group caps and final-AI-disabled setting remain required. No broker
 account access or credentials are added. Rollback does not remove open positions.
 
 ## Validation
-34 new offline tests cover all 48 profiles, symmetric continuation, proven
+35 new offline tests cover all 48 profiles, symmetric continuation, proven
 countertrend buy versus a fast decline/first-reclaim rejection, stale/future
 data, closer targets, sessions/DST/lunch, news scope and direction neutrality,
 source deadlines/digests, shocks, RSS HTML rejection, 429/restart caching,

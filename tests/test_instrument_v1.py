@@ -383,5 +383,27 @@ class AdditionalAgentProof(unittest.TestCase):
         self.assertNotIn("V3_INSTRUMENT_STRATEGIES_ENABLED",
                          "\n".join(ast.unparse(n) for n in module.body if n is not guard))
 
+class ProductionWiring(unittest.TestCase):
+    def test_instrument_flag_routes_legacy_wait_without_family_flag(self):
+        import importlib.util
+        if importlib.util.find_spec("requests") is None:
+            self.skipTest("Full application dependencies are installed in complete CI regression")
+        from types import SimpleNamespace as NS
+        from market_analyst import app
+        from market_analyst.models import Decision,SetupQuality
+        with tempfile.TemporaryDirectory() as tmp:
+            j=PaperJournal(Path(tmp)/"main.db",team_lab=False)
+            analysis=NS(asset="EUR/USD",decision=Decision.WAIT,setup_quality=SetupQuality.B,confidence=0)
+            item=dict(analysis=analysis,snapshot=plan_data(),profile=PROFILES["EUR/USD"])
+            with patch.dict(os.environ,{"V3_INSTRUMENT_STRATEGIES_ENABLED":"true",
+                "V3_FAMILY_STRATEGIES_ENABLED":"false","V3_REFERENCE_DEMO_ENABLED":"true",
+                "V2_TELEGRAM_ENABLED":"false"}),patch.object(app,"datetime",Mock(now=Mock(return_value=NOW))):
+                result=app._paper_only_finalization([item],{"WAIT":0},{"B":0},journal=j,
+                    calendar_batch=calendar(),news_sources_verified=True,
+                    instrument_news={"EUR/USD":clear()})
+            self.assertEqual(result["paper_opened"],1,item)
+            self.assertTrue(item["v3_group_result"]["strategy_id"].startswith("instrument_v1_"))
+
 if __name__=="__main__":unittest.main()
+
 
