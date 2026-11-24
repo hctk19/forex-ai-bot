@@ -113,10 +113,22 @@ def report(db):
     try:rows=db.execute("SELECT at,payload FROM v3_instrument_news ORDER BY at DESC LIMIT 48").fetchall()
     except Exception:return ["Enstruman haber kaydi henuz yok."]
     lines=["ENSTRUMANA OZEL HABER / KAYNAK KAPSAMI"]
+    if rows:lines.append("Son kayit UTC: "+str(rows[0][0]))
+    headlines={};references=[]
     for at,raw in rows:
-        row=json.loads(raw);coverage=row["source_coverage"]
-        lines.append(f"{row['symbol']}: {row['state']} | ilgili={row['evaluated_count']} | kaynak={coverage['available']}/{coverage['relevant']} | UTC={at}")
-        for item in row["articles"][:1]:
-            lines.append(f"  {item['role']}: {item['title']} | {item['source']} | {item['url']}")
+        row=json.loads(raw);coverage=row["source_coverage"];refs=[]
+        for item in row["articles"][:2]:
+            key=item["id"]
+            if key not in headlines and len(headlines)<8:
+                headlines[key]=len(headlines)+1
+                references.append(item)
+            if key in headlines:refs.append(str(headlines[key]))
+        missing=",".join(coverage.get("missing_currency_sources",[])) or "-"
+        lines.append(f"{row['symbol']}: {row['state']} | haber={row['evaluated_count']} | kaynak={coverage['available']}/{coverage['relevant']} | eksik={missing} | ref={','.join(refs) or '-'}")
+    lines.append("SECILEN BENZERSIZ BASLIKLAR (en fazla 8; tum kanit SQLite kaydindadir)")
+    for item in references:
+        url=item["url"]
+        link=url if len(url)<=512 else "Uzun kaynak URL'si kalici haber kaydindadir."
+        lines.append(f"[{headlines[item['id']]}] {item['title'][:120]} | {item['source'][:60]} | {link}")
     lines.append("Basliklar otomatik fiyat yonu ya da alim/satim yetkisi degildir.")
     return lines
