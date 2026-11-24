@@ -171,6 +171,8 @@ def propose(snapshot, *, now):
                     atr=volatility, body_ratio=body, extension_atr=extension,
                     h1_efficiency=efficiency(h1), h1_trend=trend(h1), m15_trend=trend(m15),
                     costs_verified=False)
+    evidence['checks']=dict(bar_size=span/volatility <= p.maximum_bar_atr,
+                            extension=extension <= p.maximum_extension_atr)
     if span/volatility > p.maximum_bar_atr or extension > p.maximum_extension_atr:
         return _failure(symbol, group, 'STRATEGY_EXPANSION_OR_CHASE', evidence)
     side = trend(h1)
@@ -184,6 +186,8 @@ def propose(snapshot, *, now):
         trigger = last.close > previous.high if side == 1 else last.close < previous.low
         accepted = aligned and efficiency(h1) >= .25 and touched and trigger
         evidence.update(pullback_ema=level, pullback_touched=touched)
+        evidence['checks'].update(h1_direction=side!=0,mtf_alignment=aligned,
+            h1_efficiency=efficiency(h1)>=.25,pullback_touch=touched,trigger_break=trigger)
     elif group == 'metals':
         high = max(b.high for b in m5[-9:-1])
         low = min(b.low for b in m5[-9:-1])
@@ -206,21 +210,37 @@ def propose(snapshot, *, now):
                   and side*(last.close-breakout_level)>0)
         accepted = side != 0 and (range_mode and sweep or aligned and (sweep or retest))
         evidence.update(swept_high=high, swept_low=low, sweep=sweep, retest=retest, range_mode=range_mode)
+        evidence['checks'].update(direction=side!=0,
+            regime_confirmation=(range_mode and sweep or aligned and (sweep or retest)))
     elif group == 'energy':
         old = m5[-14:-2]
         level = max(b.high for b in old) if side == 1 else min(b.low for b in old)
         retest = last.low <= level+.15*volatility if side == 1 else last.high >= level-.15*volatility
         accepted = aligned and efficiency(h1)>=.3 and side*(previous.close-level)>0 and retest and side*(last.close-level)>0
         evidence.update(breakout_level=level, retest=retest)
+        evidence['checks'].update(h1_direction=side!=0,mtf_alignment=aligned,
+            h1_efficiency=efficiency(h1)>=.3,breakout_close=side*(previous.close-level)>0,
+            retest=retest,hold_level=side*(last.close-level)>0)
     else:
         opening = opening_range(symbol, m5, utc)
+        zone,hour,minute=INDEX_CLOCKS[symbol]
+        local=utc.astimezone(ZoneInfo(zone))
+        start=local.replace(hour=hour,minute=minute,second=0,microsecond=0).astimezone(UTC)
+        in_window=local.weekday()<5 and 1800 <= (utc-start).total_seconds() <= 12600
+        evidence['checks'].update(index_session_window=in_window,
+            opening_range_data=opening is not None if in_window else None)
         if opening is None:
             return _failure(symbol, group, 'STRATEGY_OPENING_RANGE_UNAVAILABLE', evidence)
         level = opening['high'] if side == 1 else opening['low']
         retest = last.low <= level+.15*volatility if side == 1 else last.high >= level-.15*volatility
         accepted = aligned and side*(previous.close-level)>0 and retest and side*(last.close-level)>0
         evidence.update(opening_range=opening, retest=retest)
+        evidence['checks'].update(h1_direction=side!=0,mtf_alignment=aligned,
+            breakout_close=side*(previous.close-level)>0,retest=retest,
+            hold_level=side*(last.close-level)>0)
     evidence['setup'] = setup
+    evidence['checks'].update(candle_direction=side*(last.close-last.open)>0,
+                             candle_body=body>=.45)
     if not accepted or side*(last.close-last.open)<=0 or body<.45:
         return _failure(symbol, group, 'STRATEGY_SETUP_NOT_CONFIRMED', evidence)
     entry = last.close

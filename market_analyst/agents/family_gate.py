@@ -28,6 +28,10 @@ def finalize_snapshot(snapshot, *, now, journal, calendar_batch=None,
             journal.record_review(result, now)
         LOG.info('V3_FAMILY_DECISION | symbol=%s | strategy=%s | result=WAIT | reason=%s',
                  result['symbol'], result['strategy_id'], reason)
+        checks=proposal['evidence'].get('checks',{})
+        LOG.info('V3_FAMILY_CHECKS | symbol=%s | failed=%s | checks=%s',
+                 proposal['symbol'],','.join(k for k,v in checks.items() if v is False),
+                 json.dumps(checks,allow_nan=False))
         return result
     if os.getenv('V3_REFERENCE_DEMO_ENABLED', 'false').lower() != 'true':
         return wait('FAMILY_REFERENCE_DEMO_REQUIRED')

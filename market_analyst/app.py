@@ -2368,7 +2368,8 @@ def _render_no_signal_report(summary: dict[str, object]) -> str:
         f"Dönem: {started:%d.%m %H:%M} – {ended:%d.%m %H:%M}",
         f"Tarama: {summary.get('scan_count', 0)} kez × {summary.get('assets', 0)} enstrüman "
         f"= {summary.get('instrument_evaluations', 0)} değerlendirme",
-        "Gönderilen gerçek BUY/SELL: 0",
+        (f"PAPER açılan: {int(pipeline.get('paper_opened',0))} | Telegram PAPER gönderimi: {int(pipeline.get('paper_telegram_sent',0))}"
+         if 'paper_opened' in pipeline else "Gönderilen gerçek BUY/SELL: 0"),
         "",
         "NEDEN SİNYAL YOK?",
     ]
@@ -2438,6 +2439,10 @@ def _render_no_signal_report(summary: dict[str, object]) -> str:
         "SONUÇ",
         "Bot kota doldurmak için rastgele işlem üretmedi. Bir sonraki sinyal ancak bütün zorunlu teknik, RR, AI/web ve yürütme kontrolleri birlikte geçerse gönderilecek.",
     ])
+    if 'paper_opened' in pipeline:
+        lines[0]="📊 PAPER / DEMO SİNYAL DURUMU"
+        lines=[line for line in lines if "AI/web incelemeye seçilen:" not in line]
+        lines[-1]="Yeni PAPER girişi strateji, ajan, maliyet ve portföy kontrolleri geçince kaydedilir. /nedenyok güncel engelleri ve gerçek PAPER gönderimlerini gösterir."
     return "\n".join(lines)
 
 
