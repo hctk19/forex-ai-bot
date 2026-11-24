@@ -68,6 +68,28 @@ class MarketRecovery(unittest.TestCase):
         recover_cached_market(p,"XAU/USD",IGMarket("XAU/USD","Old Gold","GOLD.OLD","XAUUSD"),
             now=NOW+timedelta(minutes=5),boundary=NOW,start=NOW-timedelta(hours=2),points=24,reference=101)
         self.assertEqual(p._request.call_count,1)
+    def test_ig_spot_metal_currency_classification_is_validated_with_fresh_bars(self):
+        for symbol,name in (("XAU/USD","Spot Gold ($1)"),("XAG/USD","Spot Silver ($1)")):
+            with self.subTest(symbol=symbol):
+                p=self.provider([dict(snapshot=dict(marketStatus="OFFLINE")),
+                    dict(markets=[candidate(epic="CS.D.SPOT.BMU.IP",instrumentName=name,
+                        instrumentType="CURRENCIES",expiry="-")]),prices(NOW-timedelta(minutes=5))])
+                got=recover_cached_market(p,symbol,IGMarket(symbol,"Old","OLD","MT5"),
+                    now=NOW,boundary=NOW-timedelta(minutes=5),start=NOW-timedelta(hours=2),points=24,reference=101)
+                self.assertTrue(got)
+                self.assertEqual(p._markets[symbol].ig_epic,"CS.D.SPOT.BMU.IP")
+    def test_currency_type_is_not_a_generic_commodity_bypass(self):
+        bad=[candidate(epic="CS.D.GOLD.IP",instrumentType="CURRENCIES",instrumentName=n,expiry="-")
+             for n in ("Weekend Spot Gold","Gold EUR","Gold Silver Ratio","Gold option","Gold")]
+        p=self.provider([dict(snapshot=dict(marketStatus="OFFLINE")),dict(markets=bad)])
+        self.assertEqual(self.recover(p),())
+        p._write_discovery.assert_not_called()
+    def test_currency_spot_with_stale_history_cannot_replace_cached_market(self):
+        p=self.provider([dict(snapshot=dict(marketStatus="OFFLINE")),
+            dict(markets=[candidate(epic="CS.D.GOLD.IP",instrumentType="CURRENCIES",expiry="-")]),
+            prices(NOW-timedelta(hours=2))])
+        self.assertEqual(self.recover(p),())
+        p._write_discovery.assert_not_called()
     def test_alternate_cfd_must_not_be_option_ratio_or_other_currency(self):
         items=[candidate(instrumentType="OPT_COMMODITIES"),candidate(instrumentName="Gold Silver Ratio"),
                candidate(instrumentName="Gold EUR"),candidate(marketStatus="CLOSED")]

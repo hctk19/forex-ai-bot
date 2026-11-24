@@ -45,14 +45,16 @@ def recover_cached_market(provider,symbol,old,*,now,boundary,start,points,refere
             epic=item.get("epic");name=str(item.get("instrumentName") or "")
             if not epic or epic==old.ig_epic or item.get("marketStatus")!="TRADEABLE":continue
             kind=str(item.get("instrumentType") or "").upper()
-            if kind!="COMMODITIES":continue
+            spot_metal=(symbol in {"XAU/USD","XAG/USD"} and kind=="CURRENCIES"
+                        and str(epic).startswith("CS.D.") and "spot" in name.casefold())
+            if kind!="COMMODITIES" and not spot_metal:continue
             expiry=str(item.get("expiry") or "").upper()
             if expiry not in {"","-","DFB","UNDATED"}:continue
             lower=name.casefold()
             token={"XAU/USD":"gold","XAG/USD":"silver","BRENT":"brent","NATGAS":"natural gas"}.get(symbol)
             if token and not re.search(r"\b"+re.escape(token)+r"\b",lower):continue
             if symbol=="WTI" and not ("crude" in lower and "brent" not in lower):continue
-            if any(word in lower for word in ("ratio","eur","gbp","yen","jpy","aud","cad","€","£")):continue
+            if any(word in lower for word in ("ratio","weekend","option","eur","gbp","yen","jpy","aud","cad","€","£")):continue
             if item.get("streamingPricesAvailable") is False:continue
             try:
                 bid,ask=float(item["bid"]),float(item["offer"])
