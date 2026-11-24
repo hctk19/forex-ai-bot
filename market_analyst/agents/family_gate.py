@@ -110,6 +110,14 @@ def finalize_snapshot(snapshot, *, now, journal, calendar_batch=None,
         from dataclasses import replace
         candidate=replace(candidate,portfolio_context=journal.instrument_portfolio_context(candidate.symbol))
     review = review_candidate(candidate)
+    stamp=getattr(calendar_batch,'fetched_at',None)
+    provider_verified=getattr(calendar_batch,'verified',False) is True
+    calendar_age=((now-stamp).total_seconds() if provider_verified and isinstance(stamp,datetime)
+                  and stamp.utcoffset() is not None else None)
+    review['calendar_evidence']=dict(status=candidate.news_status,
+        provider_verified=provider_verified,
+        age_seconds=round(calendar_age,2) if calendar_age is not None else None,
+        maximum_age_seconds=600,news_sources_verified=bool(news_sources_verified))
     reasons, policy = group_blockers(candidate, candidate)
     if reasons:
         review['decision'] = 'WAIT'
