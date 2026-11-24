@@ -62,6 +62,8 @@ class IGStreamHealth:
     price_updates_received: int = 0
     chart_updates_received: int = 0
     timestamp_source: str = "UNAVAILABLE"
+    last_price_received_at: datetime | None = None
+    unknown_status_since: datetime | None = None
 
 
 @dataclass
@@ -276,6 +278,9 @@ class IGStreamingManager:
         self._subscribed_epics: set[str] = set()
         self._reference_rejection_logs: set[tuple[str, str]] = set()
         self.reconnects = 0
+        self._connected_at = None
+        self._last_subscription_recovery_at = None
+        self.subscription_recoveries = 0
 
     @property
     def enabled(self) -> bool:
@@ -348,10 +353,20 @@ class IGStreamingManager:
             state.delayed_price = delayed_price
             state.delay_status = delay_status
             state.price_updates_received += 1
+            state.last_price_received_at = received_at
+            if dealing_flag == "UNKNOWN":
+                if state.unknown_status_since is None:
+                    state.unknown_status_since=received_at
+            else:
+                state.unknown_status_since=None
             if not delayed_price:
                 self._reference_rejection_logs.discard((symbol, "DELAYED_PRICE"))
             if is_dlg_new_entry_allowed(dealing_flag):
                 self._reference_rejection_logs.discard((symbol, "DEALING_NOT_ALLOWED"))
+        if status_changed and dealing_flag=="UNKNOWN":
+            LOG.warning("IG_PRICE_STATUS_LOST | symbol=%s | field_present=%s | value_missing=%s | "
+                        "action=FAIL_CLOSED_AND_RECOVER_SUBSCRIPTIONS",
+                        symbol,"DLG_FLAG" in values,values.get("DLG_FLAG") in (None,""))
         if status_changed:
             LOG.info(
                 "IG_DEALING_STATUS | symbol=%s | dlg_flag=%s | market_active=%s | "
@@ -642,6 +657,17 @@ class IGStreamingManager:
                     subscriptions, self._sdk_update, self._connection_status,
                 )
                 self._connection = connection
+                self._connected_at=datetime.now(UTC)
+                with self.builder._lock:
+                    self.builder._open.clear()
+                with self._lock:
+                    for state in self._health.values():
+                        state.dealing_flag="UNKNOWN"
+                        state.delayed_price=True
+                        state.delay_status="UNKNOWN"
+                        state.unknown_status_since=None
+                if hasattr(connection,"maintenance_callback"):
+                    connection.maintenance_callback=self.recover_stalled_subscriptions
                 connection.start()
                 LOG.info("IG_STREAM_CONNECTED")
                 for market in markets:
@@ -676,6 +702,40 @@ class IGStreamingManager:
                         connection.close()
                     except Exception:
                         pass
+
+    def recover_stalled_subscriptions(self,*,now=None):
+        """Refresh stale items on the same authenticated session, with a cooldown."""
+        now=(now or datetime.now(UTC)).astimezone(UTC)
+        connection=self._connection
+        refresh=getattr(connection,"refresh_subscriptions",None)
+        if not callable(refresh) or self._connected_at is None:return False
+        if self._last_subscription_recovery_at is not None and (now-self._last_subscription_recovery_at).total_seconds()<600:
+            return False
+        elapsed=(now-self._connected_at).total_seconds()
+        stale=[]
+        with self._lock:
+            for symbol,state in self._health.items():
+                if state.last_price_received_at is None or not 0<=(now-state.last_price_received_at).total_seconds()<=120:
+                    continue
+                status_lost=(state.unknown_status_since is not None
+                    and (now-state.unknown_status_since).total_seconds()>=60)
+                last=max((v for v in (state.last_completed_m5_at,state.last_price_fallback_m5_at) if v is not None),default=None)
+                candles_stalled=(elapsed>=660 and is_dlg_market_active(state.dealing_flag)
+                    and (last is None or (now-last-timedelta(minutes=5)).total_seconds()>600))
+                if status_lost or candles_stalled:stale.append(symbol)
+            if not stale:return False
+            self._last_subscription_recovery_at=now
+            for state in self._health.values():
+                state.price_connected=False;state.chart_connected=False
+                state.dealing_flag="UNKNOWN";state.delayed_price=True
+                state.delay_status="UNKNOWN";state.unknown_status_since=None
+        with self.builder._lock:self.builder._open.clear()
+        refresh()
+        self.subscription_recoveries+=1
+        LOG.warning("IG_STREAM_RECOVERY | symbols=%s | action=RESUBSCRIBE_SAME_SESSION | "
+                    "recovery=%s | cooldown_seconds=600 | grants_entry=false",
+                    ",".join(stale),self.subscription_recoveries)
+        return True
 
     def _sleep_interruptibly(self, seconds: float) -> None:
         end = time.monotonic() + seconds
@@ -725,6 +785,8 @@ class LightstreamerSDKConnection:
         self._client = None
         self._subscriptions = []
         self._disconnected = threading.Event()
+        self.maintenance_callback = None
+        self._make_subscription = None
 
     def start(self) -> None:
         from lightstreamer.client import LightstreamerClient, Subscription
@@ -761,20 +823,32 @@ class LightstreamerSDKConnection:
         client.connectionDetails.setUser(self.account_id)
         client.connectionDetails.setPassword(self.password)
         client.addListener(ClientListener())
-        subscriptions = []
-        for spec in self.subscriptions:
+        self._client=client
+        def make_subscription(spec):
             subscription = Subscription("MERGE", list(spec.items), list(spec.fields))
             subscription.setDataAdapter(spec.data_adapter)
             subscription.addListener(SubscriptionListener(spec))
             client.subscribe(subscription)
-            subscriptions.append(subscription)
+            return subscription
+        self._make_subscription=make_subscription
+        self._subscriptions=[make_subscription(spec) for spec in self.subscriptions]
         client.connect()
-        self._client = client
-        self._subscriptions = subscriptions
 
     def wait(self, stop_event: threading.Event) -> None:
+        next_check=0.0
         while not stop_event.is_set() and not self._disconnected.wait(0.5):
-            pass
+            if time.monotonic()>=next_check:
+                next_check=time.monotonic()+5
+                if self.maintenance_callback is not None:
+                    self.maintenance_callback()
+
+    def refresh_subscriptions(self):
+        """Request new provider snapshots without opening/authenticating a session."""
+        if self._client is None or self._make_subscription is None:return
+        old=tuple(self._subscriptions)
+        self._subscriptions=[]
+        for subscription in old:self._client.unsubscribe(subscription)
+        self._subscriptions=[self._make_subscription(spec) for spec in self.subscriptions]
 
     def close(self) -> None:
         client = self._client
