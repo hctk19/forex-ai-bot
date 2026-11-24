@@ -1,7 +1,8 @@
 """Bounded recovery of a stale cached commodity EPIC, verified with real UTC bars."""
 from datetime import timedelta
 from math import isfinite
-import logging,re
+import logging,re,json
+from collections import Counter
 from urllib.parse import quote,urlencode
 LOG=logging.getLogger("market_analyst.ig")
 
@@ -12,12 +13,16 @@ def recover_cached_market(provider,symbol,old,*,now,boundary,start,points,refere
     attempts=getattr(provider,"_stale_market_checks",None)
     if attempts is None:provider._stale_market_checks={};attempts=provider._stale_market_checks
     previous=attempts.get(symbol)
-    if previous is not None and (now-previous).total_seconds()<1800:return ()
+    retry=getattr(provider,"_stale_market_retry_seconds",{}).get(symbol,1800)
+    if previous is not None and (now-previous).total_seconds()<retry:return ()
     attempts[symbol]=now
     try:
         detail=provider._request("GET","/markets/"+quote(old.ig_epic,safe=""),version="3")
         snap=detail.get("snapshot") or {}
         state=str(snap.get("marketStatus") or "UNKNOWN").upper()
+        retries=getattr(provider,"_stale_market_retry_seconds",None)
+        if retries is None:provider._stale_market_retry_seconds={};retries=provider._stale_market_retry_seconds
+        retries[symbol]=300 if state in {"OFFLINE","UNKNOWN","TRADEABLE"} else 1800
         LOG.warning("IG_CACHED_MARKET_HEALTH | symbol=%s | epic=%s | status=%s | streaming=%s | "
                     "delay_minutes=%s | update_utc=%s",
                     symbol,old.ig_epic,state,(detail.get("instrument") or {}).get("streamingPricesAvailable"),
@@ -30,7 +35,12 @@ def recover_cached_market(provider,symbol,old,*,now,boundary,start,points,refere
                  "BRENT":"Brent","NATGAS":"Natural Gas"}
         response=provider._request("GET","/markets",version="1",params=dict(searchTerm=aliases[symbol]))
         candidates=[]
-        for item in response.get("markets",()):
+        catalog=response.get("markets",())
+        LOG.warning("IG_MARKET_RECOVERY_CATALOG | symbol=%s | count=%s | states=%s | products=%s",
+            symbol,len(catalog),dict(Counter(str(i.get("marketStatus")) for i in catalog if isinstance(i,dict))),
+            json.dumps([{k:i.get(k) for k in ("epic","instrumentName","instrumentType","expiry","marketStatus","bid","offer")}
+                for i in catalog[:12] if isinstance(i,dict)],ensure_ascii=True,separators=(",",":")))
+        for item in catalog:
             if not isinstance(item,dict):continue
             epic=item.get("epic");name=str(item.get("instrumentName") or "")
             if not epic or epic==old.ig_epic or item.get("marketStatus")!="TRADEABLE":continue
@@ -50,6 +60,7 @@ def recover_cached_market(provider,symbol,old,*,now,boundary,start,points,refere
                 if abs((bid+ask)/2/reference-1)>.05:continue
             except (KeyError,TypeError,ValueError,ZeroDivisionError):continue
             candidates.append((int("spot" in lower)+int("$" in lower),item))
+        LOG.warning("IG_MARKET_RECOVERY_CANDIDATES | symbol=%s | validated_products=%s | reference=%s",symbol,len(candidates),reference)
         for _,item in sorted(candidates,key=lambda pair:pair[0],reverse=True)[:2]:
             if not provider._historical_network_permitted(symbol,Timeframe.M5):break
             if not provider._bootstrap_network_permitted(points,gap_repair=True):break
@@ -64,7 +75,10 @@ def recover_cached_market(provider,symbol,old,*,now,boundary,start,points,refere
             raw=data.get("prices",())
             utc=[r for r in raw if isinstance(r,dict) and r.get("snapshotTimeUTC")] if isinstance(raw,(list,tuple)) else []
             candles=_parse_prices(utc,300,now)
-            if not candles or candles[-1].timestamp<boundary:continue
+            if not candles or candles[-1].timestamp<boundary:
+                LOG.warning("IG_MARKET_RECOVERY_HISTORY_STALE | symbol=%s | epic=%s | latest_utc=%s | expected=%s",
+                    symbol,item["epic"],candles[-1].timestamp.isoformat() if candles else "missing",boundary.isoformat())
+                continue
             if any(abs(b.close/reference-1)>.05 for b in candles):continue
             market=IGMarket(symbol,str(item["instrumentName"]),str(item["epic"]),old.mt5_symbol)
             provider._write_discovery(market)
