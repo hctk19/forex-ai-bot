@@ -17,7 +17,7 @@ def initialize(db):
         PRIMARY KEY(trade_id,policy))""")
 
 def admit(db,trade_id,candidate,review,now):
-    if not candidate.strategy_id.startswith('family_v2_'):
+    if not candidate.strategy_id.startswith(('family_v2_','instrument_v1_')):
         return
     entry=next(f['metrics']['entry_reference'] for f in review['findings'] if f['agent']=='risk_manager')
     friction=candidate.estimated_slippage+candidate.extra_cost_price_units

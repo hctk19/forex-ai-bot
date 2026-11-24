@@ -1,4 +1,4 @@
-"""Read-only replay of captured family_v2 entry plans, never future trade outcomes."""
+"""Read-only replay of captured family_v2 or instrument_v1 entry plans, never future trade outcomes."""
 import argparse
 from contextlib import closing
 from datetime import datetime
@@ -21,7 +21,7 @@ def replay(path, *, limit=100):
         rows=db.execute("SELECT id,symbol,side,opened_at,original_stop,tp1,review_json FROM v3_paper_trades ORDER BY id DESC LIMIT ?",(limit,)).fetchall()
         for row in rows:
             review=json.loads(row['review_json'])
-            if not review.get('strategy_id','').startswith('family_v2_'):
+            if not review.get('strategy_id','').startswith(('family_v2_','instrument_v1_')):
                 report['skipped']+=1
                 continue
             audit=review.get('entry_audit',{})
@@ -41,7 +41,15 @@ def replay(path, *, limit=100):
                 tf=Timeframe(key)
                 bars=[Candle(datetime.fromisoformat(b['at']),b['open'],b['high'],b['low'],b['close']) for b in values]
                 series[tf]=CandleSeries(row['symbol'],tf,bars,audit.get('providers',{}).get(key,'captured'),now)
-            proposal=propose(MultiTimeframeData(row['symbol'],series,now),now=now)
+            planner=propose
+            if review['strategy_id'].startswith('instrument_v1_'):
+                from market_analyst.instrument_strategies import propose as planner
+                from market_analyst.instrument_profiles import get_profile
+                if review.get('strategy_evidence',{}).get('profile_fingerprint')!=get_profile(row['symbol']).fingerprint:
+                    report['skipped']+=1
+                    report['details'].append(dict(id=row['id'],reason='PROFILE_VERSION_CHANGED'))
+                    continue
+            proposal=planner(MultiTimeframeData(row['symbol'],series,now),now=now)
             matched=(proposal['accepted'] and proposal['strategy_id']==review['strategy_id']
                      and proposal['side']==row['side']
                      and proposal['entry']==audit.get('planned_entry')

@@ -18,6 +18,10 @@ class AgentLab:
     def consider(self, candidate, review, now):
         if not candidate.reference_only or review.get('decision') != 'PAPER_CANDIDATE':
             return
+        # New instrument profiles use the identical-entry exit trials, not the
+        # old unequal-selection family experiment portfolios.
+        if candidate.strategy_id.startswith('instrument_v1_'):
+            return
         from .runtime import PaperJournal
         from .family_entry import family_entry
         family = family_entry(candidate)

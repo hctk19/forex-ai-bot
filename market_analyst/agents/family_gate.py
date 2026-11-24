@@ -16,8 +16,12 @@ from ..models import Timeframe
 LOG = logging.getLogger(__name__)
 
 def finalize_snapshot(snapshot, *, now, journal, calendar_batch=None,
-                      related_events=(), news_sources_verified=False, provider=None, quote_clock=None):
-    proposal = propose(snapshot, now=now)
+                      related_events=(), news_sources_verified=False, provider=None, quote_clock=None,
+                      instrument_mode=False, news_context=None):
+    planner=propose
+    if instrument_mode:
+        from ..instrument_strategies import propose as planner
+    proposal = planner(snapshot, now=now)
     def wait(reason):
         result = dict(symbol=proposal['symbol'], side=proposal['side'], decision='WAIT',
                       blockers=[reason], findings=[], strategy_id=proposal['strategy_id'],
@@ -48,6 +52,10 @@ def finalize_snapshot(snapshot, *, now, journal, calendar_batch=None,
     news_status, blocked = calendar_clearance(calendar_batch, related_events, now)
     if not news_sources_verified and not blocked:
         news_status = 'unknown'
+    if instrument_mode:
+        from ..instrument_news import validate_context
+        news_ok,news_reason=validate_context(news_context,proposal['symbol'],now)
+        if not news_ok:return wait(news_reason)
     a = proposal['atr']
     price = proposal['entry']
     bar = snapshot.get(Timeframe.M5).candles[-1]
@@ -61,6 +69,7 @@ def finalize_snapshot(snapshot, *, now, journal, calendar_batch=None,
         estimated_slippage=.02*a, quantity_step=.000001, minimum_quantity=.000001,
         maximum_quantity=1e12, quantity_unit='DEMO_PRICE_UNIT', reference_only=True,
         costs_verified=False, confidence=proposal['confidence'],
+        news_context=news_context or {},
         entry_context=capture_entry_context(snapshot),
         strategy_id=proposal['strategy_id'], strategy_evidence=proposal['evidence'],
         paper_metrics=journal.feedback(proposal['symbol'], proposal['side'], proposal['regime'],
@@ -72,16 +81,20 @@ def finalize_snapshot(snapshot, *, now, journal, calendar_batch=None,
         observed=capture_quote(provider,snapshot,now,allow_http=True,clock=quote_clock)
         if quote_clock is not None:
             now=datetime.fromisoformat(observed['at'])
-            rechecked=propose(snapshot,now=now)
+            rechecked=planner(snapshot,now=now)
             if not rechecked['accepted']:
                 journal.record_quote_evidence(observed,now)
                 return wait(rechecked['reason'])
+            if instrument_mode:
+                news_ok,news_reason=validate_context(news_context,proposal['symbol'],now)
+                if not news_ok:return wait(news_reason)
             age=(now-bar.timestamp).total_seconds()-300
             updated_news,updated_blocked=calendar_clearance(calendar_batch,related_events,now)
             if not news_sources_verified and not updated_blocked:
                 updated_news='unknown'
             from dataclasses import replace
-            candidate=replace(candidate,quote_age_seconds=age,news_status=updated_news,news_blocked=updated_blocked)
+            candidate=replace(candidate,quote_age_seconds=age,news_status=updated_news,news_blocked=updated_blocked,
+                strategy_evidence=rechecked['evidence'])
         journal.record_quote_evidence(observed,now)
         candidate,cost_evidence=apply_quote(candidate,observed)
         from dataclasses import replace
@@ -93,6 +106,9 @@ def finalize_snapshot(snapshot, *, now, journal, calendar_batch=None,
             return result
     LOG.info('V3_ENTRY_COST_MODEL | symbol=%s | model=%s | evidence=%s',
              candidate.symbol,cost_evidence['fill_model'],json.dumps(cost_evidence,allow_nan=False))
+    if instrument_mode:
+        from dataclasses import replace
+        candidate=replace(candidate,portfolio_context=journal.instrument_portfolio_context(candidate.symbol))
     review = review_candidate(candidate)
     reasons, policy = group_blockers(candidate, candidate)
     if reasons:
@@ -100,6 +116,7 @@ def finalize_snapshot(snapshot, *, now, journal, calendar_batch=None,
         review['blockers'].extend(reasons)
     review.update(strategy_id=candidate.strategy_id, strategy_evidence=candidate.strategy_evidence,
                   market_group=proposal['group'], group_policy=policy)
+    if instrument_mode:review['instrument_news']=candidate.news_context
     review['entry_audit'] = dict(
         strategy_id=candidate.strategy_id, setup=proposal['reason'],
         reference_candle_at=bar.timestamp.isoformat(), reference_close=price,
@@ -107,6 +124,7 @@ def finalize_snapshot(snapshot, *, now, journal, calendar_batch=None,
         confidence=candidate.confidence, confidence_is_probability=False,
         planned_entry=price, simulated_entry=candidate.ask if candidate.side=='BUY' else candidate.bid,
         assumed_costs=True, timeframe_candles=candidate.entry_context,
+        instrument_news=candidate.news_context,portfolio_context=candidate.portfolio_context,
         strategy_evidence=candidate.strategy_evidence,cost_evidence=cost_evidence,
         exit_spread_assumption='ENTRY_HALF_SPREAD_HELD_CONSTANT' if cost_evidence.get('applied') else 'LEGACY_REFERENCE_LEVELS')
     history = {tf.value: [dict(at=b.timestamp.isoformat(),open=b.open,high=b.high,

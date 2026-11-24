@@ -306,7 +306,20 @@ def _scan_once_impl(
     news_macro_started = time.monotonic()
     calendar_batch = calendar if calendar is not None else _calendar_events()
     calendar = tuple(calendar_batch)
-    if articles is None:
+    instrument_mode=os.getenv("V3_INSTRUMENT_STRATEGIES_ENABLED","false").lower()=="true"
+    specialty_batch=None
+    if articles is None and instrument_mode:
+        from .specialty_feeds import collect
+        specialty_batch=collect(scan_started_at,_state_database_path())
+        articles=tuple(specialty_batch.articles)
+        succeeded=sum(h.get("available") is True for h in specialty_batch.health.values())
+        news_batch=NewsSourceBatch(articles,
+            NewsHealthState.CURRENT_NEWS_FOUND if articles else
+            NewsHealthState.NO_RELEVANT_NEWS if succeeded else NewsHealthState.SOURCES_UNAVAILABLE,
+            NewsFetchMetrics(articles_fetched=len(articles),articles_fresh=len(articles),
+                sources_total=len(specialty_batch.feeds),sources_succeeded=succeeded,
+                sources_failed=len(specialty_batch.feeds)-succeeded))
+    elif articles is None:
         news_batch = _source_articles_with_health(scan_started_at)
         articles = tuple(news_batch.articles)
     else:
@@ -684,6 +697,22 @@ def _scan_once_impl(
         _apply_forced_daily_signal_quota(
             pending_analyses, memory=memory, now=scan_started_at,
         )
+    instrument_contexts=None
+    if instrument_mode:
+        from .instrument_news import route
+        from .specialty_feeds import SpecialtyBatch,catalog
+        if specialty_batch is None:
+            feeds=catalog()
+            specialty_batch=SpecialtyBatch(tuple(articles),(),
+                {f.key:dict(available=False,status="INJECTED_UNVERIFIED") for f in feeds},
+                {f.key:f for f in feeds},scan_started_at)
+        instrument_contexts={p.symbol:route(p.symbol,specialty_batch,datetime.now(UTC)) for p in profiles}
+        if paper_journal is not None:
+            for context in instrument_contexts.values():
+                paper_journal.record_instrument_news(context,datetime.now(UTC))
+        LOG.info("V3_INSTRUMENT_NEWS_COVERAGE | profiles=%s | verified=%s | shock_blocked=%s",
+                 len(instrument_contexts),sum(c["verified"] for c in instrument_contexts.values()),
+                 sum(c["blocked"] for c in instrument_contexts.values()))
     signal_pipeline = _finalize_pending_analyses(
         pending_analyses, reviewer=reviewer, researcher=researcher,
         ai_required=ai_required, web_required=web_required,
@@ -693,6 +722,7 @@ def _scan_once_impl(
         paper_only_without_final_ai=not final_ai_enabled,
         paper_journal=paper_journal, calendar_batch=calendar_batch,
         news_sources_verified=news_batch.metrics.sources_succeeded > 0,
+        **({"instrument_news":instrument_contexts} if instrument_mode else {}),
         live_execution_required=(
             isinstance(provider, HybridMarketDataProvider)
             and os.getenv("IG_LIVE_EXECUTION_REQUIRED", "true").lower() == "true"
@@ -806,7 +836,8 @@ def _scan_once_impl(
 
 
 def _paper_only_finalization(pending, counts, quality_counts, *, provider=None,
-                             journal=None, calendar_batch=None, news_sources_verified=False):
+                             journal=None, calendar_batch=None, news_sources_verified=False,
+                             instrument_news=None):
     """Use V3 as the final authority for isolated PAPER positions and notices."""
     from .agents.final_gate import finalize_candidate
     from .agents.runtime import relevant_calendar_events
@@ -815,7 +846,8 @@ def _paper_only_finalization(pending, counts, quality_counts, *, provider=None,
     for item in interleave_candidates(pending):
         analysis = item["analysis"]
         quality_counts[analysis.setup_quality.value] += 1
-        if os.getenv("V3_FAMILY_STRATEGIES_ENABLED", "false").lower() == "true":
+        if (os.getenv("V3_FAMILY_STRATEGIES_ENABLED", "false").lower() == "true"
+                or os.getenv("V3_INSTRUMENT_STRATEGIES_ENABLED","false").lower()=="true"):
             # Every available snapshot is evaluated, including legacy WAIT/NO_TRADE.
             from .agents.family_gate import finalize_snapshot
             try:
@@ -824,7 +856,9 @@ def _paper_only_finalization(pending, counts, quality_counts, *, provider=None,
                     calendar_batch=calendar_batch,
                     related_events=relevant_calendar_events(analysis.asset, calendar_batch or ()),
                     news_sources_verified=news_sources_verified,provider=provider,
-                    quote_clock=lambda:datetime.now(UTC))
+                    quote_clock=lambda:datetime.now(UTC),
+                    **(dict(instrument_mode=True,news_context=(instrument_news or {}).get(analysis.asset))
+                       if os.getenv("V3_INSTRUMENT_STRATEGIES_ENABLED","false").lower()=="true" else {}))
                 item['v3_group_result'] = result
                 directional += int(result['side'] in {'BUY', 'SELL'})
                 approved += int(result.get('paper_opened', False))
@@ -889,13 +923,14 @@ def _finalize_pending_analyses(
     memory, cooldown, counts, quality_counts, provider=None,
     ai_enabled: bool = True, live_execution_required: bool = False,
     paper_only_without_final_ai: bool = False,
-    paper_journal=None, calendar_batch=None, news_sources_verified=False,
+    paper_journal=None, calendar_batch=None, news_sources_verified=False, instrument_news=None,
 ) -> dict[str, int]:
     """Finalize strict candidates; OpenAI is optional, IG execution is not."""
     if paper_only_without_final_ai:
         return _paper_only_finalization(
             pending, counts, quality_counts, provider=provider, journal=paper_journal,
             calendar_batch=calendar_batch, news_sources_verified=news_sources_verified,
+            **({"instrument_news":instrument_news} if instrument_news is not None else {}),
         )
     capital_protection = os.getenv("CAPITAL_PROTECTION_MODE", "false").lower() == "true"
     # Controlled throughput bridge: near-threshold RR and strong intraday-trend
@@ -4314,6 +4349,8 @@ def _log_ai_status() -> None:
              os.getenv("NEWS_AI_ENABLED", "true").strip().lower())
     LOG.info("REFERENCE_DEMO_MODE | enabled=%s | quantity_unit=DEMO_PRICE_UNIT | broker_orders=false",
              os.getenv("V3_REFERENCE_DEMO_ENABLED", "false").strip().lower())
+    LOG.info("INSTRUMENT_STRATEGY_MODE | enabled=%s | version=instrument_v1 | profiles=48 | broker_orders=false",
+             os.getenv("V3_INSTRUMENT_STRATEGIES_ENABLED","false").lower())
     LOG.info("FAMILY_STRATEGY_MODE | enabled=%s | version=family_v2 | independent_of_legacy_direction=true | broker_orders=false",
              os.getenv("V3_FAMILY_STRATEGIES_ENABLED", "false").lower())
     feeds = configured_news_feeds()

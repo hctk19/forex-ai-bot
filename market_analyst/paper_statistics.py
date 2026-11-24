@@ -74,6 +74,10 @@ def report(db, *, compact=False):
     return lines
 
 def strategy_report(db):
+    import os
+    if os.getenv('V3_INSTRUMENT_STRATEGIES_ENABLED','false').lower()=='true':
+        from .instrument_journal import profiles_report
+        return profiles_report()+report(db,compact=True)
     from .family_strategies import VERSION, PARAMETERS
     import os
     active = os.getenv('V3_FAMILY_STRATEGIES_ENABLED','false').lower()=='true'

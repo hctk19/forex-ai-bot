@@ -1,0 +1,2035 @@
+[
+  {
+    "symbol": "EUR/USD",
+    "group": "forex",
+    "playbooks": [
+      "trend_pullback",
+      "break_retest",
+      "range_reversal",
+      "countertrend_reclaim"
+    ],
+    "sessions": [
+      "London",
+      "New York"
+    ],
+    "stop_floor": 0.9,
+    "stop_ceiling": 3,
+    "stop_buffer": 0.18,
+    "breakout_lookback": 12,
+    "pullback_lookback": 5,
+    "minimum_efficiency": 0.22,
+    "maximum_reversal_efficiency": 0.38,
+    "minimum_body": 0.4,
+    "maximum_bar_atr": 1.9,
+    "maximum_extension_atr": 1.2,
+    "minimum_rr": 1.6,
+    "news_currencies": [
+      "EUR",
+      "USD"
+    ],
+    "news_topics": [
+      "European Central Bank",
+      "euro area inflation",
+      "European growth",
+      "Federal Reserve",
+      "inflation",
+      "employment",
+      "treasury yields"
+    ],
+    "rationale": "Liquid overlap; reclaim and pullback are separate entries.",
+    "version": "instrument_v1",
+    "profile_id": "instrument_v1_EURUSD",
+    "fingerprint": "5c92a55a9564eec0974e38f14fd5d50843ffaacea5fef8d3f33ad69f9a4654be",
+    "fitted": false,
+    "profitability_verified": false
+  },
+  {
+    "symbol": "GBP/USD",
+    "group": "forex",
+    "playbooks": [
+      "trend_pullback",
+      "break_retest",
+      "countertrend_reclaim"
+    ],
+    "sessions": [
+      "London",
+      "New York"
+    ],
+    "stop_floor": 1.1,
+    "stop_ceiling": 3,
+    "stop_buffer": 0.18,
+    "breakout_lookback": 14,
+    "pullback_lookback": 5,
+    "minimum_efficiency": 0.25,
+    "maximum_reversal_efficiency": 0.32,
+    "minimum_body": 0.45,
+    "maximum_bar_atr": 1.9,
+    "maximum_extension_atr": 1.2,
+    "minimum_rr": 1.6,
+    "news_currencies": [
+      "GBP",
+      "USD"
+    ],
+    "news_topics": [
+      "Bank of England",
+      "UK inflation",
+      "UK labour",
+      "Federal Reserve",
+      "inflation",
+      "employment",
+      "treasury yields"
+    ],
+    "rationale": "Sterling expansion; wider stop and stronger body.",
+    "version": "instrument_v1",
+    "profile_id": "instrument_v1_GBPUSD",
+    "fingerprint": "d3c251dd278d6ce38c21e3339b5733dfb704e7f537017f0f8a5e95d297bf2cbe",
+    "fitted": false,
+    "profitability_verified": false
+  },
+  {
+    "symbol": "USD/JPY",
+    "group": "forex",
+    "playbooks": [
+      "trend_pullback",
+      "break_retest",
+      "countertrend_reclaim"
+    ],
+    "sessions": [
+      "Tokyo",
+      "London",
+      "New York"
+    ],
+    "stop_floor": 1,
+    "stop_ceiling": 3,
+    "stop_buffer": 0.18,
+    "breakout_lookback": 12,
+    "pullback_lookback": 4,
+    "minimum_efficiency": 0.24,
+    "maximum_reversal_efficiency": 0.3,
+    "minimum_body": 0.45,
+    "maximum_bar_atr": 1.9,
+    "maximum_extension_atr": 1.2,
+    "minimum_rr": 1.6,
+    "news_currencies": [
+      "USD",
+      "JPY"
+    ],
+    "news_topics": [
+      "Federal Reserve",
+      "inflation",
+      "employment",
+      "treasury yields",
+      "Bank of Japan",
+      "intervention",
+      "Japanese yields"
+    ],
+    "rationale": "Tokyo and US rates; intervention headlines veto fresh entries.",
+    "version": "instrument_v1",
+    "profile_id": "instrument_v1_USDJPY",
+    "fingerprint": "2a4ad071eb733464d618bdf93a69348e728e0ca4453442b74890c95d2e4aec12",
+    "fitted": false,
+    "profitability_verified": false
+  },
+  {
+    "symbol": "USD/CHF",
+    "group": "forex",
+    "playbooks": [
+      "trend_pullback",
+      "break_retest",
+      "range_reversal",
+      "countertrend_reclaim"
+    ],
+    "sessions": [
+      "London",
+      "New York"
+    ],
+    "stop_floor": 1,
+    "stop_ceiling": 3,
+    "stop_buffer": 0.18,
+    "breakout_lookback": 16,
+    "pullback_lookback": 5,
+    "minimum_efficiency": 0.22,
+    "maximum_reversal_efficiency": 0.32,
+    "minimum_body": 0.42,
+    "maximum_bar_atr": 1.9,
+    "maximum_extension_atr": 1.2,
+    "minimum_rr": 1.6,
+    "news_currencies": [
+      "USD",
+      "CHF"
+    ],
+    "news_topics": [
+      "Federal Reserve",
+      "inflation",
+      "employment",
+      "treasury yields",
+      "Swiss National Bank",
+      "safe haven",
+      "Swiss inflation"
+    ],
+    "rationale": "Defensive CHF; reversal needs a confirmed zone reclaim.",
+    "version": "instrument_v1",
+    "profile_id": "instrument_v1_USDCHF",
+    "fingerprint": "b44020fe5620397d25703340a7d49f252bb027d06d94e0ae5ce93f4ea1a6be33",
+    "fitted": false,
+    "profitability_verified": false
+  },
+  {
+    "symbol": "USD/CAD",
+    "group": "forex",
+    "playbooks": [
+      "trend_pullback",
+      "break_retest",
+      "range_reversal",
+      "countertrend_reclaim"
+    ],
+    "sessions": [
+      "London",
+      "New York"
+    ],
+    "stop_floor": 1,
+    "stop_ceiling": 3,
+    "stop_buffer": 0.18,
+    "breakout_lookback": 14,
+    "pullback_lookback": 5,
+    "minimum_efficiency": 0.23,
+    "maximum_reversal_efficiency": 0.34,
+    "minimum_body": 0.42,
+    "maximum_bar_atr": 1.9,
+    "maximum_extension_atr": 1.2,
+    "minimum_rr": 1.6,
+    "news_currencies": [
+      "USD",
+      "CAD"
+    ],
+    "news_topics": [
+      "Federal Reserve",
+      "inflation",
+      "employment",
+      "treasury yields",
+      "Bank of Canada",
+      "crude oil",
+      "Canadian employment"
+    ],
+    "rationale": "CAD has a separate crude-oil news channel.",
+    "version": "instrument_v1",
+    "profile_id": "instrument_v1_USDCAD",
+    "fingerprint": "d813da0aaa479db06d80ecc2966cac68b845de86e7f05d25c83266fb9ea90802",
+    "fitted": false,
+    "profitability_verified": false
+  },
+  {
+    "symbol": "AUD/USD",
+    "group": "forex",
+    "playbooks": [
+      "trend_pullback",
+      "break_retest",
+      "range_reversal",
+      "countertrend_reclaim"
+    ],
+    "sessions": [
+      "Sydney",
+      "London",
+      "New York"
+    ],
+    "stop_floor": 0.9,
+    "stop_ceiling": 3,
+    "stop_buffer": 0.18,
+    "breakout_lookback": 12,
+    "pullback_lookback": 6,
+    "minimum_efficiency": 0.22,
+    "maximum_reversal_efficiency": 0.36,
+    "minimum_body": 0.4,
+    "maximum_bar_atr": 1.9,
+    "maximum_extension_atr": 1.2,
+    "minimum_rr": 1.6,
+    "news_currencies": [
+      "AUD",
+      "USD"
+    ],
+    "news_topics": [
+      "Reserve Bank of Australia",
+      "China",
+      "industrial metals",
+      "Federal Reserve",
+      "inflation",
+      "employment",
+      "treasury yields"
+    ],
+    "rationale": "Sydney activity and China-sensitive commodity cycle.",
+    "version": "instrument_v1",
+    "profile_id": "instrument_v1_AUDUSD",
+    "fingerprint": "c1119d2a543b6f14705c6938f2981615a4c3d766677d43ddd5180131808166f5",
+    "fitted": false,
+    "profitability_verified": false
+  },
+  {
+    "symbol": "NZD/USD",
+    "group": "forex",
+    "playbooks": [
+      "trend_pullback",
+      "break_retest",
+      "range_reversal",
+      "countertrend_reclaim"
+    ],
+    "sessions": [
+      "Sydney",
+      "London",
+      "New York"
+    ],
+    "stop_floor": 1,
+    "stop_ceiling": 3,
+    "stop_buffer": 0.18,
+    "breakout_lookback": 16,
+    "pullback_lookback": 6,
+    "minimum_efficiency": 0.24,
+    "maximum_reversal_efficiency": 0.32,
+    "minimum_body": 0.43,
+    "maximum_bar_atr": 1.9,
+    "maximum_extension_atr": 1.2,
+    "minimum_rr": 1.6,
+    "news_currencies": [
+      "NZD",
+      "USD"
+    ],
+    "news_topics": [
+      "Reserve Bank of New Zealand",
+      "dairy",
+      "New Zealand inflation",
+      "Federal Reserve",
+      "inflation",
+      "employment",
+      "treasury yields"
+    ],
+    "rationale": "New Zealand liquidity; patient multi-bar pullback.",
+    "version": "instrument_v1",
+    "profile_id": "instrument_v1_NZDUSD",
+    "fingerprint": "f5c96ef7e67ecb2ba005ab58a1db6e27163bbeacf36b4ac9544637d2dc2e45ee",
+    "fitted": false,
+    "profitability_verified": false
+  },
+  {
+    "symbol": "EUR/JPY",
+    "group": "forex",
+    "playbooks": [
+      "trend_pullback",
+      "break_retest",
+      "countertrend_reclaim"
+    ],
+    "sessions": [
+      "Tokyo",
+      "London",
+      "New York"
+    ],
+    "stop_floor": 1.1,
+    "stop_ceiling": 3,
+    "stop_buffer": 0.18,
+    "breakout_lookback": 14,
+    "pullback_lookback": 5,
+    "minimum_efficiency": 0.25,
+    "maximum_reversal_efficiency": 0.3,
+    "minimum_body": 0.45,
+    "maximum_bar_atr": 1.9,
+    "maximum_extension_atr": 1.2,
+    "minimum_rr": 1.6,
+    "news_currencies": [
+      "EUR",
+      "JPY"
+    ],
+    "news_topics": [
+      "European Central Bank",
+      "euro area inflation",
+      "European growth",
+      "Bank of Japan",
+      "intervention",
+      "Japanese yields"
+    ],
+    "rationale": "Yen cross; require structure recovery for a reversal.",
+    "version": "instrument_v1",
+    "profile_id": "instrument_v1_EURJPY",
+    "fingerprint": "b12866df168a5a28888464483d86acca1d7a31a928368f9946dde9b95fcf701b",
+    "fitted": false,
+    "profitability_verified": false
+  },
+  {
+    "symbol": "GBP/JPY",
+    "group": "forex",
+    "playbooks": [
+      "trend_pullback",
+      "break_retest",
+      "countertrend_reclaim"
+    ],
+    "sessions": [
+      "Tokyo",
+      "London",
+      "New York"
+    ],
+    "stop_floor": 1.3,
+    "stop_ceiling": 3,
+    "stop_buffer": 0.18,
+    "breakout_lookback": 18,
+    "pullback_lookback": 4,
+    "minimum_efficiency": 0.28,
+    "maximum_reversal_efficiency": 0.25,
+    "minimum_body": 0.5,
+    "maximum_bar_atr": 1.9,
+    "maximum_extension_atr": 1.2,
+    "minimum_rr": 1.6,
+    "news_currencies": [
+      "GBP",
+      "JPY"
+    ],
+    "news_topics": [
+      "Bank of England",
+      "UK inflation",
+      "UK labour",
+      "Bank of Japan",
+      "intervention",
+      "Japanese yields"
+    ],
+    "rationale": "Large yen-cross swings; stricter reversal and stop floor.",
+    "version": "instrument_v1",
+    "profile_id": "instrument_v1_GBPJPY",
+    "fingerprint": "5b5ca79ece50e46082a95034018df0b45e557e28d9ee76d309fcf3cb3c0ae4ce",
+    "fitted": false,
+    "profitability_verified": false
+  },
+  {
+    "symbol": "AUD/JPY",
+    "group": "forex",
+    "playbooks": [
+      "trend_pullback",
+      "break_retest",
+      "range_reversal",
+      "countertrend_reclaim"
+    ],
+    "sessions": [
+      "Tokyo",
+      "Sydney",
+      "London",
+      "New York"
+    ],
+    "stop_floor": 1.1,
+    "stop_ceiling": 3,
+    "stop_buffer": 0.18,
+    "breakout_lookback": 14,
+    "pullback_lookback": 5,
+    "minimum_efficiency": 0.24,
+    "maximum_reversal_efficiency": 0.3,
+    "minimum_body": 0.45,
+    "maximum_bar_atr": 1.9,
+    "maximum_extension_atr": 1.2,
+    "minimum_rr": 1.6,
+    "news_currencies": [
+      "AUD",
+      "JPY"
+    ],
+    "news_topics": [
+      "Reserve Bank of Australia",
+      "China",
+      "industrial metals",
+      "Bank of Japan",
+      "intervention",
+      "Japanese yields"
+    ],
+    "rationale": "Tokyo risk appetite and Australian macro.",
+    "version": "instrument_v1",
+    "profile_id": "instrument_v1_AUDJPY",
+    "fingerprint": "dd1ee404e9204e61d0bfcf6d6f4f35a5398e995e63b10b61eaf407fe65c20894",
+    "fitted": false,
+    "profitability_verified": false
+  },
+  {
+    "symbol": "NZD/JPY",
+    "group": "forex",
+    "playbooks": [
+      "trend_pullback",
+      "break_retest",
+      "countertrend_reclaim"
+    ],
+    "sessions": [
+      "Tokyo",
+      "Sydney",
+      "London",
+      "New York"
+    ],
+    "stop_floor": 1.2,
+    "stop_ceiling": 3,
+    "stop_buffer": 0.18,
+    "breakout_lookback": 18,
+    "pullback_lookback": 6,
+    "minimum_efficiency": 0.26,
+    "maximum_reversal_efficiency": 0.27,
+    "minimum_body": 0.47,
+    "maximum_bar_atr": 1.9,
+    "maximum_extension_atr": 1.2,
+    "minimum_rr": 1.6,
+    "news_currencies": [
+      "NZD",
+      "JPY"
+    ],
+    "news_topics": [
+      "Reserve Bank of New Zealand",
+      "dairy",
+      "New Zealand inflation",
+      "Bank of Japan",
+      "intervention",
+      "Japanese yields"
+    ],
+    "rationale": "Less liquid yen cross; longer confirmation window.",
+    "version": "instrument_v1",
+    "profile_id": "instrument_v1_NZDJPY",
+    "fingerprint": "131d32d4af2542613e992052ecefad2575ab2e5a85c8a4658d4de98a8b23cd87",
+    "fitted": false,
+    "profitability_verified": false
+  },
+  {
+    "symbol": "CAD/JPY",
+    "group": "forex",
+    "playbooks": [
+      "trend_pullback",
+      "break_retest",
+      "countertrend_reclaim"
+    ],
+    "sessions": [
+      "Tokyo",
+      "London",
+      "New York"
+    ],
+    "stop_floor": 1.2,
+    "stop_ceiling": 3,
+    "stop_buffer": 0.18,
+    "breakout_lookback": 16,
+    "pullback_lookback": 5,
+    "minimum_efficiency": 0.25,
+    "maximum_reversal_efficiency": 0.28,
+    "minimum_body": 0.46,
+    "maximum_bar_atr": 1.9,
+    "maximum_extension_atr": 1.2,
+    "minimum_rr": 1.6,
+    "news_currencies": [
+      "CAD",
+      "JPY"
+    ],
+    "news_topics": [
+      "Bank of Canada",
+      "crude oil",
+      "Canadian employment",
+      "Bank of Japan",
+      "intervention",
+      "Japanese yields"
+    ],
+    "rationale": "Oil versus yen risk-off; both drivers are routed.",
+    "version": "instrument_v1",
+    "profile_id": "instrument_v1_CADJPY",
+    "fingerprint": "379c38bbc374db8005998ce7a8dc6afa1577889d9ef6c44600835b04d1f9f97f",
+    "fitted": false,
+    "profitability_verified": false
+  },
+  {
+    "symbol": "CHF/JPY",
+    "group": "forex",
+    "playbooks": [
+      "trend_pullback",
+      "break_retest"
+    ],
+    "sessions": [
+      "Tokyo",
+      "London"
+    ],
+    "stop_floor": 1.3,
+    "stop_ceiling": 3,
+    "stop_buffer": 0.18,
+    "breakout_lookback": 20,
+    "pullback_lookback": 5,
+    "minimum_efficiency": 0.28,
+    "maximum_reversal_efficiency": 0.24,
+    "minimum_body": 0.5,
+    "maximum_bar_atr": 1.9,
+    "maximum_extension_atr": 1.2,
+    "minimum_rr": 1.6,
+    "news_currencies": [
+      "CHF",
+      "JPY"
+    ],
+    "news_topics": [
+      "Swiss National Bank",
+      "safe haven",
+      "Swiss inflation",
+      "Bank of Japan",
+      "intervention",
+      "Japanese yields"
+    ],
+    "rationale": "Two defensive currencies; directional setups only.",
+    "version": "instrument_v1",
+    "profile_id": "instrument_v1_CHFJPY",
+    "fingerprint": "5df7425a94f8c0d0bf3158dfeafa6fbee0748ae9354211782c04f02416089b77",
+    "fitted": false,
+    "profitability_verified": false
+  },
+  {
+    "symbol": "EUR/GBP",
+    "group": "forex",
+    "playbooks": [
+      "trend_pullback",
+      "break_retest",
+      "range_reversal",
+      "countertrend_reclaim"
+    ],
+    "sessions": [
+      "London"
+    ],
+    "stop_floor": 0.9,
+    "stop_ceiling": 3,
+    "stop_buffer": 0.18,
+    "breakout_lookback": 18,
+    "pullback_lookback": 7,
+    "minimum_efficiency": 0.2,
+    "maximum_reversal_efficiency": 0.4,
+    "minimum_body": 0.38,
+    "maximum_bar_atr": 1.9,
+    "maximum_extension_atr": 1.2,
+    "minimum_rr": 1.6,
+    "news_currencies": [
+      "EUR",
+      "GBP"
+    ],
+    "news_topics": [
+      "European Central Bank",
+      "euro area inflation",
+      "European growth",
+      "Bank of England",
+      "UK inflation",
+      "UK labour"
+    ],
+    "rationale": "European range behaviour; smaller body but real zone evidence.",
+    "version": "instrument_v1",
+    "profile_id": "instrument_v1_EURGBP",
+    "fingerprint": "e828fb2f2866da298aa69f19e087e4f46d9ce7e7b0e08c72a5460bcd3e9fabb9",
+    "fitted": false,
+    "profitability_verified": false
+  },
+  {
+    "symbol": "EUR/AUD",
+    "group": "forex",
+    "playbooks": [
+      "trend_pullback",
+      "break_retest",
+      "range_reversal",
+      "countertrend_reclaim"
+    ],
+    "sessions": [
+      "Sydney",
+      "London"
+    ],
+    "stop_floor": 1.1,
+    "stop_ceiling": 3,
+    "stop_buffer": 0.18,
+    "breakout_lookback": 18,
+    "pullback_lookback": 6,
+    "minimum_efficiency": 0.24,
+    "maximum_reversal_efficiency": 0.32,
+    "minimum_body": 0.43,
+    "maximum_bar_atr": 1.9,
+    "maximum_extension_atr": 1.2,
+    "minimum_rr": 1.6,
+    "news_currencies": [
+      "EUR",
+      "AUD"
+    ],
+    "news_topics": [
+      "European Central Bank",
+      "euro area inflation",
+      "European growth",
+      "Reserve Bank of Australia",
+      "China",
+      "industrial metals"
+    ],
+    "rationale": "Europe versus China/Australia; wider structural stop.",
+    "version": "instrument_v1",
+    "profile_id": "instrument_v1_EURAUD",
+    "fingerprint": "08c702c2b4bacb083cc115dcb1d1d09d9e6f30dd3199ecab42363c0d1bfcef91",
+    "fitted": false,
+    "profitability_verified": false
+  },
+  {
+    "symbol": "EUR/CAD",
+    "group": "forex",
+    "playbooks": [
+      "trend_pullback",
+      "break_retest",
+      "range_reversal",
+      "countertrend_reclaim"
+    ],
+    "sessions": [
+      "London",
+      "New York"
+    ],
+    "stop_floor": 1.1,
+    "stop_ceiling": 3,
+    "stop_buffer": 0.18,
+    "breakout_lookback": 16,
+    "pullback_lookback": 6,
+    "minimum_efficiency": 0.24,
+    "maximum_reversal_efficiency": 0.32,
+    "minimum_body": 0.43,
+    "maximum_bar_atr": 1.9,
+    "maximum_extension_atr": 1.2,
+    "minimum_rr": 1.6,
+    "news_currencies": [
+      "EUR",
+      "CAD"
+    ],
+    "news_topics": [
+      "European Central Bank",
+      "euro area inflation",
+      "European growth",
+      "Bank of Canada",
+      "crude oil",
+      "Canadian employment"
+    ],
+    "rationale": "ECB versus Canadian policy and oil.",
+    "version": "instrument_v1",
+    "profile_id": "instrument_v1_EURCAD",
+    "fingerprint": "4bd0284c902feeb86b2764a9299beb914b693e020a29a5b33ac2ceedc1551079",
+    "fitted": false,
+    "profitability_verified": false
+  },
+  {
+    "symbol": "EUR/CHF",
+    "group": "forex",
+    "playbooks": [
+      "trend_pullback",
+      "break_retest",
+      "range_reversal",
+      "countertrend_reclaim"
+    ],
+    "sessions": [
+      "London"
+    ],
+    "stop_floor": 1,
+    "stop_ceiling": 3,
+    "stop_buffer": 0.18,
+    "breakout_lookback": 20,
+    "pullback_lookback": 7,
+    "minimum_efficiency": 0.2,
+    "maximum_reversal_efficiency": 0.35,
+    "minimum_body": 0.4,
+    "maximum_bar_atr": 1.9,
+    "maximum_extension_atr": 1.2,
+    "minimum_rr": 1.6,
+    "news_currencies": [
+      "EUR",
+      "CHF"
+    ],
+    "news_topics": [
+      "European Central Bank",
+      "euro area inflation",
+      "European growth",
+      "Swiss National Bank",
+      "safe haven",
+      "Swiss inflation"
+    ],
+    "rationale": "Slow European defensive cross; range confirmation.",
+    "version": "instrument_v1",
+    "profile_id": "instrument_v1_EURCHF",
+    "fingerprint": "16e335f11c62159e0a803c175fe2cea81d06cf0ceb4d574202c15701070ed038",
+    "fitted": false,
+    "profitability_verified": false
+  },
+  {
+    "symbol": "EUR/NZD",
+    "group": "forex",
+    "playbooks": [
+      "trend_pullback",
+      "break_retest",
+      "countertrend_reclaim"
+    ],
+    "sessions": [
+      "Sydney",
+      "London"
+    ],
+    "stop_floor": 1.2,
+    "stop_ceiling": 3,
+    "stop_buffer": 0.18,
+    "breakout_lookback": 20,
+    "pullback_lookback": 6,
+    "minimum_efficiency": 0.26,
+    "maximum_reversal_efficiency": 0.28,
+    "minimum_body": 0.47,
+    "maximum_bar_atr": 1.9,
+    "maximum_extension_atr": 1.2,
+    "minimum_rr": 1.6,
+    "news_currencies": [
+      "EUR",
+      "NZD"
+    ],
+    "news_topics": [
+      "European Central Bank",
+      "euro area inflation",
+      "European growth",
+      "Reserve Bank of New Zealand",
+      "dairy",
+      "New Zealand inflation"
+    ],
+    "rationale": "Wide-spread cross; restrained directional entries.",
+    "version": "instrument_v1",
+    "profile_id": "instrument_v1_EURNZD",
+    "fingerprint": "2cecd032de5786987c9c5c9a1de8dbe581f587dd85db39d8ebb7197b9c57dd83",
+    "fitted": false,
+    "profitability_verified": false
+  },
+  {
+    "symbol": "GBP/AUD",
+    "group": "forex",
+    "playbooks": [
+      "trend_pullback",
+      "break_retest",
+      "countertrend_reclaim"
+    ],
+    "sessions": [
+      "Sydney",
+      "London"
+    ],
+    "stop_floor": 1.3,
+    "stop_ceiling": 3,
+    "stop_buffer": 0.18,
+    "breakout_lookback": 20,
+    "pullback_lookback": 5,
+    "minimum_efficiency": 0.27,
+    "maximum_reversal_efficiency": 0.27,
+    "minimum_body": 0.48,
+    "maximum_bar_atr": 1.9,
+    "maximum_extension_atr": 1.2,
+    "minimum_rr": 1.6,
+    "news_currencies": [
+      "GBP",
+      "AUD"
+    ],
+    "news_topics": [
+      "Bank of England",
+      "UK inflation",
+      "UK labour",
+      "Reserve Bank of Australia",
+      "China",
+      "industrial metals"
+    ],
+    "rationale": "Sterling/Australia volatility needs stronger confirmation.",
+    "version": "instrument_v1",
+    "profile_id": "instrument_v1_GBPAUD",
+    "fingerprint": "222da941122dbf8bfdd71876281790aacd163e8555796428a31129aa6b9ece09",
+    "fitted": false,
+    "profitability_verified": false
+  },
+  {
+    "symbol": "GBP/CAD",
+    "group": "forex",
+    "playbooks": [
+      "trend_pullback",
+      "break_retest",
+      "countertrend_reclaim"
+    ],
+    "sessions": [
+      "London",
+      "New York"
+    ],
+    "stop_floor": 1.2,
+    "stop_ceiling": 3,
+    "stop_buffer": 0.18,
+    "breakout_lookback": 18,
+    "pullback_lookback": 5,
+    "minimum_efficiency": 0.26,
+    "maximum_reversal_efficiency": 0.28,
+    "minimum_body": 0.47,
+    "maximum_bar_atr": 1.9,
+    "maximum_extension_atr": 1.2,
+    "minimum_rr": 1.6,
+    "news_currencies": [
+      "GBP",
+      "CAD"
+    ],
+    "news_topics": [
+      "Bank of England",
+      "UK inflation",
+      "UK labour",
+      "Bank of Canada",
+      "crude oil",
+      "Canadian employment"
+    ],
+    "rationale": "Sterling and oil-sensitive CAD combination.",
+    "version": "instrument_v1",
+    "profile_id": "instrument_v1_GBPCAD",
+    "fingerprint": "2ad76f4157920710369a3f80ce22601c8ffafe6a2ae8850465976d43cfc9c05d",
+    "fitted": false,
+    "profitability_verified": false
+  },
+  {
+    "symbol": "GBP/CHF",
+    "group": "forex",
+    "playbooks": [
+      "trend_pullback",
+      "break_retest",
+      "countertrend_reclaim"
+    ],
+    "sessions": [
+      "London"
+    ],
+    "stop_floor": 1.2,
+    "stop_ceiling": 3,
+    "stop_buffer": 0.18,
+    "breakout_lookback": 18,
+    "pullback_lookback": 5,
+    "minimum_efficiency": 0.26,
+    "maximum_reversal_efficiency": 0.27,
+    "minimum_body": 0.48,
+    "maximum_bar_atr": 1.9,
+    "maximum_extension_atr": 1.2,
+    "minimum_rr": 1.6,
+    "news_currencies": [
+      "GBP",
+      "CHF"
+    ],
+    "news_topics": [
+      "Bank of England",
+      "UK inflation",
+      "UK labour",
+      "Swiss National Bank",
+      "safe haven",
+      "Swiss inflation"
+    ],
+    "rationale": "Sterling expansion versus defensive CHF.",
+    "version": "instrument_v1",
+    "profile_id": "instrument_v1_GBPCHF",
+    "fingerprint": "f53882d6a289e8f96e1b24c01eea1d317ea927d5d2ee52a61edef60a74d4fbc5",
+    "fitted": false,
+    "profitability_verified": false
+  },
+  {
+    "symbol": "GBP/NZD",
+    "group": "forex",
+    "playbooks": [
+      "trend_pullback",
+      "break_retest"
+    ],
+    "sessions": [
+      "Sydney",
+      "London"
+    ],
+    "stop_floor": 1.4,
+    "stop_ceiling": 3,
+    "stop_buffer": 0.18,
+    "breakout_lookback": 22,
+    "pullback_lookback": 6,
+    "minimum_efficiency": 0.29,
+    "maximum_reversal_efficiency": 0.24,
+    "minimum_body": 0.52,
+    "maximum_bar_atr": 1.9,
+    "maximum_extension_atr": 1.2,
+    "minimum_rr": 1.6,
+    "news_currencies": [
+      "GBP",
+      "NZD"
+    ],
+    "news_topics": [
+      "Bank of England",
+      "UK inflation",
+      "UK labour",
+      "Reserve Bank of New Zealand",
+      "dairy",
+      "New Zealand inflation"
+    ],
+    "rationale": "Wide spread and jump risk; no countertrend fallback.",
+    "version": "instrument_v1",
+    "profile_id": "instrument_v1_GBPNZD",
+    "fingerprint": "c796c2d7c79eca3e0c67dbe5c3184f84e428a0d0af10410c6f867687a562da75",
+    "fitted": false,
+    "profitability_verified": false
+  },
+  {
+    "symbol": "AUD/CAD",
+    "group": "forex",
+    "playbooks": [
+      "trend_pullback",
+      "break_retest",
+      "range_reversal",
+      "countertrend_reclaim"
+    ],
+    "sessions": [
+      "Sydney",
+      "London",
+      "New York"
+    ],
+    "stop_floor": 1,
+    "stop_ceiling": 3,
+    "stop_buffer": 0.18,
+    "breakout_lookback": 18,
+    "pullback_lookback": 7,
+    "minimum_efficiency": 0.22,
+    "maximum_reversal_efficiency": 0.35,
+    "minimum_body": 0.4,
+    "maximum_bar_atr": 1.9,
+    "maximum_extension_atr": 1.2,
+    "minimum_rr": 1.6,
+    "news_currencies": [
+      "AUD",
+      "CAD"
+    ],
+    "news_topics": [
+      "Reserve Bank of Australia",
+      "China",
+      "industrial metals",
+      "Bank of Canada",
+      "crude oil",
+      "Canadian employment"
+    ],
+    "rationale": "Commodity-currency relative value; oil/China news separated.",
+    "version": "instrument_v1",
+    "profile_id": "instrument_v1_AUDCAD",
+    "fingerprint": "ab1b175d44d4016ccb568f925ea17a774b877b86189e0e5dcbd9cf81f7f12dc5",
+    "fitted": false,
+    "profitability_verified": false
+  },
+  {
+    "symbol": "AUD/CHF",
+    "group": "forex",
+    "playbooks": [
+      "trend_pullback",
+      "break_retest",
+      "range_reversal",
+      "countertrend_reclaim"
+    ],
+    "sessions": [
+      "Sydney",
+      "London"
+    ],
+    "stop_floor": 1.1,
+    "stop_ceiling": 3,
+    "stop_buffer": 0.18,
+    "breakout_lookback": 18,
+    "pullback_lookback": 6,
+    "minimum_efficiency": 0.23,
+    "maximum_reversal_efficiency": 0.32,
+    "minimum_body": 0.43,
+    "maximum_bar_atr": 1.9,
+    "maximum_extension_atr": 1.2,
+    "minimum_rr": 1.6,
+    "news_currencies": [
+      "AUD",
+      "CHF"
+    ],
+    "news_topics": [
+      "Reserve Bank of Australia",
+      "China",
+      "industrial metals",
+      "Swiss National Bank",
+      "safe haven",
+      "Swiss inflation"
+    ],
+    "rationale": "Risk-on AUD versus defensive CHF.",
+    "version": "instrument_v1",
+    "profile_id": "instrument_v1_AUDCHF",
+    "fingerprint": "26e852f6dfc7cdf42449f63379a3ac4078f9360e0ea12b265050e91fef827d30",
+    "fitted": false,
+    "profitability_verified": false
+  },
+  {
+    "symbol": "AUD/NZD",
+    "group": "forex",
+    "playbooks": [
+      "trend_pullback",
+      "break_retest",
+      "range_reversal",
+      "countertrend_reclaim"
+    ],
+    "sessions": [
+      "Sydney"
+    ],
+    "stop_floor": 1,
+    "stop_ceiling": 3,
+    "stop_buffer": 0.18,
+    "breakout_lookback": 22,
+    "pullback_lookback": 8,
+    "minimum_efficiency": 0.2,
+    "maximum_reversal_efficiency": 0.4,
+    "minimum_body": 0.38,
+    "maximum_bar_atr": 1.9,
+    "maximum_extension_atr": 1.2,
+    "minimum_rr": 1.6,
+    "news_currencies": [
+      "AUD",
+      "NZD"
+    ],
+    "news_topics": [
+      "Reserve Bank of Australia",
+      "China",
+      "industrial metals",
+      "Reserve Bank of New Zealand",
+      "dairy",
+      "New Zealand inflation"
+    ],
+    "rationale": "Regional relative policy; range entries use confirmed pivots.",
+    "version": "instrument_v1",
+    "profile_id": "instrument_v1_AUDNZD",
+    "fingerprint": "f3c5d7e8c348e215c18532aa356425f62beeed374924dea5bccb21ab8a06c637",
+    "fitted": false,
+    "profitability_verified": false
+  },
+  {
+    "symbol": "NZD/CAD",
+    "group": "forex",
+    "playbooks": [
+      "trend_pullback",
+      "break_retest",
+      "range_reversal",
+      "countertrend_reclaim"
+    ],
+    "sessions": [
+      "Sydney",
+      "London",
+      "New York"
+    ],
+    "stop_floor": 1.1,
+    "stop_ceiling": 3,
+    "stop_buffer": 0.18,
+    "breakout_lookback": 20,
+    "pullback_lookback": 7,
+    "minimum_efficiency": 0.23,
+    "maximum_reversal_efficiency": 0.33,
+    "minimum_body": 0.43,
+    "maximum_bar_atr": 1.9,
+    "maximum_extension_atr": 1.2,
+    "minimum_rr": 1.6,
+    "news_currencies": [
+      "NZD",
+      "CAD"
+    ],
+    "news_topics": [
+      "Reserve Bank of New Zealand",
+      "dairy",
+      "New Zealand inflation",
+      "Bank of Canada",
+      "crude oil",
+      "Canadian employment"
+    ],
+    "rationale": "NZ policy versus Canadian oil cycle.",
+    "version": "instrument_v1",
+    "profile_id": "instrument_v1_NZDCAD",
+    "fingerprint": "c81990cdb4645a65447ed637245aecd7ac0cf29e6a0919154d10faddc58ec7ff",
+    "fitted": false,
+    "profitability_verified": false
+  },
+  {
+    "symbol": "NZD/CHF",
+    "group": "forex",
+    "playbooks": [
+      "trend_pullback",
+      "break_retest",
+      "countertrend_reclaim"
+    ],
+    "sessions": [
+      "Sydney",
+      "London"
+    ],
+    "stop_floor": 1.2,
+    "stop_ceiling": 3,
+    "stop_buffer": 0.18,
+    "breakout_lookback": 20,
+    "pullback_lookback": 6,
+    "minimum_efficiency": 0.25,
+    "maximum_reversal_efficiency": 0.28,
+    "minimum_body": 0.46,
+    "maximum_bar_atr": 1.9,
+    "maximum_extension_atr": 1.2,
+    "minimum_rr": 1.6,
+    "news_currencies": [
+      "NZD",
+      "CHF"
+    ],
+    "news_topics": [
+      "Reserve Bank of New Zealand",
+      "dairy",
+      "New Zealand inflation",
+      "Swiss National Bank",
+      "safe haven",
+      "Swiss inflation"
+    ],
+    "rationale": "Thin defensive cross; conservative reclaim permission.",
+    "version": "instrument_v1",
+    "profile_id": "instrument_v1_NZDCHF",
+    "fingerprint": "217ed1323a614857a1ef77f2e8467c7dbab247d76c0473c6d25693a0d7441f2d",
+    "fitted": false,
+    "profitability_verified": false
+  },
+  {
+    "symbol": "CAD/CHF",
+    "group": "forex",
+    "playbooks": [
+      "trend_pullback",
+      "break_retest",
+      "range_reversal",
+      "countertrend_reclaim"
+    ],
+    "sessions": [
+      "London",
+      "New York"
+    ],
+    "stop_floor": 1.1,
+    "stop_ceiling": 3,
+    "stop_buffer": 0.18,
+    "breakout_lookback": 18,
+    "pullback_lookback": 6,
+    "minimum_efficiency": 0.23,
+    "maximum_reversal_efficiency": 0.32,
+    "minimum_body": 0.43,
+    "maximum_bar_atr": 1.9,
+    "maximum_extension_atr": 1.2,
+    "minimum_rr": 1.6,
+    "news_currencies": [
+      "CAD",
+      "CHF"
+    ],
+    "news_topics": [
+      "Bank of Canada",
+      "crude oil",
+      "Canadian employment",
+      "Swiss National Bank",
+      "safe haven",
+      "Swiss inflation"
+    ],
+    "rationale": "Oil and safe-haven competition.",
+    "version": "instrument_v1",
+    "profile_id": "instrument_v1_CADCHF",
+    "fingerprint": "beeaad6d1c297b3f908e032adb8062a6cf8f2a8591062bd530e5f06658035e72",
+    "fitted": false,
+    "profitability_verified": false
+  },
+  {
+    "symbol": "USD/NOK",
+    "group": "forex",
+    "playbooks": [
+      "trend_pullback",
+      "break_retest"
+    ],
+    "sessions": [
+      "London",
+      "New York"
+    ],
+    "stop_floor": 1.4,
+    "stop_ceiling": 3,
+    "stop_buffer": 0.18,
+    "breakout_lookback": 24,
+    "pullback_lookback": 6,
+    "minimum_efficiency": 0.28,
+    "maximum_reversal_efficiency": 0.22,
+    "minimum_body": 0.52,
+    "maximum_bar_atr": 1.9,
+    "maximum_extension_atr": 1.2,
+    "minimum_rr": 1.6,
+    "news_currencies": [
+      "USD",
+      "NOK"
+    ],
+    "news_topics": [
+      "Federal Reserve",
+      "inflation",
+      "employment",
+      "treasury yields",
+      "Norges Bank",
+      "Brent",
+      "Norwegian inflation"
+    ],
+    "rationale": "Thin oil-linked Nordic pair; avoid dip catching.",
+    "version": "instrument_v1",
+    "profile_id": "instrument_v1_USDNOK",
+    "fingerprint": "46989936cbe37c85383e46044bb9a54924d72c7712442915a5562c400fec76b7",
+    "fitted": false,
+    "profitability_verified": false
+  },
+  {
+    "symbol": "USD/SEK",
+    "group": "forex",
+    "playbooks": [
+      "trend_pullback",
+      "break_retest"
+    ],
+    "sessions": [
+      "London",
+      "New York"
+    ],
+    "stop_floor": 1.3,
+    "stop_ceiling": 3,
+    "stop_buffer": 0.18,
+    "breakout_lookback": 22,
+    "pullback_lookback": 6,
+    "minimum_efficiency": 0.27,
+    "maximum_reversal_efficiency": 0.24,
+    "minimum_body": 0.5,
+    "maximum_bar_atr": 1.9,
+    "maximum_extension_atr": 1.2,
+    "minimum_rr": 1.6,
+    "news_currencies": [
+      "USD",
+      "SEK"
+    ],
+    "news_topics": [
+      "Federal Reserve",
+      "inflation",
+      "employment",
+      "treasury yields",
+      "Sveriges Riksbank",
+      "Swedish inflation",
+      "European manufacturing"
+    ],
+    "rationale": "Nordic liquidity and US/Swedish policy divergence.",
+    "version": "instrument_v1",
+    "profile_id": "instrument_v1_USDSEK",
+    "fingerprint": "c558933bb4c0d7e7b3de6a6858f7acdf6e9935ddaf7ed6ac5890f0fe78ba3029",
+    "fitted": false,
+    "profitability_verified": false
+  },
+  {
+    "symbol": "EUR/SEK",
+    "group": "forex",
+    "playbooks": [
+      "trend_pullback",
+      "break_retest"
+    ],
+    "sessions": [
+      "London"
+    ],
+    "stop_floor": 1.3,
+    "stop_ceiling": 3,
+    "stop_buffer": 0.18,
+    "breakout_lookback": 24,
+    "pullback_lookback": 7,
+    "minimum_efficiency": 0.26,
+    "maximum_reversal_efficiency": 0.24,
+    "minimum_body": 0.48,
+    "maximum_bar_atr": 1.9,
+    "maximum_extension_atr": 1.2,
+    "minimum_rr": 1.6,
+    "news_currencies": [
+      "EUR",
+      "SEK"
+    ],
+    "news_topics": [
+      "European Central Bank",
+      "euro area inflation",
+      "European growth",
+      "Sveriges Riksbank",
+      "Swedish inflation",
+      "European manufacturing"
+    ],
+    "rationale": "European/Nordic hours only; patient structural retest.",
+    "version": "instrument_v1",
+    "profile_id": "instrument_v1_EURSEK",
+    "fingerprint": "b599709d7b243a0f6d26bde80edc21b5bcfaf11242ca36aa37c6b56492940982",
+    "fitted": false,
+    "profitability_verified": false
+  },
+  {
+    "symbol": "EUR/NOK",
+    "group": "forex",
+    "playbooks": [
+      "trend_pullback",
+      "break_retest"
+    ],
+    "sessions": [
+      "London"
+    ],
+    "stop_floor": 1.4,
+    "stop_ceiling": 3,
+    "stop_buffer": 0.18,
+    "breakout_lookback": 24,
+    "pullback_lookback": 7,
+    "minimum_efficiency": 0.28,
+    "maximum_reversal_efficiency": 0.22,
+    "minimum_body": 0.5,
+    "maximum_bar_atr": 1.9,
+    "maximum_extension_atr": 1.2,
+    "minimum_rr": 1.6,
+    "news_currencies": [
+      "EUR",
+      "NOK"
+    ],
+    "news_topics": [
+      "European Central Bank",
+      "euro area inflation",
+      "European growth",
+      "Norges Bank",
+      "Brent",
+      "Norwegian inflation"
+    ],
+    "rationale": "European oil-linked cross; no automatic reversal.",
+    "version": "instrument_v1",
+    "profile_id": "instrument_v1_EURNOK",
+    "fingerprint": "3848bac6b51fdf6e171112601fdf2a72035b90d1917bff4c4bac371bbf132ca2",
+    "fitted": false,
+    "profitability_verified": false
+  },
+  {
+    "symbol": "GBP/SEK",
+    "group": "forex",
+    "playbooks": [
+      "trend_pullback",
+      "break_retest"
+    ],
+    "sessions": [
+      "London"
+    ],
+    "stop_floor": 1.5,
+    "stop_ceiling": 3,
+    "stop_buffer": 0.18,
+    "breakout_lookback": 26,
+    "pullback_lookback": 6,
+    "minimum_efficiency": 0.3,
+    "maximum_reversal_efficiency": 0.2,
+    "minimum_body": 0.54,
+    "maximum_bar_atr": 1.9,
+    "maximum_extension_atr": 1.2,
+    "minimum_rr": 1.6,
+    "news_currencies": [
+      "GBP",
+      "SEK"
+    ],
+    "news_topics": [
+      "Bank of England",
+      "UK inflation",
+      "UK labour",
+      "Sveriges Riksbank",
+      "Swedish inflation",
+      "European manufacturing"
+    ],
+    "rationale": "Wide-spread cross; strongest expansion guard.",
+    "version": "instrument_v1",
+    "profile_id": "instrument_v1_GBPSEK",
+    "fingerprint": "a5f5e5ef5227e3972de8a7d96a254d87569e5607ed26b6246398d0c87596e698",
+    "fitted": false,
+    "profitability_verified": false
+  },
+  {
+    "symbol": "XAU/USD",
+    "group": "metals",
+    "playbooks": [
+      "range_reversal",
+      "trend_pullback",
+      "break_retest",
+      "countertrend_reclaim"
+    ],
+    "sessions": [
+      "London",
+      "New York"
+    ],
+    "stop_floor": 1.2,
+    "stop_ceiling": 3.2,
+    "stop_buffer": 0.22,
+    "breakout_lookback": 16,
+    "pullback_lookback": 5,
+    "minimum_efficiency": 0.22,
+    "maximum_reversal_efficiency": 0.38,
+    "minimum_body": 0.4,
+    "maximum_bar_atr": 2,
+    "maximum_extension_atr": 1.1,
+    "minimum_rr": 1.7,
+    "news_currencies": [
+      "USD"
+    ],
+    "news_topics": [
+      "gold",
+      "bullion",
+      "real yields",
+      "central bank gold",
+      "mining",
+      "Federal Reserve"
+    ],
+    "rationale": "Gold uses zone sweep/reclaim, real yields and central-bank bullion topics.",
+    "version": "instrument_v1",
+    "profile_id": "instrument_v1_XAUUSD",
+    "fingerprint": "9d72b5d0ac2ca1a72e01bca6013c1f411dfa01d7af1d59683f6232404c09474d",
+    "fitted": false,
+    "profitability_verified": false
+  },
+  {
+    "symbol": "XAG/USD",
+    "group": "metals",
+    "playbooks": [
+      "range_reversal",
+      "trend_pullback",
+      "break_retest",
+      "countertrend_reclaim"
+    ],
+    "sessions": [
+      "London",
+      "New York"
+    ],
+    "stop_floor": 1.5,
+    "stop_ceiling": 3.5,
+    "stop_buffer": 0.28,
+    "breakout_lookback": 20,
+    "pullback_lookback": 6,
+    "minimum_efficiency": 0.25,
+    "maximum_reversal_efficiency": 0.3,
+    "minimum_body": 0.45,
+    "maximum_bar_atr": 1.9,
+    "maximum_extension_atr": 1,
+    "minimum_rr": 1.8,
+    "news_currencies": [
+      "USD"
+    ],
+    "news_topics": [
+      "silver",
+      "industrial demand",
+      "solar",
+      "mining",
+      "China",
+      "real yields"
+    ],
+    "rationale": "Silver has a wider stop, stricter reversal and industrial-demand routing.",
+    "version": "instrument_v1",
+    "profile_id": "instrument_v1_XAGUSD",
+    "fingerprint": "33ebc6a64905da4020caff65f9b17058e0b7e21ef25241899ed35dc18d550ec7",
+    "fitted": false,
+    "profitability_verified": false
+  },
+  {
+    "symbol": "WTI",
+    "group": "energy",
+    "playbooks": [
+      "break_retest",
+      "trend_pullback",
+      "countertrend_reclaim"
+    ],
+    "sessions": [
+      "London",
+      "New York"
+    ],
+    "stop_floor": 1.4,
+    "stop_ceiling": 3.6,
+    "stop_buffer": 0.28,
+    "breakout_lookback": 18,
+    "pullback_lookback": 5,
+    "minimum_efficiency": 0.26,
+    "maximum_reversal_efficiency": 0.3,
+    "minimum_body": 0.45,
+    "maximum_bar_atr": 1.9,
+    "maximum_extension_atr": 1.1,
+    "minimum_rr": 1.8,
+    "news_currencies": [
+      "USD"
+    ],
+    "news_topics": [
+      "crude",
+      "oil",
+      "EIA",
+      "inventories",
+      "refinery",
+      "Gulf of Mexico",
+      "hurricane"
+    ],
+    "rationale": "US crude uses inventory/refinery and Gulf supply evidence.",
+    "version": "instrument_v1",
+    "profile_id": "instrument_v1_WTI",
+    "fingerprint": "4b1350f60551761bab9a5e6016778ef1dcaa8ca050a02b98374dbe387ee3227d",
+    "fitted": false,
+    "profitability_verified": false
+  },
+  {
+    "symbol": "BRENT",
+    "group": "energy",
+    "playbooks": [
+      "break_retest",
+      "trend_pullback",
+      "countertrend_reclaim"
+    ],
+    "sessions": [
+      "London",
+      "New York"
+    ],
+    "stop_floor": 1.4,
+    "stop_ceiling": 3.6,
+    "stop_buffer": 0.25,
+    "breakout_lookback": 20,
+    "pullback_lookback": 6,
+    "minimum_efficiency": 0.25,
+    "maximum_reversal_efficiency": 0.32,
+    "minimum_body": 0.44,
+    "maximum_bar_atr": 1.9,
+    "maximum_extension_atr": 1.1,
+    "minimum_rr": 1.8,
+    "news_currencies": [
+      "USD"
+    ],
+    "news_topics": [
+      "brent",
+      "crude",
+      "OPEC",
+      "shipping",
+      "North Sea",
+      "supply",
+      "hurricane"
+    ],
+    "rationale": "Brent follows global supply, shipping and OPEC context.",
+    "version": "instrument_v1",
+    "profile_id": "instrument_v1_BRENT",
+    "fingerprint": "0867f98e859941e61d9677e8aa0dd4170ecb8b297b8dd2710363d7edb3728a76",
+    "fitted": false,
+    "profitability_verified": false
+  },
+  {
+    "symbol": "NATGAS",
+    "group": "energy",
+    "playbooks": [
+      "break_retest",
+      "trend_pullback",
+      "range_reversal"
+    ],
+    "sessions": [
+      "London",
+      "New York"
+    ],
+    "stop_floor": 1.8,
+    "stop_ceiling": 4,
+    "stop_buffer": 0.35,
+    "breakout_lookback": 24,
+    "pullback_lookback": 7,
+    "minimum_efficiency": 0.3,
+    "maximum_reversal_efficiency": 0.24,
+    "minimum_body": 0.5,
+    "maximum_bar_atr": 1.6,
+    "maximum_extension_atr": 0.9,
+    "minimum_rr": 1.9,
+    "news_currencies": [
+      "USD"
+    ],
+    "news_topics": [
+      "natural gas",
+      "LNG",
+      "storage",
+      "weather",
+      "heating",
+      "hurricane"
+    ],
+    "rationale": "Gas uses storage/weather topics and does not use a falling-market reclaim entry.",
+    "version": "instrument_v1",
+    "profile_id": "instrument_v1_NATGAS",
+    "fingerprint": "f9f5517f1a65e526c3776f0057134799d25caa30ed34737fb251aaaa869ff0c7",
+    "fitted": false,
+    "profitability_verified": false
+  },
+  {
+    "symbol": "NAS100",
+    "group": "indices",
+    "playbooks": [
+      "opening_range",
+      "trend_pullback",
+      "break_retest",
+      "countertrend_reclaim"
+    ],
+    "sessions": [
+      "USCash"
+    ],
+    "stop_floor": 1.2,
+    "stop_ceiling": 3.2,
+    "stop_buffer": 0.22,
+    "breakout_lookback": 16,
+    "pullback_lookback": 5,
+    "minimum_efficiency": 0.24,
+    "maximum_reversal_efficiency": 0.3,
+    "minimum_body": 0.45,
+    "maximum_bar_atr": 1.8,
+    "maximum_extension_atr": 1,
+    "minimum_rr": 1.6,
+    "news_currencies": [
+      "USD"
+    ],
+    "news_topics": [
+      "technology",
+      "semiconductor",
+      "earnings",
+      "Nasdaq",
+      "artificial intelligence",
+      "Federal Reserve"
+    ],
+    "rationale": "Technology/rates; opening-range, intraday pullback and confirmed recovery.",
+    "version": "instrument_v1",
+    "profile_id": "instrument_v1_NAS100",
+    "fingerprint": "9d090edf095016fd67cf75dfd701d6f03cddc79b9cffc1243048dbee89dff18f",
+    "fitted": false,
+    "profitability_verified": false
+  },
+  {
+    "symbol": "SPX500",
+    "group": "indices",
+    "playbooks": [
+      "opening_range",
+      "trend_pullback",
+      "break_retest",
+      "countertrend_reclaim"
+    ],
+    "sessions": [
+      "USCash"
+    ],
+    "stop_floor": 1,
+    "stop_ceiling": 3,
+    "stop_buffer": 0.2,
+    "breakout_lookback": 18,
+    "pullback_lookback": 6,
+    "minimum_efficiency": 0.22,
+    "maximum_reversal_efficiency": 0.35,
+    "minimum_body": 0.42,
+    "maximum_bar_atr": 1.9,
+    "maximum_extension_atr": 1.1,
+    "minimum_rr": 1.6,
+    "news_currencies": [
+      "USD"
+    ],
+    "news_topics": [
+      "S&P",
+      "earnings",
+      "US equities",
+      "Federal Reserve",
+      "credit",
+      "growth"
+    ],
+    "rationale": "Broad US equities; sector-wide growth and credit context.",
+    "version": "instrument_v1",
+    "profile_id": "instrument_v1_SPX500",
+    "fingerprint": "2ad576d0f4ab295ab2f805de2b92929f5f454eb7549c55e63e09dfb13e8014ff",
+    "fitted": false,
+    "profitability_verified": false
+  },
+  {
+    "symbol": "US30",
+    "group": "indices",
+    "playbooks": [
+      "opening_range",
+      "trend_pullback",
+      "break_retest",
+      "countertrend_reclaim"
+    ],
+    "sessions": [
+      "USCash"
+    ],
+    "stop_floor": 1.3,
+    "stop_ceiling": 3.4,
+    "stop_buffer": 0.25,
+    "breakout_lookback": 20,
+    "pullback_lookback": 5,
+    "minimum_efficiency": 0.25,
+    "maximum_reversal_efficiency": 0.28,
+    "minimum_body": 0.46,
+    "maximum_bar_atr": 1.8,
+    "maximum_extension_atr": 1,
+    "minimum_rr": 1.6,
+    "news_currencies": [
+      "USD"
+    ],
+    "news_topics": [
+      "Dow",
+      "industrial",
+      "manufacturing",
+      "earnings",
+      "trade",
+      "Federal Reserve"
+    ],
+    "rationale": "Industrial price-weighted index with wider structural swings.",
+    "version": "instrument_v1",
+    "profile_id": "instrument_v1_US30",
+    "fingerprint": "a2b97c1ef56cd46069e3523583bcbc8dc107f498fff1407536abe3cc299d6d7b",
+    "fitted": false,
+    "profitability_verified": false
+  },
+  {
+    "symbol": "GER40",
+    "group": "indices",
+    "playbooks": [
+      "opening_range",
+      "trend_pullback",
+      "break_retest",
+      "countertrend_reclaim"
+    ],
+    "sessions": [
+      "EUCash"
+    ],
+    "stop_floor": 1.2,
+    "stop_ceiling": 3.2,
+    "stop_buffer": 0.22,
+    "breakout_lookback": 16,
+    "pullback_lookback": 5,
+    "minimum_efficiency": 0.24,
+    "maximum_reversal_efficiency": 0.3,
+    "minimum_body": 0.45,
+    "maximum_bar_atr": 1.8,
+    "maximum_extension_atr": 1,
+    "minimum_rr": 1.6,
+    "news_currencies": [
+      "EUR",
+      "USD"
+    ],
+    "news_topics": [
+      "Germany",
+      "DAX",
+      "automotive",
+      "manufacturing",
+      "European Central Bank",
+      "energy"
+    ],
+    "rationale": "German export/manufacturing and European rates; local cash clock.",
+    "version": "instrument_v1",
+    "profile_id": "instrument_v1_GER40",
+    "fingerprint": "c02ccf751b0a2388b6a87dea5ee6373fc6846876440ad32f461c743e466f1271",
+    "fitted": false,
+    "profitability_verified": false
+  },
+  {
+    "symbol": "FRA40",
+    "group": "indices",
+    "playbooks": [
+      "opening_range",
+      "trend_pullback",
+      "break_retest",
+      "countertrend_reclaim"
+    ],
+    "sessions": [
+      "EUCash"
+    ],
+    "stop_floor": 1.1,
+    "stop_ceiling": 3.1,
+    "stop_buffer": 0.22,
+    "breakout_lookback": 18,
+    "pullback_lookback": 6,
+    "minimum_efficiency": 0.23,
+    "maximum_reversal_efficiency": 0.32,
+    "minimum_body": 0.43,
+    "maximum_bar_atr": 1.9,
+    "maximum_extension_atr": 1,
+    "minimum_rr": 1.6,
+    "news_currencies": [
+      "EUR",
+      "USD"
+    ],
+    "news_topics": [
+      "France",
+      "CAC",
+      "luxury",
+      "consumer",
+      "European Central Bank"
+    ],
+    "rationale": "French luxury/consumer exposure rather than a copied German entry profile.",
+    "version": "instrument_v1",
+    "profile_id": "instrument_v1_FRA40",
+    "fingerprint": "824223e91c1b1f6c5f0d7d7753dc11fca91be00a263409f9e5971d643deb51f9",
+    "fitted": false,
+    "profitability_verified": false
+  },
+  {
+    "symbol": "EU50",
+    "group": "indices",
+    "playbooks": [
+      "opening_range",
+      "trend_pullback",
+      "break_retest",
+      "countertrend_reclaim"
+    ],
+    "sessions": [
+      "EUCash"
+    ],
+    "stop_floor": 1,
+    "stop_ceiling": 3,
+    "stop_buffer": 0.2,
+    "breakout_lookback": 20,
+    "pullback_lookback": 6,
+    "minimum_efficiency": 0.22,
+    "maximum_reversal_efficiency": 0.34,
+    "minimum_body": 0.42,
+    "maximum_bar_atr": 1.9,
+    "maximum_extension_atr": 1.1,
+    "minimum_rr": 1.6,
+    "news_currencies": [
+      "EUR",
+      "USD"
+    ],
+    "news_topics": [
+      "euro area",
+      "Euro Stoxx",
+      "banks",
+      "European Central Bank",
+      "credit"
+    ],
+    "rationale": "Pan-European banks and policy exposure; slower range confirmation.",
+    "version": "instrument_v1",
+    "profile_id": "instrument_v1_EU50",
+    "fingerprint": "4769a534cc999af30e7081a914f06c275cde59ef0da2f58cc77c32a2e9ee423e",
+    "fitted": false,
+    "profitability_verified": false
+  },
+  {
+    "symbol": "UK100",
+    "group": "indices",
+    "playbooks": [
+      "opening_range",
+      "trend_pullback",
+      "break_retest",
+      "countertrend_reclaim"
+    ],
+    "sessions": [
+      "UKCash"
+    ],
+    "stop_floor": 1.1,
+    "stop_ceiling": 3.1,
+    "stop_buffer": 0.22,
+    "breakout_lookback": 20,
+    "pullback_lookback": 7,
+    "minimum_efficiency": 0.22,
+    "maximum_reversal_efficiency": 0.34,
+    "minimum_body": 0.42,
+    "maximum_bar_atr": 1.9,
+    "maximum_extension_atr": 1,
+    "minimum_rr": 1.6,
+    "news_currencies": [
+      "GBP",
+      "USD"
+    ],
+    "news_topics": [
+      "UK",
+      "FTSE",
+      "sterling",
+      "oil",
+      "mining",
+      "Bank of England"
+    ],
+    "rationale": "Commodity-heavy UK index with sterling and oil topics.",
+    "version": "instrument_v1",
+    "profile_id": "instrument_v1_UK100",
+    "fingerprint": "f70b2ad0417b7a47beca1553e3cf603f89d100a6ac13997867b8de02f573d0b3",
+    "fitted": false,
+    "profitability_verified": false
+  },
+  {
+    "symbol": "JPN225",
+    "group": "indices",
+    "playbooks": [
+      "opening_range",
+      "trend_pullback",
+      "break_retest",
+      "countertrend_reclaim"
+    ],
+    "sessions": [
+      "JapanCash"
+    ],
+    "stop_floor": 1.3,
+    "stop_ceiling": 3.4,
+    "stop_buffer": 0.26,
+    "breakout_lookback": 18,
+    "pullback_lookback": 5,
+    "minimum_efficiency": 0.25,
+    "maximum_reversal_efficiency": 0.28,
+    "minimum_body": 0.46,
+    "maximum_bar_atr": 1.8,
+    "maximum_extension_atr": 1,
+    "minimum_rr": 1.6,
+    "news_currencies": [
+      "JPY",
+      "USD"
+    ],
+    "news_topics": [
+      "Japan",
+      "Nikkei",
+      "yen",
+      "export",
+      "Bank of Japan",
+      "intervention"
+    ],
+    "rationale": "Japanese exporters and yen; Tokyo clock and lunch break.",
+    "version": "instrument_v1",
+    "profile_id": "instrument_v1_JPN225",
+    "fingerprint": "a1861309911ee63ea6fb20bd2cbce867e0d41e6488aa51e6ba4d5132fa41c7f5",
+    "fitted": false,
+    "profitability_verified": false
+  },
+  {
+    "symbol": "HK50",
+    "group": "indices",
+    "playbooks": [
+      "opening_range",
+      "trend_pullback",
+      "break_retest",
+      "countertrend_reclaim"
+    ],
+    "sessions": [
+      "HKCash"
+    ],
+    "stop_floor": 1.5,
+    "stop_ceiling": 3.7,
+    "stop_buffer": 0.3,
+    "breakout_lookback": 22,
+    "pullback_lookback": 5,
+    "minimum_efficiency": 0.28,
+    "maximum_reversal_efficiency": 0.25,
+    "minimum_body": 0.5,
+    "maximum_bar_atr": 1.7,
+    "maximum_extension_atr": 0.9,
+    "minimum_rr": 1.7,
+    "news_currencies": [
+      "HKD",
+      "CNY",
+      "USD"
+    ],
+    "news_topics": [
+      "Hong Kong",
+      "China",
+      "PBoC",
+      "property",
+      "Hang Seng",
+      "technology"
+    ],
+    "rationale": "China/Hong Kong headline sensitivity with strict extension guard.",
+    "version": "instrument_v1",
+    "profile_id": "instrument_v1_HK50",
+    "fingerprint": "495d39a70a242bf1dd631f41f14deaf9a3cbc7207f99607a7ef44f9090f1e920",
+    "fitted": false,
+    "profitability_verified": false
+  },
+  {
+    "symbol": "AUS200",
+    "group": "indices",
+    "playbooks": [
+      "opening_range",
+      "trend_pullback",
+      "break_retest",
+      "countertrend_reclaim"
+    ],
+    "sessions": [
+      "AustraliaCash"
+    ],
+    "stop_floor": 1.2,
+    "stop_ceiling": 3.2,
+    "stop_buffer": 0.24,
+    "breakout_lookback": 20,
+    "pullback_lookback": 6,
+    "minimum_efficiency": 0.24,
+    "maximum_reversal_efficiency": 0.3,
+    "minimum_body": 0.44,
+    "maximum_bar_atr": 1.8,
+    "maximum_extension_atr": 1,
+    "minimum_rr": 1.6,
+    "news_currencies": [
+      "AUD",
+      "USD"
+    ],
+    "news_topics": [
+      "Australia",
+      "ASX",
+      "mining",
+      "iron ore",
+      "China",
+      "Reserve Bank of Australia"
+    ],
+    "rationale": "Australian miners/banks; Sydney DST and China demand.",
+    "version": "instrument_v1",
+    "profile_id": "instrument_v1_AUS200",
+    "fingerprint": "9928cecba9c534c96143e544eabd7cfe1180af5d229e1598fc68c48cedd7b4c1",
+    "fitted": false,
+    "profitability_verified": false
+  }
+]

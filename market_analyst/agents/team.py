@@ -29,12 +29,26 @@ def feedback_round(candidate, findings):
              {'sample': sample, 'mean_r': mean, 'instruction': 'TEST_FILTER_IN_SEPARATE_PAPER_LAB'})
         send('strategy', 'performance', 'FILTER_HYPOTHESES',
              ['confidence_72', 'stop_atr_125', 'family_confirmation_v1'])
-    if candidate.strategy_id.startswith('family_v2_'):
+    if candidate.strategy_id.startswith(('family_v2_','instrument_v1_')):
         send('strategy', 'risk_manager', 'FAMILY_SPECIFIC_PLAN',
              dict(strategy_id=candidate.strategy_id, evidence=candidate.strategy_evidence))
         send('performance', 'supervisor', 'VERSIONED_FORWARD_VALIDATION',
              dict(strategy_id=candidate.strategy_id, matched_cohort=cohort,
                   automatic_promotion=False))
+    if candidate.strategy_id.startswith('instrument_v1_'):
+        send('macro_news','strategy','INSTRUMENT_NEWS_ROUTING',
+             dict(coverage=candidate.news_context.get('source_coverage'),
+                  digest=candidate.news_context.get('digest'),no_direction_from_headline=True))
+        send('strategy','execution','INSTRUMENT_ENTRY_PROOF',
+             dict(setup=candidate.strategy_evidence.get('setup'),
+                  countertrend=candidate.strategy_evidence.get('countertrend'),
+                  actual_h1_trend=candidate.trend,
+                  profile_fingerprint=candidate.strategy_evidence.get('profile_fingerprint')))
+        send('trade_manager','risk_manager','SHARED_CURRENCY_EXPOSURE',
+             candidate.portfolio_context)
+        send('performance','all','RESEARCH_NOTE_REQUIRED',
+             dict(test='MATCHED_VERSION_SYMBOL_SIDE_REGIME_COST_MODEL',
+                  tune_automatically=False,required_closed=30))
     trials=metrics.get('exit_trials')
     if isinstance(trials,dict):
         send('performance','strategy','MATCHED_EXIT_COMPARISON',
