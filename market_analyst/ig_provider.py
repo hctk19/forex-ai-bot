@@ -527,7 +527,7 @@ class IGMarketDataProvider:
             )
             if missing and market_open:
                 is_gap_repair = True
-                source_limit = min(source_limit, missing + 2)
+                source_limit = min(limit + 2, 60, max(source_limit, missing + 2))
                 self._metrics["gap_repairs"] += 1
                 LOG.info(
                     "IG_STREAM_GAP | symbol=%s | from=%s | to=%s | missing_bars=%s",
@@ -573,6 +573,8 @@ class IGMarketDataProvider:
         delta = tuple(_parse_prices(
             payload.get("prices", ()), seconds, datetime.now(UTC),
         )[-limit:])
+        if not delta and timeframe in {Timeframe.M5,Timeframe.M15}:
+            delta=self._recover_empty_intraday(market,timeframe,seconds,source_limit,payload)
         if not delta:
             exc = IGUnavailable(
                 f"IG_HISTORICAL_UNAVAILABLE | symbol={symbol} | timeframe={timeframe.value}",
@@ -601,6 +603,43 @@ class IGMarketDataProvider:
             candles[-1].timestamp.isoformat(), len(delta),
         )
         return tuple(candles[-limit:])
+
+    def _recover_empty_intraday(self,market,timeframe,seconds,source_limit,payload):
+        """One bounded UTC v3 read when the v2 tail contains no usable closes."""
+        rows=payload.get("prices",())
+        rows=rows if isinstance(rows,(list,tuple)) else ()
+        latest=next((r for r in reversed(rows) if isinstance(r,Mapping)),{})
+        LOG.warning("IG_INTRADAY_EMPTY_TAIL | symbol=%s | timeframe=%s | rows=%s | "
+                    "latest_utc=%s | latest_local=%s | action=TRY_UTC_V3",
+                    market.canonical_symbol,timeframe.value,len(rows),
+                    _safe_diagnostic(str(latest.get("snapshotTimeUTC","missing")),())[:48],
+                    _safe_diagnostic(str(latest.get("snapshotTime","missing")),())[:48])
+        points=min(60,max(6,source_limit))
+        if (not self._historical_network_permitted(market.canonical_symbol,timeframe)
+                or not self._bootstrap_network_permitted(points,gap_repair=True)):
+            return ()
+        self._metrics["historical_requests"]+=1
+        self._metrics["historical_points_requested"]+=points
+        resolution=self._SOURCE[timeframe][0]
+        path="/prices/"+quote(market.ig_epic,safe="")+"?"+urlencode(dict(
+            resolution=resolution,max=points,pageSize=points,pageNumber=1))
+        try:
+            result=self._request("GET",path,version="3")
+        except IGUnavailable as exc:
+            if _is_historical_allowance_error(exc.error_code):
+                self._metrics["historical_403"]+=1
+                self._historical_symbols_affected.add(market.canonical_symbol)
+                self._open_historical_circuit()
+            self._log_price_error(market.canonical_symbol,market,timeframe,resolution,exc)
+            return ()
+        prices=result.get("prices",())
+        utc_rows=[r for r in prices if isinstance(r,Mapping) and r.get("snapshotTimeUTC")] if isinstance(prices,(list,tuple)) else []
+        candles=_parse_prices(utc_rows,seconds,datetime.now(UTC))
+        LOG.info("IG_INTRADAY_RECOVERY | symbol=%s | timeframe=%s | endpoint_version=3 | "
+                 "rows=%s | completed=%s | latest=%s",
+                 market.canonical_symbol,timeframe.value,len(utc_rows),len(candles),
+                 candles[-1].timestamp.isoformat() if candles else "missing")
+        return candles
 
     def _maintain_sparse_close(
         self, symbol: str, timeframe: Timeframe, limit: int,
