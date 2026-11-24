@@ -382,6 +382,15 @@ class AdditionalAgentProof(unittest.TestCase):
         self.assertIn("V3_INSTRUMENT_STRATEGIES_ENABLED",ast.unparse(guard))
         self.assertNotIn("V3_INSTRUMENT_STRATEGIES_ENABLED",
                          "\n".join(ast.unparse(n) for n in module.body if n is not guard))
+        import runpy,sys
+        from types import SimpleNamespace as NS
+        observed=[]
+        with patch.dict(os.environ),patch.dict(sys.modules,{"scanner":NS(main=lambda:observed.append(os.environ.get("V3_INSTRUMENT_STRATEGIES_ENABLED")))}):
+            os.environ.pop("V3_INSTRUMENT_STRATEGIES_ENABLED",None)
+            runpy.run_path(str(Path(__file__).parents[1]/"main.py"),run_name="__main__")
+            self.assertEqual(observed,["true"])
+            self.assertNotIn("V3_INSTRUMENT_STRATEGIES_ENABLED",os.environ)
+
 
 class ProductionWiring(unittest.TestCase):
     def test_instrument_flag_routes_legacy_wait_without_family_flag(self):
