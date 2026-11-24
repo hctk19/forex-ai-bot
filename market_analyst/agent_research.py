@@ -7,6 +7,7 @@ from datetime import timedelta
 import json
 import logging
 import sqlite3
+from math import isfinite
 
 LOG = logging.getLogger(__name__)
 ROLES = ('market_scanner','strategy','macro_news','execution','risk_manager',
@@ -61,7 +62,9 @@ def record(db, review, now):
     try:
         for result,raw in db.execute("SELECT net_r,review_json FROM v3_paper_trades WHERE symbol=? AND status='CLOSED'",
                                      (review['symbol'],)):
-            if json.loads(raw).get('strategy_id')==strategy: outcomes.append(result)
+            try:matched=json.loads(raw).get('strategy_id')==strategy
+            except (TypeError,ValueError):matched=False
+            if matched and type(result) in (int,float) and isfinite(result):outcomes.append(result)
     except sqlite3.OperationalError: pass
     findings={f['agent']:f for f in review.get('findings',())}
     owner,action,acceptance=_assignment(primary,failed)

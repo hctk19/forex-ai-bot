@@ -111,5 +111,20 @@ class RetestWindows(unittest.TestCase):
             got=_pattern('break_retest',p,self.history(failed_hold=True),1,1,NOW)
         self.assertFalse(all(got['checks'].values()),got)
 
+class ScanPhase(unittest.TestCase):
+    def test_instrument_scan_aligns_after_completed_m5_instead_of_crossing_boundary(self):
+        import os
+        from market_analyst.app import _scheduled_scan_wait
+        with patch.dict(os.environ,dict(V3_INSTRUMENT_STRATEGIES_ENABLED='true')):
+            self.assertEqual(_scheduled_scan_wait(300,45,NOW+timedelta(seconds=40)),275)
+            self.assertEqual(_scheduled_scan_wait(300,45,NOW-timedelta(seconds=10)),25)
+    def test_legacy_or_custom_interval_retains_existing_cadence(self):
+        import os
+        from market_analyst.app import _scheduled_scan_wait
+        with patch.dict(os.environ,dict(V3_INSTRUMENT_STRATEGIES_ENABLED='false')):
+            self.assertEqual(_scheduled_scan_wait(300,45,NOW),255)
+        with patch.dict(os.environ,dict(V3_INSTRUMENT_STRATEGIES_ENABLED='true')):
+            self.assertEqual(_scheduled_scan_wait(60,20,NOW),40)
+
 if __name__=='__main__':unittest.main()
 
