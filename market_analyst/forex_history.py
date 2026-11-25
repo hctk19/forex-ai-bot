@@ -1,0 +1,75 @@
+"""Bounded IG closed-bar repair for incomplete Yahoo FX intraday series.
+
+No timestamps or missing bars are invented. Only documented FX display scales
+are normalized; old Yahoo bars remain a disclosed indicator-history backfill.
+"""
+from datetime import UTC,datetime,timedelta
+from dataclasses import replace
+from statistics import median
+from math import isfinite
+import logging,os
+from .models import Timeframe
+from .commodity_store import CommodityCandleStore,IG_CANONICAL_SOURCES,aggregate_complete_candles
+from .market_groups import group_for
+
+LOG=logging.getLogger(__name__)
+SECONDS={Timeframe.M5:300,Timeframe.M15:900,Timeframe.H1:3600}
+
+def recent_valid(bars,seconds,now):
+    n=6 if seconds==300 else 3
+    if len(bars)<n:return False
+    tail=bars[-n:]
+    if any(b.timestamp.utcoffset() is None or b.timestamp+timedelta(seconds=seconds)>now for b in tail):return False
+    age=(now-tail[-1].timestamp).total_seconds()-seconds
+    return 0<=age<=seconds and all((b.timestamp-a.timestamp).total_seconds()==seconds for a,b in zip(tail,tail[1:]))
+
+def repair(router,symbol,timeframe,native,limit,*,now=None):
+    native=tuple(native)
+    if (os.getenv('V3_INSTRUMENT_STRATEGIES_ENABLED','false').lower()!='true'
+            or group_for(symbol)!='forex' or timeframe not in SECONDS or not native):return native,False
+    now=now or datetime.now(UTC);seconds=SECONDS[timeframe]
+    if recent_valid(native,seconds,now):return native,False
+    ig=router.ig;store=getattr(ig,'candle_store',None)
+    if not isinstance(store,CommodityCandleStore) or not getattr(ig,'configured',False):return native,False
+    source=tuple(store.completed_candles(symbol,Timeframe.M5,limit*12+12,sources=IG_CANONICAL_SOURCES))
+    # At most eight bootstrap/repair HTTP calls per complete 48-symbol scan.
+    # A symbol is fetched once per M5 boundary, shared by all three timeframes.
+    expected=datetime.fromtimestamp((int(now.timestamp())//300-1)*300,tz=UTC)
+    attempts=getattr(router,'_forex_repair_boundaries',None)
+    if not isinstance(attempts,dict):attempts={};router._forex_repair_boundaries=attempts
+    used=getattr(router,'_forex_repairs_this_scan',0)
+    wanted=(source if timeframe==Timeframe.M5 else
+            tuple(aggregate_complete_candles(source,Timeframe.M5,timeframe,now=now)))
+    if not recent_valid(wanted,seconds,now) and attempts.get(symbol)!=expected and used<8:
+        attempts[symbol]=expected;router._forex_repairs_this_scan=used+1
+        try:ig.repair_intraday_gap(symbol,limit=60)
+        except Exception as exc:
+            LOG.warning('V3_FX_HISTORY_REPAIR_FAILED | symbol=%s | error_type=%s',symbol,type(exc).__name__)
+        source=tuple(store.completed_candles(symbol,Timeframe.M5,limit*12+12,sources=IG_CANONICAL_SOURCES))
+    recent=(source if timeframe==Timeframe.M5 else
+            tuple(aggregate_complete_candles(source,Timeframe.M5,timeframe,now=now)))
+    if not recent_valid(recent,seconds,now):
+        LOG.info('V3_FX_HISTORY_REPAIR | symbol=%s | timeframe=%s | result=WAIT | reason=CURRENT_CONTIGUOUS_IG_BARS_REQUIRED | m5_rows=%s | budget_used=%s',
+                 symbol,timeframe.value,len(source),getattr(router,'_forex_repairs_this_scan',0))
+        return native,False
+    by_stamp={b.timestamp:b for b in native}
+    ratios=[b.close/by_stamp[b.timestamp].close for b in recent if b.timestamp in by_stamp and by_stamp[b.timestamp].close>0]
+    allowed=(1.,.01) if symbol.endswith('/JPY') else (1.,.0001)
+    if ratios:
+        raw_ratio=median(ratios)
+    else:
+        older=[b for b in native if b.timestamp<recent[0].timestamp]
+        if not older or (recent[0].timestamp-older[-1].timestamp).total_seconds()>seconds*2:return native,False
+        raw_ratio=recent[0].open/older[-1].close
+    scale=min(allowed,key=lambda v:abs(raw_ratio*v-1))
+    if (not isfinite(raw_ratio) or abs(raw_ratio*scale-1)>.02
+            or any(not isfinite(r) or abs(r*scale-1)>.02 for r in ratios)):
+        LOG.warning('V3_FX_HISTORY_REPAIR | symbol=%s | timeframe=%s | result=BLOCKED | reason=PRICE_FAMILY_MISMATCH',symbol,timeframe.value)
+        return native,False
+    normalized=tuple(replace(b,open=b.open*scale,high=b.high*scale,low=b.low*scale,close=b.close*scale) for b in recent)
+    joined=tuple([b for b in native if b.timestamp<normalized[0].timestamp]+list(normalized))[-limit:]
+    if len(joined)<min(limit,200):return native,False
+    LOG.info('V3_FX_HISTORY_REPAIR | symbol=%s | timeframe=%s | result=SUCCESS | latest=%s | ig_rows=%s | yahoo_backfill=true | display_scale=%s',
+             symbol,timeframe.value,joined[-1].timestamp.isoformat(),len(normalized),scale)
+    return joined,True
+
