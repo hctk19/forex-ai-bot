@@ -67,6 +67,15 @@ def record(db, review, now):
             if matched and type(result) in (int,float) and isfinite(result):outcomes.append(result)
     except sqlite3.OperationalError: pass
     findings={f['agent']:f for f in review.get('findings',())}
+    quote={};portfolio={}
+    try:
+        q=db.execute('SELECT payload FROM v3_quote_evidence WHERE symbol=? ORDER BY id DESC LIMIT 1',
+                     (review['symbol'],)).fetchone()
+        if q:quote=json.loads(q[0])
+    except (sqlite3.OperationalError,ValueError,TypeError):pass
+    try:
+        portfolio=dict(db.execute('SELECT status,COUNT(*) FROM v3_paper_trades GROUP BY status').fetchall())
+    except sqlite3.OperationalError:pass
     owner,action,acceptance=_assignment(primary,failed)
     reports=[]
     for role in ROLES:
@@ -81,10 +90,23 @@ def record(db, review, now):
             data=dict(closest_model=evidence.get('closest_model'),failed_checks=failed,
                       attempts=evidence.get('attempts',[]),rules_revision=evidence.get('rules_revision'))
             if not actual: status='WAIT';reason=primary
-        elif role=='macro_news': data=review.get('calendar_evidence') or {}
-        elif role=='execution': data=review.get('cost_evidence') or review.get('entry_audit',{}).get('cost_evidence',{})
-        elif role=='trade_manager': data=dict(paper_opened=review.get('paper_opened') is True,
-            monitoring='JOURNAL_TP_SL_ONLY',historical_positions_preserved=True)
+        elif role=='macro_news':
+            data=dict(calendar=review.get('calendar_evidence') or {},
+                      instrument_news=review.get('research_news_evidence') or {})
+            if not actual and (data['calendar'] or data['instrument_news']):
+                status='RESEARCH_CHECKED';reason='NEWS_CLEARANCE_OBSERVED_NO_ENTRY_AUTHORITY'
+        elif role=='execution':
+            data=review.get('cost_evidence') or review.get('entry_audit',{}).get('cost_evidence',{})
+            if not actual and quote:
+                status='PARTIAL';reason='OBSERVED_QUOTE_REQUIRES_CONFIRMED_STOP'
+                data=dict(quote=quote,spread_to_stop_checked=False)
+        elif role=='risk_manager':
+            data=dict(portfolio_states=portfolio,entry_risk_checked=bool(actual),live_allowed=False)
+            if not actual and portfolio:status='PARTIAL';reason='PORTFOLIO_OBSERVED_NO_PLAN_APPROVAL'
+        elif role=='trade_manager':
+            data=dict(paper_opened=review.get('paper_opened') is True,portfolio_states=portfolio,
+                monitoring='JOURNAL_TP_SL_ONLY',historical_positions_preserved=True)
+            if not actual and portfolio:status='RESEARCH_CHECKED';reason='POSITION_STATE_OBSERVED'
         elif role=='performance':
             status='REVIEWED';reason='VERSION_MATCHED_FORWARD_OUTCOMES'
             data=dict(unique_candle_observations=unique,closed=len(outcomes),
@@ -101,6 +123,14 @@ def record(db, review, now):
     messages=[dict(sender='market_scanner',recipient='strategy',issue='DATA_READINESS',
                    evidence=reports[0]['evidence']),
               dict(sender='strategy',recipient=owner,issue=primary,request=action),
+              dict(sender='macro_news',recipient='strategy',issue='OBSERVED_NEWS_CLEARANCE',
+                   evidence=reports[2]['evidence']),
+              dict(sender='execution',recipient='risk_manager',issue='QUOTE_AND_STOP_REVIEW_STATE',
+                   evidence=reports[3]['evidence']),
+              dict(sender='risk_manager',recipient='supervisor',issue='PORTFOLIO_REVIEW_STATE',
+                   evidence=reports[4]['evidence']),
+              dict(sender='trade_manager',recipient='performance',issue='POSITION_ACCOUNTING_STATE',
+                   evidence=reports[5]['evidence']),
               dict(sender='performance',recipient='strategy',issue='FORWARD_VALIDATION',
                    evidence=reports[6]['evidence']),
               dict(sender=owner,recipient='supervisor',issue='RESEARCH_ACCEPTANCE_CRITERION',request=acceptance),

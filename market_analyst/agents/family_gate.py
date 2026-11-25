@@ -28,6 +28,18 @@ def finalize_snapshot(snapshot, *, now, journal, calendar_batch=None,
                       strategy_evidence=proposal['evidence'], market_group=proposal['group'],
                       live_trading_allowed=False, telegram_live_signal_allowed=False,
                       ai_api_required=False, paper_opened=False)
+        # Research still receives real news/portfolio evidence when strategy
+        # rejects an entry. These observations never approve a trade.
+        if instrument_mode:
+            status,blocked=calendar_clearance(calendar_batch,related_events,now)
+            if not news_sources_verified and not blocked:status='unknown'
+            stamp=getattr(calendar_batch,'fetched_at',None)
+            verified=getattr(calendar_batch,'verified',False) is True
+            result['calendar_evidence']=dict(status=status,provider_verified=verified,
+                age_seconds=(now-stamp).total_seconds() if verified and isinstance(stamp,datetime) and stamp.utcoffset() is not None else None)
+            from ..instrument_news import validate_context
+            ok,news_reason=validate_context(news_context,proposal['symbol'],now)
+            result['research_news_evidence']=dict(verified=ok,reason=news_reason)
         if journal is not None:
             journal.record_review(result, now)
         LOG.info('V3_FAMILY_DECISION | symbol=%s | strategy=%s | result=WAIT | reason=%s',

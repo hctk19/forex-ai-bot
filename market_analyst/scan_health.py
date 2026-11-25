@@ -22,8 +22,11 @@ def _state(provider,symbol,now):
         if not isinstance(detail,Mapping):return dict(status='UNKNOWN')
         status=str((detail.get('snapshot') or {}).get('marketStatus') or 'UNKNOWN').upper()
         result=dict(status=status,checked_at=now.isoformat(),epic=market.ig_epic,
-                    source='IG_MARKET_DETAIL_V3')
+                    source='IG_MARKET_DETAIL_V3',
+                    opening_hours=(detail.get('instrument') or {}).get('openingHours'))
         cache[symbol]=result
+        LOG.info('V3_MARKET_STATE | symbol=%s | status=%s | checked_at=%s | broker_opening_hours=%s',
+                 symbol,status,result['checked_at'],json.dumps(result['opening_hours'])[:1000])
         return result
     except Exception as exc:
         LOG.warning('V3_MARKET_STATE_CHECK_FAILED | symbol=%s | error_type=%s',symbol,type(exc).__name__)
