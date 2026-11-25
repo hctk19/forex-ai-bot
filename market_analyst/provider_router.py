@@ -1366,9 +1366,26 @@ class HybridMarketDataProvider:
             )
             return native, False
         repaired = tuple(
-            resample_completed_candles(source, Timeframe.M5, Timeframe.M15)[-limit:]
-        )
+            aggregate_complete_candles(source, Timeframe.M5, Timeframe.M15,now=now)
+        )[-limit:]
         minimum_valid = min(limit, 260) if limit >= 200 else max(1, min(limit, 2))
+        # Missing older M5 buckets must not discard a verifiable current tail.
+        # Retain actual same-provider M15 history; never invent missing candles,
+        # lower the history count, or accept a discontinuous recent M15 tail.
+        if (os.getenv("V3_INSTRUMENT_STRATEGIES_ENABLED","false").lower()=="true"
+                and "/" in symbol and symbol not in IG_COMMODITY_ASSETS
+                and native and 3<=len(repaired)<minimum_valid
+                and repaired[-1].timestamp>=expected):
+            tail=repaired[-3:]
+            consecutive=all((b.timestamp-a.timestamp).total_seconds()==900 for a,b in zip(tail,tail[1:]))
+            by_stamp={b.timestamp:b for b in native}
+            common=[(b,by_stamp[b.timestamp]) for b in repaired if b.timestamp in by_stamp]
+            coherent=bool(common) and all(b.close>0 and abs(a.close/b.close-1)<=.02 for a,b in common)
+            if consecutive and coherent:
+                merged={b.timestamp:b for b in native}
+                merged.update({b.timestamp:b for b in repaired})
+                repaired=tuple(merged[k] for k in sorted(merged))[-limit:]
+                LOG.info("YF_M15_HISTORY_BACKFILL | symbol=%s | actual_m15_seed=true | exact_m5_tail=true | rows=%s",symbol,len(repaired))
         if len(repaired) < minimum_valid or repaired[-1].timestamp < expected:
             LOG.info(
                 "YF_M15_REPAIR | symbol=%s | native_latest=%s | source_m5_latest=%s | "
