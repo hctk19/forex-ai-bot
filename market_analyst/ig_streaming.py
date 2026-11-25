@@ -40,6 +40,10 @@ CHART_FIELDS = (
 STREAM_FIELDS = PRICE_FIELDS
 
 
+class IGSubscriptionRejected(RuntimeError):
+    """A server-rejected subscription is not an expired login."""
+
+
 @dataclass(frozen=True)
 class StreamSubscription:
     name: str
@@ -283,6 +287,7 @@ class IGStreamingManager:
         self._connected_at = None
         self._last_subscription_recovery_at = None
         self.subscription_recoveries = 0
+        self._forex_stream_disabled = False
 
     @property
     def enabled(self) -> bool:
@@ -627,6 +632,7 @@ class IGStreamingManager:
                     raise RuntimeError("IG_AUTH_UNAVAILABLE")
                 markets = []
                 for symbol in IG_STREAM_SYMBOLS:
+                    if self._forex_stream_disabled and symbol in IG_FOREX_STREAM_SYMBOLS:continue
                     market = self.provider.discover_market(symbol)
                     if market is not None:
                         markets.append(market)
@@ -640,20 +646,13 @@ class IGStreamingManager:
                 self._epic_to_symbol = {market.ig_epic: market.canonical_symbol for market in markets}
                 self._subscribed_epics = set(self._epic_to_symbol)
                 ordered_epics = tuple(market.ig_epic for market in markets)
-                subscriptions = (
-                    StreamSubscription(
-                        "PRICE",
-                        tuple(f"PRICE:{account_id}:{epic}" for epic in ordered_epics),
-                        PRICE_FIELDS,
-                        "Pricing",
-                    ),
-                    StreamSubscription(
-                        "CHART",
-                        tuple(f"CHART:{epic}:5MINUTE" for epic in ordered_epics),
-                        CHART_FIELDS,
-                        "DEFAULT",
-                    ),
-                )
+                # Keep each provider item list bounded on the SAME connection.
+                # Six subscriptions for 48 instruments remain below IG's 40
+                # subscription limit; never create concurrent extra connections.
+                subscriptions=tuple(spec for offset in range(0,len(ordered_epics),20)
+                    for spec in (
+                        StreamSubscription("PRICE",tuple(f"PRICE:{account_id}:{e}" for e in ordered_epics[offset:offset+20]),PRICE_FIELDS,"Pricing"),
+                        StreamSubscription("CHART",tuple(f"CHART:{e}:5MINUTE" for e in ordered_epics[offset:offset+20]),CHART_FIELDS,"DEFAULT")))
                 connection = self._transport_factory(
                     endpoint, account_id, password,
                     subscriptions, self._sdk_update, self._connection_status,
@@ -692,9 +691,13 @@ class IGStreamingManager:
                     break
                 attempt += 1
                 self.reconnects += 1
-                force_reauthentication = True
+                rejected=isinstance(exc,IGSubscriptionRejected)
+                force_reauthentication = not rejected
+                if rejected and not self._forex_stream_disabled:
+                    self._forex_stream_disabled=True
+                    LOG.warning("IG_STREAM_FOREX_FALLBACK | reason=SERVER_REJECTED_SUBSCRIPTION | action=KEEP_CORE_STREAM_AND_BOUNDED_REST | live_allowed=false")
                 base = min(30.0, float(2 ** min(attempt - 1, 5)))
-                delay = min(30.0, base + self._jitter())
+                delay = 60.0 if rejected else min(30.0, base + self._jitter())
                 self._sleep_interruptibly(delay)
             finally:
                 connection = self._connection
@@ -757,7 +760,9 @@ class IGStreamingManager:
     def _connection_status(self, connected: bool, reason: str = "") -> None:
         upper_reason = reason.upper()
         with self._lock:
-            for state in self._health.values():
+            active=set(self._epic_to_symbol.values())
+            for symbol,state in self._health.items():
+                if connected and symbol not in active:continue
                 if upper_reason.startswith("PRICE_"):
                     state.price_connected = connected
                 elif upper_reason.startswith("CHART_"):
@@ -789,6 +794,7 @@ class LightstreamerSDKConnection:
         self._disconnected = threading.Event()
         self.maintenance_callback = None
         self._make_subscription = None
+        self._subscription_error = None
 
     def start(self) -> None:
         from lightstreamer.client import LightstreamerClient, Subscription
@@ -815,10 +821,16 @@ class LightstreamerSDKConnection:
                 owner.update_callback(str(update.getItemName()), values)
 
             def onSubscriptionError(self, code, message):
+                from .ig_provider import _safe_diagnostic
+                secrets=(owner.account_id,owner.password,owner.endpoint,*owner.password.split("|"))
+                LOG.warning("IG_SDK_SUBSCRIPTION_REJECTED | stream=%s | code=%s | detail=%s",
+                            self.spec.name,code,_safe_diagnostic(str(message),secrets)[:180])
+                owner._subscription_error=code
                 owner.status_callback(False, f"{self.spec.name}_SUBSCRIPTION_ERROR_{code}")
                 owner._disconnected.set()
 
             def onSubscription(self):
+                LOG.info('IG_SDK_SUBSCRIPTION_ACK | stream=%s | items=%s',self.spec.name,len(self.spec.items))
                 owner.status_callback(True, f"{self.spec.name}_SUBSCRIBED")
 
         client = LightstreamerClient(self.endpoint, None)
@@ -843,6 +855,9 @@ class LightstreamerSDKConnection:
                 next_check=time.monotonic()+5
                 if self.maintenance_callback is not None:
                     self.maintenance_callback()
+
+        if self._subscription_error is not None:
+            raise IGSubscriptionRejected("IG_SUBSCRIPTION_REJECTED")
 
     def refresh_subscriptions(self):
         """Request new provider snapshots without opening/authenticating a session."""
@@ -984,3 +999,5 @@ def _number(value: object) -> float | None:
         return float(value) if value is not None and str(value).strip() else None
     except (TypeError, ValueError):
         return None
+
+
