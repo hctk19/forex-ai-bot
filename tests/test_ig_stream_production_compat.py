@@ -19,6 +19,7 @@ from market_analyst.app import (
 from market_analyst.commodity_store import CommodityCandleStore
 from market_analyst.ig_provider import IGMarket, IGMarketDataProvider
 from market_analyst.ig_streaming import (
+    IG_CORE_STREAM_SYMBOLS,
     CHART_FIELDS, PRICE_FIELDS, IG_STREAM_SYMBOLS,
     IGChartM5CandleBuilder, IGStreamingManager,
     LightstreamerSDKConnection, StreamSubscription, _epoch_millis,
@@ -130,7 +131,8 @@ def test_manager_builds_exact_price_and_chart_targets_on_one_connection(tmp_path
         f"PRICE:CURRENT-ACCOUNT:EPIC.{index}" for index in range(len(symbols))
     )
     assert chart.items == tuple(
-        f"CHART:EPIC.{index}:5MINUTE" for index in range(len(symbols))
+        f"CHART:EPIC.{index}:5MINUTE" for index,symbol in enumerate(symbols)
+        if symbol in IG_CORE_STREAM_SYMBOLS
     )
     assert price.fields == PRICE_FIELDS and price.data_adapter == "Pricing"
     assert chart.fields == CHART_FIELDS and chart.data_adapter == "DEFAULT"

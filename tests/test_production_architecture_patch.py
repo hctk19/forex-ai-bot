@@ -20,6 +20,7 @@ from market_analyst.commodity_store import (
 )
 from market_analyst.ig_provider import IGMarket, IGMarketDataProvider
 from market_analyst.ig_streaming import (
+    IG_CORE_STREAM_SYMBOLS,
     CHART_FIELDS, PRICE_FIELDS, IGM5CandleBuilder, IGStreamingManager, IG_STREAM_SYMBOLS,
     _stream_timestamp,
 )
@@ -183,7 +184,8 @@ def test_stream_manager_subscribes_exactly_discovered_five_epics(tmp_path):
         f"PRICE:account:{market.ig_epic}" for market in markets.values()
     }
     assert set(chart.items) == {
-        f"CHART:{market.ig_epic}:5MINUTE" for market in markets.values()
+        f"CHART:{market.ig_epic}:5MINUTE" for symbol,market in markets.items()
+        if symbol in IG_CORE_STREAM_SYMBOLS
     }
     assert price.fields == PRICE_FIELDS and price.data_adapter == "Pricing"
     assert chart.fields == CHART_FIELDS
