@@ -44,7 +44,8 @@ class PartialM15History(unittest.TestCase):
     def test_five_retry_waves_cover_all_thirty_three_fx_pairs(self):
         profiles=list_asset_profiles();seen=set()
         for i in range(5):
-            order=refresh_scan_order(profiles,NOW+timedelta(minutes=5*i))
+            with patch.dict(os.environ,dict(V3_INSTRUMENT_STRATEGIES_ENABLED='true')):
+                order=refresh_scan_order(profiles,NOW+timedelta(minutes=5*i))
             fx=[p.symbol for p in order if group_for(p.symbol)=='forex']
             seen.update(fx[:8])
             self.assertEqual(len(order),48)

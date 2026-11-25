@@ -52,6 +52,7 @@ def refresh_scan_order(profiles, now):
         buckets[group_for(profile.symbol)].append(profile)
     slot = int(now.timestamp()) // 300
     for group in ('forex','metals','energy','indices'):
+        if group=='forex' and os.getenv('V3_INSTRUMENT_STRATEGIES_ENABLED','false').lower()!='true':continue
         items = buckets[group]
         if items:
             offset = (slot*(8 if group=='forex' else 2)) % len(items)
