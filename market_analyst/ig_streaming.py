@@ -646,13 +646,10 @@ class IGStreamingManager:
                 self._epic_to_symbol = {market.ig_epic: market.canonical_symbol for market in markets}
                 self._subscribed_epics = set(self._epic_to_symbol)
                 ordered_epics = tuple(market.ig_epic for market in markets)
-                # Keep each provider item list bounded on the SAME connection.
-                # Six subscriptions for 48 instruments remain below IG's 40
-                # subscription limit; never create concurrent extra connections.
-                subscriptions=tuple(spec for offset in range(0,len(ordered_epics),20)
-                    for spec in (
-                        StreamSubscription("PRICE",tuple(f"PRICE:{account_id}:{e}" for e in ordered_epics[offset:offset+20]),PRICE_FIELDS,"Pricing"),
-                        StreamSubscription("CHART",tuple(f"CHART:{e}:5MINUTE" for e in ordered_epics[offset:offset+20]),CHART_FIELDS,"DEFAULT")))
+                subscriptions = (
+                    StreamSubscription("PRICE",tuple(f"PRICE:{account_id}:{epic}" for epic in ordered_epics),PRICE_FIELDS,"Pricing"),
+                    StreamSubscription("CHART",tuple(f"CHART:{epic}:5MINUTE" for epic in ordered_epics),CHART_FIELDS,"DEFAULT"),
+                )
                 connection = self._transport_factory(
                     endpoint, account_id, password,
                     subscriptions, self._sdk_update, self._connection_status,
@@ -786,7 +783,9 @@ class LightstreamerSDKConnection:
         self.endpoint = endpoint
         self.account_id = account_id
         self.password = password
-        self.subscriptions = tuple(subscriptions)
+        # Split physical SDK requests while retaining the logical PRICE/CHART API.
+        self.subscriptions=tuple(StreamSubscription(spec.name,tuple(spec.items[offset:offset+20]),spec.fields,spec.data_adapter)
+            for spec in subscriptions for offset in range(0,len(spec.items),20))
         self.update_callback = update_callback
         self.status_callback = status_callback
         self._client = None
