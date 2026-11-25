@@ -42,6 +42,15 @@ class ForexHistory(unittest.TestCase):
             self.assertTrue(ok,tf);self.assertEqual(len(got),260)
             self.assertTrue(recent_valid(got,sec,NOW))
         self.ig.repair_intraday_gap.assert_not_called()
+    def test_hourly_broker_tail_bootstraps_without_hours_of_live_m5_history(self):
+        def hourly(*a,**k):
+            self.store.upsert('EUR/USD',Timeframe.H1,
+                bars(datetime(2026,11,25,9,0,tzinfo=UTC),6,3600),source='IG_REST')
+        self.ig.repair_hourly_tail=Mock(side_effect=hourly)
+        got,ok=repair(self.router,'EUR/USD',Timeframe.H1,self.native(Timeframe.H1),260,now=NOW)
+        self.assertTrue(ok);self.assertTrue(recent_valid(got,3600,NOW))
+        self.ig.repair_hourly_tail.assert_called_once()
+        self.ig.repair_intraday_gap.assert_not_called()
     def test_documented_point_display_scale_is_normalized_without_retimestamp(self):
         source=self.seed(price=11500)
         got,ok=repair(self.router,'EUR/USD',Timeframe.M5,self.native(Timeframe.M5),260,now=NOW)

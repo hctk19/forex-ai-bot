@@ -617,7 +617,7 @@ class IGMarketDataProvider:
         )
         return tuple(candles[-limit:])
 
-    def repair_intraday_gap(self,symbol,limit=260):
+    def repair_intraday_gap(self,symbol,limit=260,*,minimum_points=6):
         """Fetch one explicit UTC window per M5 boundary after a stale store read."""
         now=datetime.now(UTC);boundary=_latest_completed_boundary(now,300)
         attempts=getattr(self,"_intraday_gap_attempts",None)
@@ -627,7 +627,7 @@ class IGMarketDataProvider:
         attempts[symbol]=boundary
         latest=self.candle_store.latest(symbol,Timeframe.M5)
         gap=int((boundary-latest.timestamp).total_seconds()//300) if latest else min(limit,60)
-        points=min(60,max(6,gap+2))
+        points=min(60,max(6,gap+2,min(60,int(minimum_points))))
         if (not self._historical_network_permitted(symbol,Timeframe.M5)
                 or not self._bootstrap_network_permitted(points,gap_repair=True)):
             return ()
@@ -666,6 +666,36 @@ class IGMarketDataProvider:
                  symbol,params["from"],params["to"],len(utc_rows),len(candles),
                  candles[-1].timestamp.isoformat() if candles else "missing",boundary.isoformat(),offset)
         return self.candle_store.completed_candles(symbol,Timeframe.M5,limit,sources=IG_CANONICAL_SOURCES)
+
+    def repair_hourly_tail(self,symbol,limit=260):
+        """Read real broker H1 bars; never invent missing underlying M5 bars."""
+        now=datetime.now(UTC);slot=_latest_completed_boundary(now,300)
+        attempts=getattr(self,"_hourly_repair_attempts",None)
+        if attempts is None:self._hourly_repair_attempts={};attempts=self._hourly_repair_attempts
+        if attempts.get(symbol)==slot:
+            return self.candle_store.completed_candles(symbol,Timeframe.H1,limit,sources=IG_CANONICAL_SOURCES)
+        attempts[symbol]=slot
+        if not self._historical_network_permitted(symbol,Timeframe.H1) or not self._bootstrap_network_permitted(8,gap_repair=True):return ()
+        market=self.discover_market(symbol)
+        if market is None:return ()
+        boundary=_latest_completed_boundary(now,3600)
+        shift=timedelta(minutes=self._history_offset_minutes or 0)
+        params=dict(resolution="HOUR",pageSize=8,pageNumber=1,
+            **{"from":(boundary-timedelta(hours=5)+shift).strftime("%Y-%m-%dT%H:%M:%S"),
+               "to":(now+shift).strftime("%Y-%m-%dT%H:%M:%S")})
+        self._metrics["historical_requests"]+=1;self._metrics["historical_points_requested"]+=8
+        try:result=self._request("GET","/prices/"+quote(market.ig_epic,safe="")+"?"+urlencode(params),version="3")
+        except IGUnavailable as exc:
+            if _is_historical_allowance_error(exc.error_code):self._open_historical_circuit()
+            self._log_price_error(symbol,market,Timeframe.H1,"HOUR",exc)
+            return ()
+        prices=result.get("prices",())
+        utc=[r for r in prices if isinstance(r,Mapping) and r.get("snapshotTimeUTC")] if isinstance(prices,(list,tuple)) else []
+        candles=_parse_prices(utc,3600,now)
+        if candles:self.candle_store.upsert(symbol,Timeframe.H1,candles,source="IG_REST")
+        LOG.info("IG_H1_UTC_TAIL_REPAIR | symbol=%s | completed=%s | latest=%s | expected=%s",symbol,len(candles),
+                 candles[-1].timestamp.isoformat() if candles else "missing",boundary.isoformat())
+        return self.candle_store.completed_candles(symbol,Timeframe.H1,limit,sources=IG_CANONICAL_SOURCES)
 
     def _recover_empty_intraday(self,market,timeframe,seconds,source_limit,payload):
         """One bounded UTC v3 read when the v2 tail contains no usable closes."""

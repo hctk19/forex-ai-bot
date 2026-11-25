@@ -51,10 +51,11 @@ def refresh_scan_order(profiles, now):
     for profile in profiles:
         buckets[group_for(profile.symbol)].append(profile)
     slot = int(now.timestamp()) // 300
-    for group in ('metals','energy','indices'):
+    for group in ('forex','metals','energy','indices'):
+        if group=='forex' and os.getenv('V3_INSTRUMENT_STRATEGIES_ENABLED','false').lower()!='true':continue
         items = buckets[group]
         if items:
-            offset = (slot*2) % len(items)
+            offset = (slot*(8 if group=='forex' else 2)) % len(items)
             buckets[group] = items[offset:]+items[:offset]
     queues = [deque(items) for items in buckets.values()]
     result = []
