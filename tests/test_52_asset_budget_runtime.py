@@ -5,6 +5,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.parse import parse_qs, urlparse
 from unittest.mock import patch
+from contextlib import ExitStack
+import sys
 import unittest
 
 import pandas as pd
@@ -26,19 +28,33 @@ class MutableDateTime(datetime):
         return value.astimezone(tz) if tz else value.replace(tzinfo=None)
 
 
+class CacheClockType(type):
+    def __instancecheck__(cls, value):
+        return isinstance(value, datetime)
+
+
+class CacheDateTime(MutableDateTime, metaclass=CacheClockType):
+    current = datetime(2026, 11, 24, 14, 32, tzinfo=UTC)
+
+
 class FullUniverseColdStartTests(unittest.TestCase):
     def test_real_48_asset_cold_start_and_second_scan_cache_reuse(self):
-        with TemporaryDirectory() as directory, patch.dict("os.environ", {
+        with TemporaryDirectory() as directory, ExitStack() as clocks, patch.dict("os.environ", {
             "V2_STATE_DIR": directory, "TWELVEDATA_REQUEST_DELAY_SEC": "0",
             "COMMODITY_TWELVEDATA_ENABLED": "true",
             "OPENAI_API_KEY": "", "V2_TELEGRAM_ENABLED": "false",
         }):
+            # Cache reuse must not depend on the runner crossing an actual M5,
+            # H1, H4 or UTC-day boundary while this offline test executes.
+            for name, module in tuple(sys.modules.items()):
+                if name.startswith("market_analyst.") and getattr(module,"datetime",None) is datetime:
+                    clocks.enter_context(patch.object(module,"datetime",CacheDateTime))
             twelve = TwelveDataV2Provider("mock", cache_path=Path(directory) / "td.db")
             yahoo = YFinanceProvider(cache_path=Path(directory) / "yf.db")
             td_calls, yf_calls = [], []
-            twelve._perform_http_request = lambda request: _td_response(request, td_calls, datetime.now(UTC))
-            yahoo._download = lambda ticker, interval, period: _yf_response(ticker, interval, period, yf_calls, datetime.now(UTC))
-            yahoo._download_batch = lambda tickers, interval, period: _yf_batch_response(tickers, interval, period, yf_calls, datetime.now(UTC))
+            twelve._perform_http_request = lambda request: _td_response(request, td_calls, CacheDateTime.now(UTC))
+            yahoo._download = lambda ticker, interval, period: _yf_response(ticker, interval, period, yf_calls, CacheDateTime.now(UTC))
+            yahoo._download_batch = lambda tickers, interval, period: _yf_batch_response(tickers, interval, period, yf_calls, CacheDateTime.now(UTC))
             router = HybridMarketDataProvider(twelve, yahoo)
 
             first_counts = scan_once(provider=router, articles=(), calendar=())
@@ -53,11 +69,8 @@ class FullUniverseColdStartTests(unittest.TestCase):
         self.assertEqual(24, first_td)
         self.assertEqual(34, first_yf)
         self.assertEqual(0, len(td_calls) - first_td)
-        # The first simulated 48-asset scan can straddle a real UTC M5 close.
-        # In that legitimate case the second scan performs the two bounded
-        # Yahoo batch calls needed for the newly closed M5 boundary; otherwise
-        # it is a pure cache hit. Either outcome preserves bounded reuse.
-        self.assertIn(len(yf_calls) - first_yf, {0, 2})
+        # Both scans share one explicit UTC clock: the second is a pure cache hit.
+        self.assertEqual(0, len(yf_calls) - first_yf)
         for counts in (first_counts, second_counts):
             evaluated = sum(counts[key] for key in ("BUY", "SELL", "WAIT", "NO_TRADE", "DATA_UNAVAILABLE"))
             self.assertEqual(48, evaluated)

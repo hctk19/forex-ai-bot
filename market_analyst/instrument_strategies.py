@@ -82,25 +82,43 @@ def _pattern(name,p,histories,side,vol,now):
             trigger_structure=advance and (side*(last.close-(previous.high if side==1 else previous.low))>0 or structure))
         info.update(pullback_ema=fast,pullback_lookback=p.pullback_lookback)
     elif name in ("break_retest","opening_range"):
-        if name=="opening_range":
-            opening=opening_range(p.symbol,m5,now)
-            if opening is None:
-                common["opening_range_data"]=False
-                return info
-            level=opening["high"] if side==1 else opening["low"]
-            info["opening_range"]=opening
-        else:
-            old=m5[-p.breakout_lookback-3:-3]
-            level=max(b.high for b in old) if side==1 else min(b.low for b in old)
-        broke=m5[-3]
-        retest=(previous.low<=level+.2*vol and previous.low>=level-.6*vol if side==1 else
-                previous.high>=level-.2*vol and previous.high<=level+.6*vol)
+        opening=opening_range(p.symbol,m5,now) if name=="opening_range" else None
+        if name=="opening_range" and opening is None:
+            common["opening_range_data"]=False
+            return info
+        candidates=[]
+        # A real break may need several closed bars to retest. Never demand an
+        # arbitrary exactly-three-bar choreography, or accept a failed hold.
+        for break_index in range(len(m5)-3,max(p.breakout_lookback,len(m5)-p.pullback_lookback-3)-1,-1):
+            old=m5[break_index-p.breakout_lookback:break_index]
+            if len(old)<p.breakout_lookback:continue
+            level=(opening["high"] if side==1 else opening["low"]) if opening else (
+                max(b.high for b in old) if side==1 else min(b.low for b in old))
+            broke=m5[break_index]
+            breakout=(side*(broke.close-level)>0 and side*(m5[break_index-1].close-level)<=0)
+            retests=[]
+            for i in range(break_index+1,len(m5)-1):
+                b=m5[i]
+                touched=(level-.6*vol<=b.low<=level+.2*vol if side==1 else
+                         level-.2*vol<=b.high<=level+.6*vol)
+                held=all(side*(x.close-level)>0 for x in m5[i:-1])
+                if touched and held:retests.append(i)
+            held=all(side*(b.close-level)>0 for b in m5[break_index+1:])
+            pattern_checks=dict(breakout_close=breakout,retest=bool(retests),
+                hold_level=held,
+                trigger_structure=side*(last.close-(previous.high if side==1 else previous.low))>0)
+            candidates.append((sum(not v for v in pattern_checks.values()),pattern_checks,level,
+                               break_index,retests[-1] if retests else None))
+        if not candidates:
+            common["breakout_history"]=False
+            return info
+        _,selected,level,bi,ri=min(candidates,key=lambda x:x[0])
         common.update(h1_direction=hdir==side,mtf_alignment=mdir==side,
-            h1_efficiency=eff>=p.minimum_efficiency,
-            breakout_close=side*(broke.close-level)>0,retest=retest,
-            hold_level=side*(previous.close-level)>0,
-            trigger_structure=side*(last.close-(previous.high if side==1 else previous.low))>0)
-        info["breakout_level"]=level
+            h1_efficiency=eff>=p.minimum_efficiency,**selected)
+        info.update(breakout_level=level,breakout_candle_at=m5[bi].timestamp.isoformat(),
+            retest_candle_at=m5[ri].timestamp.isoformat() if ri is not None else None,
+            breakout_age_bars=len(m5)-1-bi)
+        if opening:info["opening_range"]=opening
     else:
         zone=_zone(histories,side,last.close,vol)
         swept=(min(b.low for b in m5[-5:-2])<zone-.05*vol if side==1 and zone is not None else
@@ -136,7 +154,7 @@ def propose(snapshot,*,now):
     histories,error=_validated(snapshot,now)
     evidence=dict(profile_id=p.profile_id,profile_fingerprint=p.fingerprint,
         evaluated_at=now.isoformat(),profile_version=VERSION,setup="INSTRUMENT_MODELS",news_topics=list(p.news_topics),
-        profile_rationale=p.rationale,profitability_verified=False,costs_verified=False)
+        profile_rationale=p.rationale,rules_revision=p.rules_revision,profitability_verified=False,costs_verified=False)
     if error:return _failure(p,error,evidence)
     if weekly_pause(now):return _failure(p,"STRATEGY_MARKET_WEEKEND",evidence)
     session=session_evidence(p,now)
@@ -185,6 +203,7 @@ def propose(snapshot,*,now):
             if rr<minimum:
                 attempts[-1].update(passed=False,failed=["net_rr"])
                 attempts[-1]["checks"]["net_rr"]=False
+                attempts[-1].update(net_rr=rr,minimum_rr=minimum)
                 continue
             ev=dict(evidence)
             ev.update(pattern)

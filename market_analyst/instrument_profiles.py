@@ -49,10 +49,11 @@ class InstrumentProfile:
     news_topics:tuple
     rationale:str
     version:str=VERSION
+    rules_revision:str="r2"
 
     @property
     def profile_id(self):
-        return self.version+"_"+self.symbol.replace("/","")
+        return self.version+"_"+self.symbol.replace("/","")+"_"+self.rules_revision
 
     @property
     def fingerprint(self):

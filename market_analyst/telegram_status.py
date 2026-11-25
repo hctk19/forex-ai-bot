@@ -12,7 +12,7 @@ from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 LOG=logging.getLogger(__name__)
-COMMANDS={'/profiller','/haberler','/ajannotlari','/nedenyok','/durum','/pozisyonlar','/veri','/ajanlar','/piyasalar','/adaylar','/kayiplar','/deneyler','/hareketler','/basari','/stratejiler','/maliyetler','/cikislar'}
+COMMANDS={'/ajantoplanti','/arastirma','/saglik','/profiller','/haberler','/ajannotlari','/nedenyok','/durum','/pozisyonlar','/veri','/ajanlar','/piyasalar','/adaylar','/kayiplar','/deneyler','/hareketler','/basari','/stratejiler','/maliyetler','/cikislar'}
 
 def authorized_command(update, chat_id, now):
     message=update.get('message') or {}
@@ -52,7 +52,13 @@ def status_text(path, command, *, now=None):
                     freshness+=' | DIKKAT: GUNCELLIGI DOGRULANMADI'
                 payload=json.loads(scan['payload'])
             lines=[header,freshness]
-            if command=='/profiller':
+            if command in {'/ajantoplanti','/arastirma'}:
+                from .agent_research import report
+                lines.extend(report(db,limit=8))
+            elif command=='/saglik':
+                from .scan_health import report
+                lines.extend(report(payload,now))
+            elif command=='/profiller':
                 from .instrument_journal import profiles_report
                 lines.extend(profiles_report())
             elif command=='/haberler':

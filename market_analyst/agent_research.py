@@ -1,0 +1,166 @@
+"""Evidence-based research meetings for every instrument, including early WAITs.
+
+Research reports are distinct from trade approval and never grant execution authority.
+"""
+from collections import Counter
+from datetime import timedelta
+import json
+import logging
+import sqlite3
+from math import isfinite
+
+LOG = logging.getLogger(__name__)
+ROLES = ('market_scanner','strategy','macro_news','execution','risk_manager',
+         'trade_manager','performance','supervisor')
+
+def initialize(db):
+    db.execute('''CREATE TABLE IF NOT EXISTS v3_research_meetings(
+        symbol TEXT,strategy_id TEXT,at TEXT,payload TEXT,
+        PRIMARY KEY(symbol,strategy_id))''')
+    db.execute('''CREATE TABLE IF NOT EXISTS v3_research_observations(
+        symbol TEXT,strategy_id TEXT,bar_at TEXT,at TEXT,blocker TEXT,
+        PRIMARY KEY(symbol,strategy_id,bar_at))''')
+    db.execute('CREATE INDEX IF NOT EXISTS v3_research_observation_time ON v3_research_observations(at)')
+
+def _assignment(blocker, failed):
+    if any(t in blocker for t in ('STALE','DATA_GAP','DATA_UNAVAILABLE','TIMESTAMP','HISTORY','CLOCK')):
+        return 'market_scanner','VERIFY_PROVIDER_AND_CLOSED_CANDLE_CONTINUITY','CURRENT_CONTIGUOUS_BROKER_BARS'
+    if 'CLOSED' in blocker:
+        return 'market_scanner','VERIFY_BROKER_REOPEN_AND_CURRENT_M5','BROKER_OPEN_AND_CURRENT_CLOSED_M5'
+    if 'SESSION' in blocker or 'WEEKEND' in blocker:
+        return 'market_scanner','WAIT_FOR_PROFILE_SESSION','PROFILE_SESSION_ACTIVE'
+    if 'NEWS' in blocker or 'EVENT' in blocker:
+        return 'macro_news','VERIFY_INSTRUMENT_FEEDS_AND_CALENDAR','CURRENT_VERIFIED_NEWS_AND_CALENDAR'
+    if 'SPREAD' in blocker or 'QUOTE' in blocker:
+        return 'execution','RECHECK_OBSERVED_SPREAD_AND_QUOTE','FRESH_QUOTE_WITHIN_EXISTING_SPREAD_LIMIT'
+    if 'RR' in blocker or 'net_rr' in failed:
+        return 'strategy','WAIT_FOR_ENTRY_OR_STRUCTURE_TO_IMPROVE_NET_RR','EXISTING_RR_WITH_NEAREST_REAL_TARGET'
+    if 'RISK' in blocker or 'CAPITAL' in blocker or 'EXPOSURE' in blocker:
+        return 'risk_manager','RECHECK_EXISTING_PORTFOLIO_LIMITS','CURRENT_CAPITAL_AND_EXPOSURE_LIMITS_PASS'
+    return 'strategy','REPLAY_FAILED_SETUP_AND_COLLECT_FORWARD_EVIDENCE','ALL_MODEL_CHECKS_AND_FULL_AGENT_REVIEW'
+
+def record(db, review, now):
+    strategy=str(review.get('strategy_id',''))
+    if not strategy.startswith('instrument_v1_'): return
+    initialize(db)
+    evidence=review.get('strategy_evidence') or {}
+    blockers=list(review.get('blockers') or [])
+    checks=evidence.get('checks') or {}
+    failed=[k for k,v in checks.items() if v is False]
+    primary=blockers[0] if blockers else 'PAPER_ADMITTED' if review.get('paper_opened') else 'NO_ADMISSION_RECORDED'
+    bar=evidence.get('reference_candle_at')
+    if bar:
+        db.execute('INSERT OR IGNORE INTO v3_research_observations VALUES(?,?,?,?,?)',
+            (review['symbol'],strategy,bar,now.isoformat(),primary))
+    since=(now-timedelta(days=5)).isoformat()
+    db.execute('DELETE FROM v3_research_observations WHERE at<?',(since,))
+    db.execute('DELETE FROM v3_research_meetings WHERE at<?',(since,))
+    unique=db.execute('SELECT COUNT(*) FROM v3_research_observations WHERE symbol=? AND strategy_id=?',
+        (review['symbol'],strategy)).fetchone()[0]
+    # Closed outcomes are real stored PAPER results, never repeated scans.
+    outcomes=[]
+    try:
+        for result,raw in db.execute("SELECT net_r,review_json FROM v3_paper_trades WHERE symbol=? AND status='CLOSED'",
+                                     (review['symbol'],)):
+            try:matched=json.loads(raw).get('strategy_id')==strategy
+            except (TypeError,ValueError):matched=False
+            if matched and type(result) in (int,float) and isfinite(result):outcomes.append(result)
+    except sqlite3.OperationalError: pass
+    findings={f['agent']:f for f in review.get('findings',())}
+    quote={};portfolio={}
+    try:
+        q=db.execute('SELECT payload FROM v3_quote_evidence WHERE symbol=? ORDER BY id DESC LIMIT 1',
+                     (review['symbol'],)).fetchone()
+        if q:quote=json.loads(q[0])
+    except (sqlite3.OperationalError,ValueError,TypeError):pass
+    try:
+        portfolio=dict(db.execute('SELECT status,COUNT(*) FROM v3_paper_trades GROUP BY status').fetchall())
+    except sqlite3.OperationalError:pass
+    owner,action,acceptance=_assignment(primary,failed)
+    reports=[]
+    for role in ROLES:
+        actual=findings.get(role)
+        status=('PASS' if actual['passed'] else 'VETO') if actual else 'DEFERRED'
+        reason=actual.get('reason') if actual else 'TRADE_REVIEW_NOT_REACHED'
+        data={}
+        if role=='market_scanner':
+            data=dict(reference_candle_at=bar,data_blockers=[b for b in blockers if any(t in b for t in ('DATA','STALE','HISTORY','TIMESTAMP'))])
+            if bar and not actual: status='EVIDENCE_PRESENT';reason='PLANNER_CLOSED_CANDLE_EVIDENCE'
+        elif role=='strategy':
+            data=dict(closest_model=evidence.get('closest_model'),failed_checks=failed,
+                      attempts=evidence.get('attempts',[]),rules_revision=evidence.get('rules_revision'))
+            if not actual: status='WAIT';reason=primary
+        elif role=='macro_news':
+            data=dict(calendar=review.get('calendar_evidence') or {},
+                      instrument_news=review.get('research_news_evidence') or {})
+            if not actual and (data['calendar'] or data['instrument_news']):
+                status='RESEARCH_CHECKED';reason='NEWS_CLEARANCE_OBSERVED_NO_ENTRY_AUTHORITY'
+        elif role=='execution':
+            data=review.get('cost_evidence') or review.get('entry_audit',{}).get('cost_evidence',{})
+            if not actual and quote:
+                status='PARTIAL';reason='OBSERVED_QUOTE_REQUIRES_CONFIRMED_STOP'
+                data=dict(quote=quote,spread_to_stop_checked=False)
+        elif role=='risk_manager':
+            data=dict(portfolio_states=portfolio,entry_risk_checked=bool(actual),live_allowed=False)
+            if not actual and portfolio:status='PARTIAL';reason='PORTFOLIO_OBSERVED_NO_PLAN_APPROVAL'
+        elif role=='trade_manager':
+            data=dict(paper_opened=review.get('paper_opened') is True,portfolio_states=portfolio,
+                monitoring='JOURNAL_TP_SL_ONLY',historical_positions_preserved=True)
+            if not actual and portfolio:status='RESEARCH_CHECKED';reason='POSITION_STATE_OBSERVED'
+        elif role=='performance':
+            status='REVIEWED';reason='VERSION_MATCHED_FORWARD_OUTCOMES'
+            data=dict(unique_candle_observations=unique,closed=len(outcomes),
+                wins=sum(v>0 for v in outcomes),losses=sum(v<0 for v in outcomes),
+                total_r=sum(outcomes),minimum_validation_closed=40,
+                validation='INSUFFICIENT' if len(outcomes)<40 else 'REVIEW_REQUIRED')
+        elif role=='supervisor':
+            status='RESOLVED';reason=review.get('decision','WAIT')
+            data=dict(final_blockers=blockers,research_owner=owner,live_allowed=False)
+        reports.append(dict(agent=role,status=status,reason=reason,evidence=data))
+    task=dict(owner=owner,action=action,acceptance=acceptance,
+        status='TRACK_ADMITTED_OUTCOME' if review.get('paper_opened') else 'OPEN',
+        failed_checks=failed,closed_validation_sample=len(outcomes),automatic_promotion=False)
+    messages=[dict(sender='market_scanner',recipient='strategy',issue='DATA_READINESS',
+                   evidence=reports[0]['evidence']),
+              dict(sender='strategy',recipient=owner,issue=primary,request=action),
+              dict(sender='macro_news',recipient='strategy',issue='OBSERVED_NEWS_CLEARANCE',
+                   evidence=reports[2]['evidence']),
+              dict(sender='execution',recipient='risk_manager',issue='QUOTE_AND_STOP_REVIEW_STATE',
+                   evidence=reports[3]['evidence']),
+              dict(sender='risk_manager',recipient='supervisor',issue='PORTFOLIO_REVIEW_STATE',
+                   evidence=reports[4]['evidence']),
+              dict(sender='trade_manager',recipient='performance',issue='POSITION_ACCOUNTING_STATE',
+                   evidence=reports[5]['evidence']),
+              dict(sender='performance',recipient='strategy',issue='FORWARD_VALIDATION',
+                   evidence=reports[6]['evidence']),
+              dict(sender=owner,recipient='supervisor',issue='RESEARCH_ACCEPTANCE_CRITERION',request=acceptance),
+              dict(sender='supervisor',recipient='all',issue='FINAL_RESOLUTION',
+                   decision=review.get('decision','WAIT'),blockers=blockers)]
+    payload=dict(mode='RESEARCH_REVIEW_NOT_TRADE_APPROVAL',agents=reports,messages=messages,
+        task=task,unique_candle_observations=unique,automatic_code_changes=False,
+        automatic_policy_promotion=False,profitability_verified=False)
+    db.execute('INSERT OR REPLACE INTO v3_research_meetings VALUES(?,?,?,?)',
+        (review['symbol'],strategy,now.isoformat(),json.dumps(payload,allow_nan=False)))
+    LOG.info('V3_RESEARCH_MEETING | symbol=%s | agents=8 | strategy=%s | blocker=%s | owner=%s | action=%s | unique_candles=%s | matched_closed=%s',
+             review['symbol'],strategy,primary,owner,action,unique,len(outcomes))
+    return payload
+
+def report(db, *, limit=8):
+    lines=['8 AJAN ARASTIRMA TOPLANTISI | islem onayindan ayri']
+    try:
+        rows=db.execute('SELECT symbol,strategy_id,at,payload FROM v3_research_meetings ORDER BY at DESC LIMIT ?',
+                        (min(48,max(1,limit)),)).fetchall()
+    except sqlite3.OperationalError: rows=[]
+    if not rows:return lines+['Toplanti kaydi henuz yok.']
+    for symbol,strategy,at,raw in rows:
+        p=json.loads(raw);task=p['task']
+        lines.append(f"{symbol} | {at} | {strategy}")
+        lines.append(f"  Gorev: {task['owner']} > {task['action']} | {task['status']}")
+        lines.append('  Kabul: '+task['acceptance'])
+        lines.append(f"  Farkli mum gozlemi={p['unique_candle_observations']} | kapanan dogrulama={task['closed_validation_sample']}/40")
+        if len(rows)<=8:
+            lines.append('  Roller: '+', '.join(a['agent']+'='+a['status'] for a in p['agents']))
+            lines.append('  Eksik: '+(', '.join(task['failed_checks']) or 'Yukaridaki engel esas alinir'))
+    return lines+['Ertelenen rol degerlendirilmis/onaylanmis sayilmaz. Not yazmak ogrenme veya basari kaniti degildir.',
+                  'Kod/risk otomatik degistirilmez. Degisiklikler yeni surum ve ileri PAPER kaniti gerektirir.']
+

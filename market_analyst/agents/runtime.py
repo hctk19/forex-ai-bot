@@ -451,6 +451,8 @@ class PaperJournal:
         with closing(sqlite3.connect(self.path)) as db, db:
             from ..family_diagnostics import record
             record(db,review,now)
+            from ..agent_research import record as record_research
+            record_research(db,review,now)
             from ..instrument_journal import record_review
             record_review(db,review,now)
             db.execute('INSERT INTO v3_paper_reviews(at,symbol,decision,blockers) VALUES (?,?,?,?)',
@@ -461,10 +463,20 @@ class PaperJournal:
                            (now.isoformat(), review['symbol'], json.dumps(review, allow_nan=False)))
                 db.execute('DELETE FROM v3_agent_team_sessions WHERE id NOT IN (SELECT id FROM v3_agent_team_sessions ORDER BY id DESC LIMIT 1000)')
 
-    def record_group_scan(self, profiles, pending, unavailable, now):
+    def record_group_scan(self, profiles, pending, unavailable, now, *, provider=None):
         from ..market_groups import coverage_payload
         report = coverage_payload(profiles, pending, unavailable, now)
+        from ..scan_health import enrich
+        report=enrich(report,provider,now)
         with closing(sqlite3.connect(self.path)) as db, db:
+            from ..agent_research import record as record_research
+            from ..instrument_profiles import get_profile
+            for symbol,row in report['assets'].items():
+                if row['stage']=='data_or_analysis':
+                    p=get_profile(symbol)
+                    record_research(db,dict(symbol=symbol,strategy_id=p.profile_id,decision='WAIT',
+                        blockers=['BROKER_CLOSED'] if row.get('data_state')=='BROKER_CLOSED' else row['blockers'],
+                        findings=[],strategy_evidence=dict(health=row['health'],broker_state=row.get('broker_state',{}))),now)
             db.execute('INSERT INTO v3_market_group_scans(at,payload) VALUES (?,?)',
                        (now.isoformat(),json.dumps(report,allow_nan=False)))
             db.execute('DELETE FROM v3_market_group_scans WHERE at<?',
@@ -546,6 +558,8 @@ class PaperJournal:
             validation_lines=report_lines(db)+costs_report(db)
             from ..instrument_journal import notes_report
             research_lines=notes_report(db)
+            from ..agent_research import report as research_report
+            research_lines+=research_report(db)
         def clean(value):
             return str(value).replace('\r', ' ').replace('\n', ' ')
         def position(row):

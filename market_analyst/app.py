@@ -128,7 +128,7 @@ def _main_impl() -> None:
             elapsed = time.monotonic() - cycle_started
             if once:
                 return
-            wait_seconds = _next_scan_wait(interval, elapsed)
+            wait_seconds = _scheduled_scan_wait(interval, elapsed, datetime.now(UTC))
             LOG.info("NEXT_SCAN | wait_seconds=%.2f | cadence_seconds=%s", wait_seconds, interval)
             _sleep("SCAN_INTERVAL", wait_seconds)
     finally:
@@ -730,7 +730,7 @@ def _scan_once_impl(
     )
     if not final_ai_enabled and paper_journal is not None:
         try:
-            paper_journal.record_group_scan(profiles,pending_analyses,unavailable_causes,datetime.now(UTC))
+            paper_journal.record_group_scan(profiles,pending_analyses,unavailable_causes,datetime.now(UTC),provider=provider)
         except Exception:
             LOG.exception('V3_MARKET_GROUP_COVERAGE_FAILED')
     _log_signal_funnel(pending_analyses, candidate_blockers, quality_counts)
@@ -2883,6 +2883,16 @@ def _pre_analysis_m5_check(
         time.monotonic() - started,
     )
     return result
+
+
+def _scheduled_scan_wait(interval_seconds, elapsed_seconds, now):
+    """After the first scan, sample completed M5 bars at a stable UTC boundary."""
+    if (os.getenv("V3_INSTRUMENT_STRATEGIES_ENABLED","false").lower()=="true"
+            and float(interval_seconds)==300):
+        stamp=now.timestamp()
+        next_start=(int((stamp-15)//300)+1)*300+15
+        return max(0.0,next_start-stamp)
+    return _next_scan_wait(interval_seconds,elapsed_seconds)
 
 
 def _next_scan_wait(interval_seconds: float, elapsed_seconds: float) -> float:
