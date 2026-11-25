@@ -318,6 +318,9 @@ class HybridMarketDataProvider:
                 )
                 if repaired:
                     effective_label = "yfinance_m5_resampled"
+            from .forex_history import repair as repair_fx_history
+            candles,fx_repaired=repair_fx_history(self,symbol,timeframe,candles,limit)
+            if fx_repaired:effective_label="ig_forex_yfinance_backfill"
             self._effective_sources[(symbol, timeframe)] = effective_label
             self._store_scan_candles(symbol, timeframe, limit, candles, provider, kwargs)
             return candles
@@ -2597,6 +2600,7 @@ class HybridMarketDataProvider:
         return tuple(statuses)
 
     def reset_scan_metrics(self) -> None:
+        self._forex_repairs_this_scan=0
         self.twelve_data.reset_scan_metrics()
         self.yfinance.reset_scan_metrics()
         self.ig.reset_scan_metrics()

@@ -9,6 +9,16 @@ LOG=logging.getLogger(__name__)
 
 def _state(provider,symbol,now):
     ig=getattr(provider,'ig',None) or provider
+    from .market_groups import group_for
+    if group_for(symbol)=='forex':
+        # Reuse the existing batch; health reporting must not add 33 REST calls.
+        q=getattr(getattr(ig,'_paper_quote_cache',None),'quotes',{}).get(symbol,{})
+        try:
+            received=datetime.fromisoformat(q['received_at'])
+            if 0<=(now-received).total_seconds()<=30 and q.get('new_entry_allowed') is True:
+                return dict(status='TRADEABLE',checked_at=q['received_at'],source='IG_EXISTING_BATCH')
+        except (KeyError,TypeError,ValueError):pass
+        return dict(status='UNKNOWN',source='NO_EXTRA_FX_HEALTH_REQUESTS')
     if not callable(getattr(type(ig),'_request',None)):return dict(status='UNKNOWN')
     cache=getattr(ig,'_scan_market_states',None)
     if not isinstance(cache,dict):cache={};ig._scan_market_states=cache

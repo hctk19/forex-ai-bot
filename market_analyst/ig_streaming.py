@@ -22,11 +22,13 @@ IG_INDEX_STREAM_SYMBOLS = (
     "GER40", "UK100", "US30", "NAS100", "SPX500",
     "JPN225", "FRA40", "EU50", "AUS200", "HK50",
 )
+from .assets import PROFILES as _STREAM_PROFILES
+IG_FOREX_STREAM_SYMBOLS=tuple(s for s,p in _STREAM_PROFILES.items() if p.asset_class.value=="forex")
 IG_STREAM_SYMBOLS = (
     IG_COMMODITY_STREAM_SYMBOLS + IG_INDEX_STREAM_SYMBOLS
     if os.getenv("IG_INDEX_INTRADAY_ENABLED", "true").strip().lower() == "true"
     else IG_COMMODITY_STREAM_SYMBOLS
-)
+) + (IG_FOREX_STREAM_SYMBOLS if os.getenv("IG_FOREX_STREAM_ENABLED","true").lower()=="true" else ())
 PRICE_FIELDS = ("TIMESTAMP", "BIDPRICE1", "ASKPRICE1", "DLG_FLAG", "DELAY")
 CHART_FIELDS = (
     "UTM", "BID_OPEN", "BID_HIGH", "BID_LOW", "BID_CLOSE",
