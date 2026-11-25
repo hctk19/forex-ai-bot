@@ -57,6 +57,12 @@ def enrich(payload,provider,now):
         row['broker_state']=broker
         row['data_ready']=ready
         counts[state]+=1
+        if not ready:
+            LOG.info("V3_SCAN_HEALTH_ISSUE | symbol=%s | state=%s | broker=%s | M5=%s/%s | M15=%s/%s | H1=%s/%s",
+                symbol,state,broker.get('status','UNKNOWN'),
+                health.get('5m',{}).get('candle_at','missing'),health.get('5m',{}).get('fresh',False),
+                health.get('15m',{}).get('candle_at','missing'),health.get('15m',{}).get('fresh',False),
+                health.get('1h',{}).get('candle_at','missing'),health.get('1h',{}).get('fresh',False))
     summary=dict(scanned=len(payload.get('assets',{})),current_data=counts['CURRENT_DATA'],
         broker_closed=counts['BROKER_CLOSED'],unresolved_data=counts['UNRESOLVED_DATA'],
         all_current=bool(counts) and counts['CURRENT_DATA']==len(payload.get('assets',{})),
