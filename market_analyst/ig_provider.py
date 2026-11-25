@@ -170,6 +170,10 @@ class IGMarketDataProvider:
         self._account_id = ""
         self._account_type = "UNKNOWN"
         self._history_offset_minutes = None
+        self._rest_call_lock=threading.Lock()
+        self._rest_call_times=[]
+        self._rest_retry_until=0.0
+        self._rest_budget_last_log=0.0
         self._authenticated = False
         self._auth_cooldown_until = 0.0
         self._auth_cooldown_last_log = 0.0
@@ -1140,10 +1144,27 @@ class IGMarketDataProvider:
             self._historical_recovery_probe_used = False
         LOG.info("IG_HISTORICAL_CIRCUIT_RECOVERED | reason=SUCCESSFUL_FETCH")
 
+    def _check_read_budget(self):
+        """Reserve REST headroom for live quotes; streaming needs no REST budget."""
+        if os.getenv("V3_INSTRUMENT_STRATEGIES_ENABLED","false").lower()!="true":return
+        current=time.monotonic()
+        with self._rest_call_lock:
+            self._rest_call_times=[t for t in self._rest_call_times if current-t<60]
+            retry=max(0.0,self._rest_retry_until-current)
+            if len(self._rest_call_times)>=20:
+                retry=max(retry,60-(current-self._rest_call_times[0]))
+            if retry>0:
+                if current-self._rest_budget_last_log>=60:
+                    self._rest_budget_last_log=current
+                    LOG.info("IG_REST_BUDGET_WAIT | maximum_per_minute=20 | retry_seconds=%.1f | session_preserved=true",retry)
+                raise IGRateLimited("IG_LOCAL_READ_BUDGET_WAIT",error_code="LOCAL_READ_ONLY_RATE_BUDGET")
+            self._rest_call_times.append(current)
+
     def _request(
         self, method: str, path: str, *, version: str, params: Mapping[str, object] | None = None,
         reauthenticate: bool = True,
     ) -> Mapping[str, object]:
+        self._check_read_budget()
         if not self.authenticate():
             raise IGUnavailable("IG_AUTH_UNAVAILABLE", category="IG_AUTH_UNAVAILABLE")
         url = f"{self.base_url}{path}"
@@ -1169,6 +1190,10 @@ class IGMarketDataProvider:
                 if self.authenticate(force=True):
                     return self._request(method, path, version=version, params=params, reauthenticate=False)
             if exc.code == 429 or "allowance" in detail.lower():
+                if "historical" not in detail.lower():
+                    try:retry=float(exc.headers.get("Retry-After","60")) if exc.headers else 60.
+                    except (TypeError,ValueError):retry=60.
+                    self._rest_retry_until=time.monotonic()+max(60,min(86400,retry))
                 raise IGRateLimited(
                     f"IG_RATE_LIMITED | endpoint={path} | status={exc.code}",
                     http_status=exc.code, error_code=safe_code,

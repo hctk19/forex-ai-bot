@@ -5,14 +5,14 @@ from unittest.mock import Mock,patch
 import sys
 from types import ModuleType
 from market_analyst.ig_streaming import (IGStreamingManager,IG_STREAM_SYMBOLS,
-    IGSubscriptionRejected,LightstreamerSDKConnection,StreamSubscription)
+    IGSubscriptionRejected,LightstreamerSDKConnection,StreamSubscription,IG_CORE_STREAM_SYMBOLS)
 
 class SubscriptionBounds(unittest.TestCase):
     def provider(self):
         return NS(authenticate=Mock(return_value=True),lightstreamer_endpoint='https://public.test',
                   account_id='not-a-secret-test-id',streaming_password='test-only',
                   discover_market=lambda s:NS(ig_epic='EPIC.'+s.replace('/',''),canonical_symbol=s))
-    def test_all_48_keep_two_logical_stream_types_on_one_connection(self):
+    def test_full_scan_universe_uses_at_most_40_channels_on_one_connection(self):
         calls=[];provider=self.provider();manager=None
         def factory(*args):
             calls.append(args[3])
@@ -21,9 +21,10 @@ class SubscriptionBounds(unittest.TestCase):
         manager._run()
         self.assertEqual(len(calls),1)
         self.assertEqual(len(calls[0]),2)
-        self.assertEqual(sum(len(s.items) for s in calls[0] if s.name=='PRICE'),48)
-        self.assertEqual(sum(len(s.items) for s in calls[0] if s.name=='CHART'),48)
-    def test_sdk_splits_48_into_six_bounded_physical_subscriptions_on_one_client(self):
+        self.assertEqual(sum(len(s.items) for s in calls[0] if s.name=='PRICE'),len(IG_STREAM_SYMBOLS))
+        self.assertEqual(sum(len(s.items) for s in calls[0] if s.name=='CHART'),len(IG_CORE_STREAM_SYMBOLS))
+        self.assertLessEqual(sum(len(s.items) for s in calls[0]),40)
+    def test_sdk_splits_item_lists_without_opening_another_client(self):
         client=Mock();created=[]
         class Subscription:
             def __init__(self,mode,items,fields):
@@ -34,15 +35,19 @@ class SubscriptionBounds(unittest.TestCase):
         child=ModuleType('lightstreamer.client')
         child.LightstreamerClient=Mock(return_value=client);child.Subscription=Subscription
         parent.client=child
-        specs=[StreamSubscription(name,tuple(name+str(i) for i in range(48)),('field',),'adapter')
+        specs=[StreamSubscription(name,tuple(name+str(i) for i in range(25 if name=='PRICE' else 15)),('field',),'adapter')
                for name in ('PRICE','CHART')]
         c=LightstreamerSDKConnection('public','public','test',specs,lambda *a:None,lambda *a:None)
         with patch.dict(sys.modules,{'lightstreamer':parent,'lightstreamer.client':child}):c.start()
-        self.assertEqual(len(created),6)
+        self.assertEqual(len(created),3)
         self.assertTrue(all(len(s.items)<=20 for s in created))
-        self.assertEqual(sum(len(s.items) for s in created),96)
+        self.assertEqual(sum(len(s.items) for s in created),40)
         client.connect.assert_called_once()
         c.close();client.disconnect.assert_called_once()
+    def test_sdk_refuses_channel_budget_excess_before_connecting(self):
+        spec=StreamSubscription('PRICE',tuple(str(i) for i in range(41)),('field',),'adapter')
+        with self.assertRaises(IGSubscriptionRejected):
+            LightstreamerSDKConnection('public','public','test',(spec,),lambda *a:None,lambda *a:None)
     def test_subscription_rejection_falls_back_without_forced_authentication(self):
         provider=self.provider();calls=[];waits=[]
         def factory(*args):

@@ -24,11 +24,17 @@ IG_INDEX_STREAM_SYMBOLS = (
 )
 from .assets import PROFILES as _STREAM_PROFILES
 IG_FOREX_STREAM_SYMBOLS=tuple(s for s,p in _STREAM_PROFILES.items() if p.asset_class.value=="forex")
-IG_STREAM_SYMBOLS = (
-    IG_COMMODITY_STREAM_SYMBOLS + IG_INDEX_STREAM_SYMBOLS
-    if os.getenv("IG_INDEX_INTRADAY_ENABLED", "true").strip().lower() == "true"
-    else IG_COMMODITY_STREAM_SYMBOLS
-) + (IG_FOREX_STREAM_SYMBOLS if os.getenv("IG_FOREX_STREAM_ENABLED","true").lower()=="true" else ())
+IG_CORE_STREAM_SYMBOLS=(
+    IG_COMMODITY_STREAM_SYMBOLS+IG_INDEX_STREAM_SYMBOLS
+    if os.getenv("IG_INDEX_INTRADAY_ENABLED","true").strip().lower()=="true"
+    else IG_COMMODITY_STREAM_SYMBOLS)
+# Observed IG quota counts subscribed items, not just SDK request objects.
+# Keep both core feeds; use the remaining allowance for liquid FX PRICE items.
+_FX_PRIORITY=("EUR/USD","GBP/USD","USD/JPY","USD/CHF","USD/CAD","AUD/USD","NZD/USD","EUR/JPY","GBP/JPY","AUD/JPY")
+IG_FX_PRICE_STREAM_SYMBOLS=(
+    tuple(dict.fromkeys(_FX_PRIORITY+IG_FOREX_STREAM_SYMBOLS))[:max(0,40-2*len(IG_CORE_STREAM_SYMBOLS))]
+    if os.getenv("IG_FOREX_STREAM_ENABLED","true").lower()=="true" else ())
+IG_STREAM_SYMBOLS=IG_CORE_STREAM_SYMBOLS+IG_FX_PRICE_STREAM_SYMBOLS
 PRICE_FIELDS = ("TIMESTAMP", "BIDPRICE1", "ASKPRICE1", "DLG_FLAG", "DELAY")
 CHART_FIELDS = (
     "UTM", "BID_OPEN", "BID_HIGH", "BID_LOW", "BID_CLOSE",
@@ -646,9 +652,11 @@ class IGStreamingManager:
                 self._epic_to_symbol = {market.ig_epic: market.canonical_symbol for market in markets}
                 self._subscribed_epics = set(self._epic_to_symbol)
                 ordered_epics = tuple(market.ig_epic for market in markets)
+                chart_epics=tuple(m.ig_epic for m in markets if m.canonical_symbol in IG_CORE_STREAM_SYMBOLS)
+                LOG.info("IG_STREAM_CHANNEL_BUDGET | scan_universe=48 | price_items=%s | chart_items=%s | total=%s | maximum=40",len(ordered_epics),len(chart_epics),len(ordered_epics)+len(chart_epics))
                 subscriptions = (
                     StreamSubscription("PRICE",tuple(f"PRICE:{account_id}:{epic}" for epic in ordered_epics),PRICE_FIELDS,"Pricing"),
-                    StreamSubscription("CHART",tuple(f"CHART:{epic}:5MINUTE" for epic in ordered_epics),CHART_FIELDS,"DEFAULT"),
+                    StreamSubscription("CHART",tuple(f"CHART:{epic}:5MINUTE" for epic in chart_epics),CHART_FIELDS,"DEFAULT"),
                 )
                 connection = self._transport_factory(
                     endpoint, account_id, password,
@@ -783,6 +791,8 @@ class LightstreamerSDKConnection:
         self.endpoint = endpoint
         self.account_id = account_id
         self.password = password
+        if sum(len(spec.items) for spec in subscriptions)>40:
+            raise IGSubscriptionRejected("IG_LOCAL_CHANNEL_BUDGET_EXCEEDED")
         # Split physical SDK requests while retaining the logical PRICE/CHART API.
         self.subscriptions=tuple(StreamSubscription(spec.name,tuple(spec.items[offset:offset+20]),spec.fields,spec.data_adapter)
             for spec in subscriptions for offset in range(0,len(spec.items),20))
