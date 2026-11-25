@@ -1344,7 +1344,11 @@ class HybridMarketDataProvider:
         native = tuple(native)
         now = _market_data.datetime.now(UTC)
         expected = _expected_latest_completed_candle(symbol, Timeframe.M15, now)
-        if expected is None or native and native[-1].timestamp >= expected:
+        instrument_fx=(os.getenv("V3_INSTRUMENT_STRATEGIES_ENABLED","false").lower()=="true"
+                       and "/" in symbol and symbol not in IG_COMMODITY_ASSETS)
+        recent_gap=(len(native)>=3 and any((b.timestamp-a.timestamp).total_seconds()!=900
+                    for a,b in zip(native[-3:],native[-2:])))
+        if expected is None or native and native[-1].timestamp >= expected and not (instrument_fx and recent_gap):
             return native, False
         source_limit = limit * 3 + 3
         try:

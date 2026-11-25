@@ -30,6 +30,11 @@ class PartialM15History(unittest.TestCase):
         self.assertTrue(ok);self.assertEqual(len(got),260)
         self.assertEqual(got[-1].timestamp,datetime(2026,11,25,10,30,tzinfo=UTC))
         self.assertTrue(all(b.timestamp in {x.timestamp for x in self.native}|{x.timestamp for x in self.source} for b in got))
+    def test_current_timestamp_with_recent_gap_is_repaired_from_real_buckets(self):
+        self.native=self.native[:-1]+(bar(datetime(2026,11,25,10,30,tzinfo=UTC)),)
+        got,ok=self.run_repair()
+        self.assertTrue(ok)
+        self.assertEqual([b.timestamp for b in got[-3:]],[datetime(2026,11,25,10,m,tzinfo=UTC) for m in (0,15,30)])
     def test_missing_current_m5_constituent_does_not_create_m15_bar(self):
         self.source=self.source[:-1]
         got,ok=self.run_repair()
