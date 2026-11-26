@@ -12,7 +12,7 @@ from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 LOG=logging.getLogger(__name__)
-COMMANDS={'/girisdeneyleri','/ajantoplanti','/arastirma','/saglik','/profiller','/haberler','/ajannotlari','/nedenyok','/durum','/pozisyonlar','/veri','/ajanlar','/piyasalar','/adaylar','/kayiplar','/deneyler','/hareketler','/basari','/stratejiler','/maliyetler','/cikislar'}
+COMMANDS={'/saglayicilar','/girisdeneyleri','/ajantoplanti','/arastirma','/saglik','/profiller','/haberler','/ajannotlari','/nedenyok','/durum','/pozisyonlar','/veri','/ajanlar','/piyasalar','/adaylar','/kayiplar','/deneyler','/hareketler','/basari','/stratejiler','/maliyetler','/cikislar'}
 
 def authorized_command(update, chat_id, now):
     message=update.get('message') or {}
@@ -126,6 +126,9 @@ def status_text(path, command, *, now=None):
             elif command=='/kayiplar':
                 from .evidence_reports import loss_report
                 lines.extend(loss_report(db))
+            elif command=='/saglayicilar':
+                from .analysis_split import report_lines
+                lines.extend(report_lines(path))
             elif command=='/girisdeneyleri':
                 from .entry_lab import report_lines
                 lines.extend(report_lines(path,now=now))

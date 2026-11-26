@@ -243,6 +243,9 @@ class YFinanceProvider:
             target_limit = (limit or REQUIRED_HISTORY[timeframe])
             cache_limit = max(H1_FOR_H4_HISTORY, REQUIRED_HISTORY[Timeframe.H1]) if timeframe == Timeframe.H1 and limit is None else target_limit
             for symbol, policy in refresh_policies.items():
+                if (symbol in getattr(self,"_split_excluded_primary",())
+                        and timeframe in {Timeframe.M5,Timeframe.M15,Timeframe.H1}):
+                    continue
                 if self.cached_candles(
                     symbol, timeframe, cache_limit, allow_stale=False,
                     minimum_refresh_seconds=policy.get(timeframe),
@@ -590,6 +593,8 @@ class YFinanceProvider:
         return self.INTERVALS[timeframe][1]
 
     def _download(self, ticker: str, interval: str, period: str):
+        guard=getattr(self,"_split_request_guard",None)
+        if callable(guard):guard(1)
         import yfinance as yf
         timeout = max(1.0, float(os.getenv("YFINANCE_HTTP_TIMEOUT_SEC", "20")))
         return yf.download(
@@ -598,6 +603,8 @@ class YFinanceProvider:
         )
 
     def _download_batch(self, tickers: Sequence[str], interval: str, period: str):
+        guard=getattr(self,"_split_request_guard",None)
+        if callable(guard):guard(len(tickers))
         import yfinance as yf
         workers = min(len(tickers), max(1, int(os.getenv("YFINANCE_MAX_WORKERS", "3"))))
         timeout = max(1.0, float(os.getenv("YFINANCE_HTTP_TIMEOUT_SEC", "20")))
@@ -1065,3 +1072,4 @@ def _sanitize_yahoo_row(row):
     if volume is not None and (not math.isfinite(volume) or volume < 0):
         volume = None
     return open_price, high, low, close, volume, repaired
+

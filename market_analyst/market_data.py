@@ -192,7 +192,7 @@ class TwelveDataV2Provider:
     }
 
     def __init__(self, api_key: str | None = None, *, timeout: int | None = None, cache_path: str | Path | None = None) -> None:
-        self.api_key = api_key or os.getenv("TWELVE_KEY", "").strip()
+        self.api_key = api_key or os.getenv("TWELVE_KEY", "").strip() or os.getenv("TWELVEDATA_API_KEY", "").strip()
         self.timeout = max(1, int(timeout if timeout is not None else os.getenv("TWELVEDATA_HTTP_TIMEOUT_SEC", "20")))
         self.request_delay = max(0.0, float(os.getenv("TWELVEDATA_REQUEST_DELAY_SEC", "10")))
         self.max_retries = max(0, int(os.getenv("TWELVEDATA_MAX_RETRIES", "3")))
@@ -984,3 +984,4 @@ def _parse_timestamp(value: object) -> datetime:
     if timestamp.tzinfo is None:
         raise MarketDataError("Candle timestamp must include a timezone.")
     return timestamp.astimezone(UTC)
+

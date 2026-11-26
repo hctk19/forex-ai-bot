@@ -1,0 +1,252 @@
+"""Quota-verified Yahoo/TwelveData analysis routing; execution quotes remain IG."""
+from contextlib import closing
+from datetime import UTC,datetime,timedelta
+import hashlib,json,logging,math,os,sqlite3
+from pathlib import Path
+from .models import Timeframe
+from .market_data import MarketDataUnavailable,CandleSeries,MultiTimeframeData,evaluate_freshness
+from .commodity_store import aggregate_complete_candles
+from .forex_history import recent_valid
+
+LOG=logging.getLogger(__name__)
+PRIMARY=(Timeframe.M5,Timeframe.M15,Timeframe.H1)
+HISTORY=4200
+CANDIDATES=("EUR/USD","GBP/USD","USD/JPY","USD/CHF","USD/CAD","AUD/USD","NZD/USD",
+    "EUR/JPY","GBP/JPY","AUD/JPY","CAD/JPY","CHF/JPY","EUR/GBP","EUR/AUD",
+    "EUR/CAD","EUR/CHF","GBP/AUD","GBP/CAD","GBP/CHF","AUD/CAD","AUD/CHF",
+    "AUD/NZD","NZD/CAD","CAD/CHF")
+
+def enabled():
+    return os.getenv("ANALYSIS_PROVIDER_SPLIT_ENABLED","false").lower()=="true"
+
+def capacity(daily_budget,minute_limit,*,request_delay=10,scan_seconds=300):
+    # 24 hourly audits + 16 bootstrap/retry units are reserved ahead of allocation.
+    per_symbol=math.ceil(86400/max(300,scan_seconds))
+    by_day=max(0,(daily_budget-40)//per_symbol)
+    by_time=max(0,int(max(0,scan_seconds-90)/max(.1,request_delay)))
+    return min(24,by_day,max(0,minute_limit-2),by_time)
+
+def verified_plan(payload):
+    if not isinstance(payload,dict) or payload.get("status")=="error":
+        raise ValueError("USAGE_RESPONSE_INVALID")
+    minute=payload.get("plan_limit");used=payload.get("current_usage")
+    if type(minute) is not int or minute<=0 or type(used) is not int or used<0:
+        raise ValueError("USAGE_LIMIT_UNVERIFIED")
+    daily=payload.get("plan_daily_limit")
+    consumed=payload.get("daily_usage")
+    if daily is not None or consumed is not None:
+        if type(daily) is not int or daily<=0 or type(consumed) is not int or consumed<0:
+            raise ValueError("DAILY_LIMIT_UNVERIFIED")
+    return dict(minute_limit=minute,minute_used=used,daily_limit=daily,daily_used=consumed or 0)
+
+def state_path(parent):
+    return Path(parent.twelve_data.cache_path).parent/"analysis_split.sqlite3"
+
+class QuotaAnalysisSplit:
+    def __init__(self,parent,*,clock=None):
+        self.parent=parent;self.td=parent.twelve_data;self.yf=parent.yfinance
+        self.clock=clock or (lambda:datetime.now(UTC))
+        self.path=state_path(parent);self.path.parent.mkdir(parents=True,exist_ok=True)
+        self.active_td=set();self.planned=();self.series={};self.reasons={}
+        self.last_metadata={};self.yahoo_scan_units=0
+        with closing(sqlite3.connect(self.path)) as db,db:
+            db.execute("CREATE TABLE IF NOT EXISTS split_state(key TEXT PRIMARY KEY,value TEXT)")
+            db.execute("CREATE TABLE IF NOT EXISTS yahoo_units(bucket TEXT PRIMARY KEY,units INTEGER)")
+        self.yf._split_request_guard=self.reserve_yahoo
+
+    def _read(self,key):
+        with closing(sqlite3.connect(self.path)) as db:
+            row=db.execute("SELECT value FROM split_state WHERE key=?",(key,)).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def _write(self,key,value):
+        with closing(sqlite3.connect(self.path)) as db,db:
+            db.execute("INSERT INTO split_state VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                       (key,json.dumps(value,allow_nan=False)))
+
+    def audit(self,now):
+        if not self.td.api_key:return dict(status="MISSING_TWELVEDATA_KEY")
+        fingerprint=hashlib.sha256(self.td.api_key.encode()).hexdigest()
+        cached=self._read("account")
+        age=(now-datetime.fromisoformat(cached["at"])).total_seconds() if cached else None
+        if (cached and cached.get("key_hash")==fingerprint and 0<=age<3600
+                and cached["at"][:10]==now.date().isoformat()):
+            return cached["plan"]
+        # One attempt/hour, persisted across restarts. Do not print payloads/URLs.
+        slot=now.replace(minute=0,second=0,microsecond=0)
+        if not self.td.budget.claim_interval("SPLIT_USAGE_AUDIT",3600,now=slot):
+            return dict(status="ACCOUNT_AUDIT_BACKOFF")
+        try:
+            raw=self.td._get("api_usage",{"apikey":self.td.api_key})
+            plan=verified_plan(raw)
+            actual_day=plan["daily_limit"] or 10000
+            daily=min(actual_day,int(os.getenv("TWELVEDATA_DAILY_LIMIT",str(actual_day))))
+            operational=min(daily,int(os.getenv("TWELVEDATA_DAILY_BUDGET",str(int(daily*.85)))))
+            self.td.budget.configure_verified_limits(daily,operational,plan["minute_limit"],
+                remote_daily_used=plan["daily_used"]+int(plan["daily_limit"] is not None),
+                remote_minute_used=plan["minute_used"]+1,now=self.clock())
+            plan.update(status="VERIFIED",local_daily_limit=daily,local_operational_budget=operational)
+            self._write("account",dict(at=self.clock().isoformat(),key_hash=fingerprint,plan=plan))
+            LOG.info("V3_PROVIDER_QUOTA | %s",json.dumps(plan,allow_nan=False))
+            return plan
+        except Exception as exc:
+            LOG.warning("V3_PROVIDER_QUOTA_UNAVAILABLE | error_type=%s",type(exc).__name__)
+            return dict(status="ACCOUNT_AUDIT_FAILED")
+
+    def _restore_limits(self,plan):
+        if plan.get("status")=="VERIFIED":
+            self.td.budget.daily_limit=plan["local_daily_limit"]
+            self.td.budget.operational_budget=plan["local_operational_budget"]
+            self.td.budget.minute_limit=plan["minute_limit"]
+
+    def prepare(self,policies):
+        now=self.clock();self.active_td=set();self.series={};self.reasons={};self.yahoo_scan_units=0
+        plan=self.audit(now);self._restore_limits(plan)
+        count=0
+        if plan.get("status")=="VERIFIED":
+            budget=self.td.budget.snapshot(now=now)
+            count=capacity(budget.operational_budget,plan["minute_limit"],
+                           request_delay=self.td.request_delay,
+                           scan_seconds=int(os.getenv("SCAN_INTERVAL_SEC","300")))
+            # Leave enough credits for the rest of this UTC day, including audits.
+            slots_left=math.ceil((86400-(now.hour*3600+now.minute*60+now.second))/300)
+            count=min(count,max(0,(min(budget.operational_remaining,budget.remaining_today)-4)//max(1,slots_left)))
+        self.planned=tuple(s for s in CANDIDATES if s in policies)[:count]
+        from .paper_quotes import prepare_quotes
+        prepare_quotes(self.parent,tuple(policies))
+        for symbol in self.planned:
+            try:
+                rows=self.td_series(symbol,now)
+                # Validate against an independently observed IG execution quote.
+                from .paper_costs import capture_quote
+                data=MultiTimeframeData(symbol,{tf:CandleSeries(symbol,tf,b,"twelvedata_split",now)
+                                                for tf,b in rows.items()},now)
+                observed=capture_quote(self.parent,data,now,allow_http=False,clock=self.clock)
+                from .family_strategies import atr
+                vol=atr(rows[Timeframe.M5])
+                if (not observed.get("available") or observed.get("delay_status")!="REALTIME"
+                        or observed.get("new_entry_allowed") is not True):
+                    raise MarketDataUnavailable("IG_QUOTE_UNVERIFIED")
+                distance=abs(observed["mid"]-rows[Timeframe.M5][-1].close)
+                if distance>max(2*observed["spread"],.5*vol):
+                    raise MarketDataUnavailable("TD_IG_PRICE_ALIGNMENT_FAILED")
+                self.active_td.add(symbol);self.series[symbol]=rows
+                self.reasons[symbol]=dict(status="VERIFIED",mid_distance_atr=distance/vol if vol else None,
+                    quote_at=observed["quote_at"],candle_at=rows[Timeframe.M5][-1].timestamp.isoformat())
+            except Exception as exc:
+                # Only fixed safe reason codes are emitted; no HTTP exception text.
+                code=str(exc) if isinstance(exc,MarketDataUnavailable) and str(exc) in {
+                    "IG_QUOTE_UNVERIFIED","TD_IG_PRICE_ALIGNMENT_FAILED","TD_SPLIT_HISTORY_INSUFFICIENT",
+                    "TD_SPLIT_HISTORY_STALE_OR_GAPPED","TD_SPLIT_REFRESH_BUDGET_WAIT"} else type(exc).__name__
+                self.reasons[symbol]=dict(status="YAHOO_FALLBACK",reason=code)
+        self.yf._split_excluded_primary=set(self.active_td)
+        self.yf.prepare_scan(policies)
+        report=dict(at=self.clock().isoformat(),mode="YAHOO_TWELVEDATA",total=len(policies),
+            planned_twelvedata=list(self.planned),active_twelvedata=sorted(self.active_td),
+            yahoo_symbols=sorted(set(policies)-self.active_td),quota=plan,
+            allocation_checks=self.reasons,
+            primary_timeframes_single_source=True,ig_role="EXECUTION_QUOTES_ONLY",
+            yahoo_limits=dict(symbol_units_per_minute=self.yahoo_minute_limit,
+                              symbol_units_per_day=self.yahoo_daily_limit,
+                              official_quota_known=False))
+        self._write("report",report)
+        LOG.info("V3_PROVIDER_SPLIT | %s",json.dumps(report,allow_nan=False))
+        return report
+
+    def td_series(self,symbol,now):
+        boundary=datetime.fromtimestamp(int(now.timestamp())//300*300,tz=UTC)
+        if self.td.budget.claim_interval("SPLIT_M5:"+symbol,300,now=boundary):
+            bars=tuple(self.td.get_completed_candles(symbol,Timeframe.M5,HISTORY,force_refresh=True))
+        else:
+            bars=tuple(self.td.cached_candles(symbol,Timeframe.M5,HISTORY,allow_stale=True) or ())
+            if not bars:raise MarketDataUnavailable("TD_SPLIT_REFRESH_BUDGET_WAIT")
+        result={Timeframe.M5:bars}
+        for tf in (Timeframe.M15,Timeframe.H1):
+            result[tf]=tuple(aggregate_complete_candles(bars,Timeframe.M5,tf,now=self.clock()))
+        if any(len(b)<32 for b in result.values()):
+            raise MarketDataUnavailable("TD_SPLIT_HISTORY_INSUFFICIENT")
+        if not all(recent_valid(b,{Timeframe.M5:300,Timeframe.M15:900,Timeframe.H1:3600}[tf],self.clock())
+                   for tf,b in result.items()):
+            raise MarketDataUnavailable("TD_SPLIT_HISTORY_STALE_OR_GAPPED")
+        return result
+
+    def get(self,symbol,timeframe,limit,**kwargs):
+        if symbol in self.active_td and timeframe in PRIMARY:
+            bars=self.series[symbol][timeframe][-limit:]
+            self.parent._effective_sources[(symbol,timeframe)]="twelvedata_split"
+        else:
+            bars=tuple(self.yf.get_completed_candles(symbol,timeframe,limit,
+                **{k:v for k,v in kwargs.items() if k=="minimum_refresh_seconds"}))
+            self.parent._effective_sources[(symbol,timeframe)]="yfinance"
+        self.last_metadata[(symbol,timeframe)]=bars
+        return bars
+
+    def freshness(self,symbol,timeframe,limit,*,freshness_limit_seconds=None):
+        if symbol not in self.active_td or timeframe not in PRIMARY:
+            return self.yf.freshness_metadata(symbol,timeframe,limit,
+                        freshness_limit_seconds=freshness_limit_seconds)
+        bars=self.series[symbol][timeframe];now=self.clock()
+        seconds={Timeframe.M5:300,Timeframe.M15:900,Timeframe.H1:3600}[timeframe]
+        expected=datetime.fromtimestamp((int(now.timestamp())//seconds-1)*seconds,tz=UTC)
+        data=evaluate_freshness(bars[-1].timestamp,expected,seconds,True,now=now,
+                candle_duration_seconds=seconds,require_expected_match=True).metadata()
+        return dict(data,authoritative_data_fresh=data["data_fresh"],usable_for_analysis=data["data_fresh"],
+                    source="TWELVEDATA_SPLIT_COHERENT_M5_RESAMPLED")
+
+    def refresh_m5(self,symbols,expected,*,limit=260):
+        requested=set();updated=set();failed=set()
+        td=[s for s in symbols if s in self.active_td]
+        for symbol in td:
+            requested.add(symbol)
+            try:
+                self.series[symbol]=self.td_series(symbol,self.clock())
+                if self.series[symbol][Timeframe.M5][-1].timestamp>=expected:updated.add(symbol)
+                else:failed.add(symbol)
+            except Exception:failed.add(symbol)
+        yahoo=self.yf.prepare_m5_refresh([s for s in symbols if s not in self.active_td],expected,limit=limit)
+        for key,target in (("requested",requested),("updated",updated),("failed",failed)):
+            target.update(yahoo[key])
+        return dict(requested=tuple(sorted(requested)),updated=tuple(sorted(updated)),failed=tuple(sorted(failed)))
+
+    @property
+    def yahoo_minute_limit(self):return max(1,int(os.getenv("YFINANCE_LOCAL_SYMBOLS_PER_MINUTE","96")))
+    @property
+    def yahoo_daily_limit(self):return max(1,int(os.getenv("YFINANCE_LOCAL_SYMBOLS_PER_DAY","24000")))
+
+    def reserve_yahoo(self,units):
+        now=self.clock();day=now.date().isoformat();minute=now.strftime("%Y-%m-%dT%H:%M")
+        maximum=max(1,int(os.getenv("YFINANCE_LOCAL_SYMBOLS_PER_SCAN","320")))
+        with closing(sqlite3.connect(self.path,timeout=30)) as db,db:
+            db.execute("BEGIN IMMEDIATE")
+            counts={}
+            for bucket in ("D:"+day,"M:"+minute):
+                row=db.execute("SELECT units FROM yahoo_units WHERE bucket=?",(bucket,)).fetchone()
+                counts[bucket]=int(row[0]) if row else 0
+            if (counts["D:"+day]+units>self.yahoo_daily_limit
+                    or counts["M:"+minute]+units>self.yahoo_minute_limit
+                    or self.yahoo_scan_units+units>maximum):
+                raise MarketDataUnavailable("YF_LOCAL_DOWNLOAD_BUDGET_EXHAUSTED")
+            for bucket,value in counts.items():
+                db.execute("INSERT INTO yahoo_units VALUES(?,?) ON CONFLICT(bucket) DO UPDATE SET units=excluded.units",
+                           (bucket,value+units))
+            db.execute("DELETE FROM yahoo_units WHERE substr(bucket,3,10)<?",(day,))
+        self.yahoo_scan_units+=units
+
+def report_lines(database_path):
+    path=Path(database_path).parent/"analysis_split.sqlite3"
+    lines=["ANALIZ SAGLAYICILARI | Yahoo + Twelve Data | IG islem fiyati"]
+    if not path.exists():return lines+["Dagilim henuz dogrulanmadi."]
+    with closing(sqlite3.connect(path.resolve().as_uri()+"?mode=ro",uri=True)) as db:
+        row=db.execute("SELECT value FROM split_state WHERE key='report'").fetchone()
+    if not row:return lines+["Dagilim henuz dogrulanmadi."]
+    data=json.loads(row[0]);q=data["quota"]
+    lines.extend([f"Kontrol UTC: {data['at']}",
+        f"Twelve Data: {len(data['active_twelvedata'])} | Yahoo: {len(data['yahoo_symbols'])}",
+        "TD urunleri: "+(", ".join(data["active_twelvedata"]) or "Yok"),
+        f"Kota dogrulamasi: {q['status']} | dakika={q.get('minute_limit','?')} | gunluk ic butce={q.get('local_operational_budget','?')}",
+        "M5/M15/H1 ayni kaynaktan; TD M15/H1 tam M5 gruplarindan uretilir.",
+        "Yahoo'nun yayimlanmis kesin kotasi yok; yerel tavan ve 429 bekleme korumasi uygulanir.",
+        "Emtia Yahoo verisi vadeli kontrat vekilidir; IG spot/CFD fiyatiyla ayni urun sayilmaz."])
+    for symbol,check in data["allocation_checks"].items():
+        lines.append(f"{symbol}: {check['status']} | {check.get('reason','IG uyumu dogrulandi')}")
+    return lines

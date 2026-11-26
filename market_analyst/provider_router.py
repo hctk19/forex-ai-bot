@@ -119,6 +119,10 @@ class HybridMarketDataProvider:
         self._commodity_reference: dict[str, dict[str, object]] = {}
         self._commodity_integrity: dict[str, dict[str, object]] = {}
         self._week_open_audit_logs: set[tuple[object, ...]] = set()
+        self.analysis_split = None
+        from .analysis_split import enabled, QuotaAnalysisSplit
+        if enabled() and isinstance(self.twelve_data,TwelveDataV2Provider):
+            self.analysis_split=QuotaAnalysisSplit(self)
 
     def begin_scan(self, scan_id: object) -> None:
         """Start a scan-scoped immutable commodity snapshot/cache."""
@@ -199,6 +203,8 @@ class HybridMarketDataProvider:
         Letting the Yahoo fallback label silently raise that same request to
         400 rejected an otherwise ready 320-row IG series.
         """
+        if getattr(self,"analysis_split",None) is not None and timeframe in {Timeframe.M5,Timeframe.M15,Timeframe.H1}:
+            return default
         if self._index_intraday_ig_enabled(symbol, timeframe):
             return default
         return None
@@ -215,6 +221,8 @@ class HybridMarketDataProvider:
 
     def get_completed_candles(self, symbol, timeframe, limit, **kwargs):
         timeframe = _coerce_timeframe(timeframe)
+        if getattr(self,"analysis_split",None) is not None:
+            return self.analysis_split.get(symbol,timeframe,limit,**kwargs)
         cached = self._scan_cached(symbol, timeframe, limit)
         if cached is not None:
             record = self._commodity_tf.get((symbol, timeframe))
@@ -1648,6 +1656,9 @@ class HybridMarketDataProvider:
         return self.provider_name(symbol)
 
     def freshness_metadata(self, symbol, timeframe, limit, *, freshness_limit_seconds=None):
+        if getattr(self,"analysis_split",None) is not None:
+            return self.analysis_split.freshness(symbol,timeframe,limit,
+                         freshness_limit_seconds=freshness_limit_seconds)
         effective = self.effective_provider_name(symbol, timeframe)
         provider = self._provider_for_label(effective) if not effective.startswith("mixed:") else self.provider_for(symbol)
         provider_symbol = self._twelvedata_symbol(symbol) if provider is self.twelve_data else symbol
@@ -2261,7 +2272,10 @@ class HybridMarketDataProvider:
         return self.provider_for(symbol).macro_observation(symbol)
 
     def prepare_scan(self, refresh_policies) -> None:
-        """Batch-refresh Yahoo routes while leaving TwelveData budget/routing untouched."""
+        """Batch-refresh analysis routes with verified account limits when split mode is enabled."""
+        if getattr(self,"analysis_split",None) is not None:
+            self.analysis_split.prepare(refresh_policies)
+            return
         yahoo_policies = {
             symbol: policy for symbol, policy in refresh_policies.items()
             if self.provider_for(symbol) is self.yfinance
@@ -2271,6 +2285,8 @@ class HybridMarketDataProvider:
 
     def refresh_m5(self, symbols, expected, *, limit: int = 260):
         """Refresh only M5 through the established route/fallback chain."""
+        if getattr(self,"analysis_split",None) is not None:
+            return self.analysis_split.refresh_m5(symbols,expected,limit=limit)
         for symbol in symbols:
             if (
                 symbol in IG_COMMODITY_ASSETS
@@ -2819,3 +2835,4 @@ def _is_twelvedata_plan_restriction(exc: Exception) -> bool:
 
 def _environment_flag(value: str) -> bool:
     return value.strip().casefold() in {"1", "true", "yes", "on"}
+
