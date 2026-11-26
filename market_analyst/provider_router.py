@@ -123,6 +123,8 @@ class HybridMarketDataProvider:
         from .analysis_split import enabled, QuotaAnalysisSplit
         if enabled() and isinstance(self.twelve_data,TwelveDataV2Provider):
             self.analysis_split=QuotaAnalysisSplit(self)
+            # The split owns all Twelve Data credits; other assets use IG.
+            self.commodity_twelvedata_enabled=False
 
     def begin_scan(self, scan_id: object) -> None:
         """Start a scan-scoped immutable commodity snapshot/cache."""
@@ -221,7 +223,8 @@ class HybridMarketDataProvider:
 
     def get_completed_candles(self, symbol, timeframe, limit, **kwargs):
         timeframe = _coerce_timeframe(timeframe)
-        if getattr(self,"analysis_split",None) is not None:
+        if (getattr(self,"analysis_split",None) is not None
+                and not self.analysis_split.uses_ig(symbol)):
             return self.analysis_split.get(symbol,timeframe,limit,**kwargs)
         cached = self._scan_cached(symbol, timeframe, limit)
         if cached is not None:
@@ -1656,7 +1659,8 @@ class HybridMarketDataProvider:
         return self.provider_name(symbol)
 
     def freshness_metadata(self, symbol, timeframe, limit, *, freshness_limit_seconds=None):
-        if getattr(self,"analysis_split",None) is not None:
+        if (getattr(self,"analysis_split",None) is not None
+                and not self.analysis_split.uses_ig(symbol)):
             return self.analysis_split.freshness(symbol,timeframe,limit,
                          freshness_limit_seconds=freshness_limit_seconds)
         effective = self.effective_provider_name(symbol, timeframe)
@@ -2287,6 +2291,9 @@ class HybridMarketDataProvider:
         """Refresh only M5 through the established route/fallback chain."""
         if getattr(self,"analysis_split",None) is not None:
             return self.analysis_split.refresh_m5(symbols,expected,limit=limit)
+        return self._refresh_legacy_m5(symbols,expected,limit=limit)
+
+    def _refresh_legacy_m5(self, symbols, expected, *, limit=260):
         for symbol in symbols:
             if (
                 symbol in IG_COMMODITY_ASSETS

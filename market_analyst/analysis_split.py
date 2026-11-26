@@ -99,6 +99,11 @@ class QuotaAnalysisSplit:
             self.td.budget.operational_budget=plan["local_operational_budget"]
             self.td.budget.minute_limit=plan["minute_limit"]
 
+    def uses_ig(self,symbol):
+        from .market_groups import group_for
+        return (getattr(self.parent.ig,"configured",False) is True
+                and group_for(symbol) in {"metals","energy","indices"})
+
     def prepare(self,policies):
         now=self.clock();self.active_td=set();self.series={};self.reasons={};self.yahoo_scan_units=0
         plan=self.audit(now);self._restore_limits(plan)
@@ -139,13 +144,16 @@ class QuotaAnalysisSplit:
                     "IG_QUOTE_UNVERIFIED","TD_IG_PRICE_ALIGNMENT_FAILED","TD_SPLIT_HISTORY_INSUFFICIENT",
                     "TD_SPLIT_HISTORY_STALE_OR_GAPPED","TD_SPLIT_REFRESH_BUDGET_WAIT"} else type(exc).__name__
                 self.reasons[symbol]=dict(status="YAHOO_FALLBACK",reason=code)
-        self.yf._split_excluded_primary=set(self.active_td)
+        ig_symbols={s for s in policies if self.uses_ig(s)}
+        self.yf._split_excluded_primary=set(self.active_td)|ig_symbols
         self.yf.prepare_scan(policies)
         report=dict(at=self.clock().isoformat(),mode="YAHOO_TWELVEDATA",total=len(policies),
             planned_twelvedata=list(self.planned),active_twelvedata=sorted(self.active_td),
-            yahoo_symbols=sorted(set(policies)-self.active_td),quota=plan,
+            yahoo_symbols=sorted(set(policies)-self.active_td-ig_symbols),
+            ig_symbols=sorted(ig_symbols),quota=plan,
             allocation_checks=self.reasons,
-            primary_timeframes_single_source=True,ig_role="EXECUTION_QUOTES_ONLY",
+            forex_primary_timeframes_single_source=True,
+            ig_role="CANDLES_AND_EXECUTION_QUOTES" if ig_symbols else "EXECUTION_QUOTES_ONLY",
             yahoo_limits=dict(symbol_units_per_minute=self.yahoo_minute_limit,
                               symbol_units_per_day=self.yahoo_daily_limit,
                               official_quota_known=False))
@@ -194,7 +202,14 @@ class QuotaAnalysisSplit:
                     source="TWELVEDATA_SPLIT_COHERENT_M5_RESAMPLED")
 
     def refresh_m5(self,symbols,expected,*,limit=260):
+        symbols=tuple(symbols)
         requested=set();updated=set();failed=set()
+        ig_symbols=tuple(s for s in symbols if self.uses_ig(s))
+        if ig_symbols:
+            result=self.parent._refresh_legacy_m5(ig_symbols,expected,limit=limit)
+            for key,target in (("requested",requested),("updated",updated),("failed",failed)):
+                target.update(result[key])
+        symbols=tuple(s for s in symbols if not self.uses_ig(s))
         td=[s for s in symbols if s in self.active_td]
         for symbol in td:
             requested.add(symbol)
@@ -234,17 +249,19 @@ class QuotaAnalysisSplit:
 
 def report_lines(database_path):
     path=Path(database_path).parent/"analysis_split.sqlite3"
-    lines=["ANALIZ SAGLAYICILARI | Yahoo + Twelve Data | IG islem fiyati"]
+    lines=["ANALIZ SAGLAYICILARI | Yahoo + Twelve Data + IG"]
     if not path.exists():return lines+["Dagilim henuz dogrulanmadi."]
     with closing(sqlite3.connect(path.resolve().as_uri()+"?mode=ro",uri=True)) as db:
         row=db.execute("SELECT value FROM split_state WHERE key='report'").fetchone()
     if not row:return lines+["Dagilim henuz dogrulanmadi."]
     data=json.loads(row[0]);q=data["quota"]
     lines.extend([f"Kontrol UTC: {data['at']}",
-        f"Twelve Data: {len(data['active_twelvedata'])} | Yahoo: {len(data['yahoo_symbols'])}",
+        f"Twelve Data: {len(data['active_twelvedata'])} | Yahoo: {len(data['yahoo_symbols'])} | IG: {len(data.get('ig_symbols',[]))}",
+        "IG mum rotasi: "+(", ".join(data.get("ig_symbols",[])) or "Yok"),
         "TD urunleri: "+(", ".join(data["active_twelvedata"]) or "Yok"),
         f"Kota dogrulamasi: {q['status']} | dakika={q.get('minute_limit','?')} | gunluk ic butce={q.get('local_operational_budget','?')}",
-        "M5/M15/H1 ayni kaynaktan; TD M15/H1 tam M5 gruplarindan uretilir.",
+        "FX M5/M15/H1 ayni kaynaktan; TD M15/H1 tam M5 gruplarindan uretilir.",
+        "IG rotasi metaller, enerji ve endekslerde mevcut CHART/REST onbellegini once kullanir; rota sayisi guncel veri sayisi degildir.",
         "Yahoo'nun yayimlanmis kesin kotasi yok; yerel tavan ve 429 bekleme korumasi uygulanir.",
         "Emtia Yahoo verisi vadeli kontrat vekilidir; IG spot/CFD fiyatiyla ayni urun sayilmaz."])
     for symbol,check in data["allocation_checks"].items():
