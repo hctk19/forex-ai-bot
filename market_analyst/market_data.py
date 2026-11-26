@@ -192,7 +192,7 @@ class TwelveDataV2Provider:
     }
 
     def __init__(self, api_key: str | None = None, *, timeout: int | None = None, cache_path: str | Path | None = None) -> None:
-        self.api_key = api_key or os.getenv("TWELVE_KEY", "").strip()
+        self.api_key = api_key or os.getenv("TWELVE_KEY", "").strip() or os.getenv("TWELVEDATA_API_KEY", "").strip()
         self.timeout = max(1, int(timeout if timeout is not None else os.getenv("TWELVEDATA_HTTP_TIMEOUT_SEC", "20")))
         self.request_delay = max(0.0, float(os.getenv("TWELVEDATA_REQUEST_DELAY_SEC", "10")))
         self.max_retries = max(0, int(os.getenv("TWELVEDATA_MAX_RETRIES", "3")))
@@ -323,7 +323,7 @@ class TwelveDataV2Provider:
         ages = [(now - series.latest.timestamp).total_seconds() for series in snapshot.series.values()]
         fresh = bool(ages) and min(ages) <= 3600
         coverage = len(snapshot.series) / len(self.INTERVALS)
-        notes = [] if fresh else ["En son kapanmış mum bir saatten daha eski."]
+        notes = [] if fresh else ["En son kapanmÄ±ÅŸ mum bir saatten daha eski."]
         spread_ok = None
         spread_score = 0
         midpoint = bid = ask = spread_bps = None
@@ -336,13 +336,13 @@ class TwelveDataV2Provider:
             spread_ok = 0 <= spread_bps <= maximum
             spread_score = max(0, round(20 * (1 - min(spread_bps, maximum) / maximum))) if maximum else 0
             if not spread_ok:
-                notes.append(f"Güncel spread {spread_bps:.2f} bps ve {maximum:.2f} bps sınırını aşıyor.")
+                notes.append(f"GÃ¼ncel spread {spread_bps:.2f} bps ve {maximum:.2f} bps sÄ±nÄ±rÄ±nÄ± aÅŸÄ±yor.")
         except Exception as exc:
-            notes.append(f"Güncel bid/ask verisi mevcut değil: {exc}")
+            notes.append(f"GÃ¼ncel bid/ask verisi mevcut deÄŸil: {exc}")
         score = round(30 + coverage * 35 + (15 if fresh else 0) + spread_score)
         return ExecutionQuality(
             min(100, score), spread_ok, fresh, tuple(notes), midpoint,
-            "Canlı bid/ask orta fiyatı" if midpoint is not None else None,
+            "CanlÄ± bid/ask orta fiyatÄ±" if midpoint is not None else None,
             bid, ask, spread_bps,
         )
 
@@ -700,7 +700,7 @@ class TwelveDataV2Provider:
             return json.loads(row[1])
         self._metrics["cache_misses"] += 1
         if not allow_http:
-            raise TwelveDataUnavailable("Güncel execution quote cache kaydı mevcut değil.")
+            raise TwelveDataUnavailable("GÃ¼ncel execution quote cache kaydÄ± mevcut deÄŸil.")
         self._reject_plan_restriction(symbol, "quote")
         if not self.api_key:
             raise TwelveDataUnavailable("TWELVE_KEY is required by the V2 market data provider.")
@@ -984,3 +984,4 @@ def _parse_timestamp(value: object) -> datetime:
     if timestamp.tzinfo is None:
         raise MarketDataError("Candle timestamp must include a timezone.")
     return timestamp.astimezone(UTC)
+

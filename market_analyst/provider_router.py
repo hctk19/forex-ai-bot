@@ -119,6 +119,10 @@ class HybridMarketDataProvider:
         self._commodity_reference: dict[str, dict[str, object]] = {}
         self._commodity_integrity: dict[str, dict[str, object]] = {}
         self._week_open_audit_logs: set[tuple[object, ...]] = set()
+        self.analysis_split = None
+        from .analysis_split import enabled, QuotaAnalysisSplit
+        if enabled() and isinstance(self.twelve_data,TwelveDataV2Provider):
+            self.analysis_split=QuotaAnalysisSplit(self)
 
     def begin_scan(self, scan_id: object) -> None:
         """Start a scan-scoped immutable commodity snapshot/cache."""
@@ -199,6 +203,8 @@ class HybridMarketDataProvider:
         Letting the Yahoo fallback label silently raise that same request to
         400 rejected an otherwise ready 320-row IG series.
         """
+        if getattr(self,"analysis_split",None) is not None and timeframe in {Timeframe.M5,Timeframe.M15,Timeframe.H1}:
+            return default
         if self._index_intraday_ig_enabled(symbol, timeframe):
             return default
         return None
@@ -215,6 +221,8 @@ class HybridMarketDataProvider:
 
     def get_completed_candles(self, symbol, timeframe, limit, **kwargs):
         timeframe = _coerce_timeframe(timeframe)
+        if getattr(self,"analysis_split",None) is not None:
+            return self.analysis_split.get(symbol,timeframe,limit,**kwargs)
         cached = self._scan_cached(symbol, timeframe, limit)
         if cached is not None:
             record = self._commodity_tf.get((symbol, timeframe))
@@ -1648,6 +1656,9 @@ class HybridMarketDataProvider:
         return self.provider_name(symbol)
 
     def freshness_metadata(self, symbol, timeframe, limit, *, freshness_limit_seconds=None):
+        if getattr(self,"analysis_split",None) is not None:
+            return self.analysis_split.freshness(symbol,timeframe,limit,
+                         freshness_limit_seconds=freshness_limit_seconds)
         effective = self.effective_provider_name(symbol, timeframe)
         provider = self._provider_for_label(effective) if not effective.startswith("mixed:") else self.provider_for(symbol)
         provider_symbol = self._twelvedata_symbol(symbol) if provider is self.twelve_data else symbol
@@ -1950,10 +1961,10 @@ class HybridMarketDataProvider:
         )
         return ExecutionQuality(
             70, None, True, (
-                "IG REST son kotasyonu alınamadı; gecikmeli IG PRICE stream yalnız manuel referans olarak kullanıldı. "
-                "İşlemden önce güncel fiyat ve spread IG ekranında doğrulanmalıdır.",
+                "IG REST son kotasyonu alÄ±namadÄ±; gecikmeli IG PRICE stream yalnÄ±z manuel referans olarak kullanÄ±ldÄ±. "
+                "Ä°ÅŸlemden Ã¶nce gÃ¼ncel fiyat ve spread IG ekranÄ±nda doÄŸrulanmalÄ±dÄ±r.",
             ),
-            float(mid), "IG gecikmeli PRICE stream orta fiyatı (manuel doğrulama gerekli)",
+            float(mid), "IG gecikmeli PRICE stream orta fiyatÄ± (manuel doÄŸrulama gerekli)",
             provider="ig_stream_delayed_manual",
             quote_timestamp=timestamp,
             proxy_type="ig_delayed_stream_manual_verification",
@@ -1991,11 +2002,11 @@ class HybridMarketDataProvider:
             None,
             True,
             (
-                "IG son kotasyonu alınamadı; tamamlanmış M5 FX referansı kullanıldı. "
-                "Girişten önce güncel fiyat ve spread manuel doğrulanmalıdır.",
+                "IG son kotasyonu alÄ±namadÄ±; tamamlanmÄ±ÅŸ M5 FX referansÄ± kullanÄ±ldÄ±. "
+                "GiriÅŸten Ã¶nce gÃ¼ncel fiyat ve spread manuel doÄŸrulanmalÄ±dÄ±r.",
             ),
             float(candle.close),
-            "M5 kapanmış FX referansı (manuel doğrulama gerekli)",
+            "M5 kapanmÄ±ÅŸ FX referansÄ± (manuel doÄŸrulama gerekli)",
             provider="yfinance_closed_m5",
             quote_timestamp=completed_at,
             proxy_type="fx_closed_m5_manual_verification",
@@ -2029,7 +2040,7 @@ class HybridMarketDataProvider:
             dealing_flag=flag,
             delayed_price=delayed,
             notes=tuple(quality.notes or ()) + (
-                "Endeks işlem yapılabilirlik durumu IG stream DLG_FLAG verisinden doğrulandı.",
+                "Endeks iÅŸlem yapÄ±labilirlik durumu IG stream DLG_FLAG verisinden doÄŸrulandÄ±.",
             ),
         )
 
@@ -2082,11 +2093,11 @@ class HybridMarketDataProvider:
             spread_is_acceptable=None,
             data_is_fresh=True,
             notes=tuple(delayed_quality.notes or ()) + (
-                "IG endeks fiyatı gecikmeli; referans tamamlanmış IG M5 kapanışıdır. "
-                "Girişten önce güncel fiyat ve spread manuel doğrulanmalıdır.",
+                "IG endeks fiyatÄ± gecikmeli; referans tamamlanmÄ±ÅŸ IG M5 kapanÄ±ÅŸÄ±dÄ±r. "
+                "GiriÅŸten Ã¶nce gÃ¼ncel fiyat ve spread manuel doÄŸrulanmalÄ±dÄ±r.",
             ),
             reference_price=float(candle.close),
-            reference_price_source="IG endeks tamamlanmış M5 kapanışı (manuel doğrulama gerekli)",
+            reference_price_source="IG endeks tamamlanmÄ±ÅŸ M5 kapanÄ±ÅŸÄ± (manuel doÄŸrulama gerekli)",
             bid=None,
             ask=None,
             spread_bps=None,
@@ -2139,8 +2150,8 @@ class HybridMarketDataProvider:
             return None
 
         notes = tuple((*tuple(delayed_quality.notes or ()),
-            "IG canlı fiyatı gecikmeli; referans tamamlanmış IG M5 kapanışıdır. "
-            "Girişten önce güncel fiyat ve spread manuel doğrulanmalıdır.",
+            "IG canlÄ± fiyatÄ± gecikmeli; referans tamamlanmÄ±ÅŸ IG M5 kapanÄ±ÅŸÄ±dÄ±r. "
+            "GiriÅŸten Ã¶nce gÃ¼ncel fiyat ve spread manuel doÄŸrulanmalÄ±dÄ±r.",
         ))
         LOG.warning(
             "IG_DELAYED_M5_FALLBACK | symbol=%s | completed_at=%s | "
@@ -2154,7 +2165,7 @@ class HybridMarketDataProvider:
             data_is_fresh=True,
             notes=notes,
             reference_price=float(candle.close),
-            reference_price_source="IG tamamlanmış M5 kapanışı (manuel doğrulama gerekli)",
+            reference_price_source="IG tamamlanmÄ±ÅŸ M5 kapanÄ±ÅŸÄ± (manuel doÄŸrulama gerekli)",
             bid=None,
             ask=None,
             spread_bps=None,
@@ -2208,7 +2219,7 @@ class HybridMarketDataProvider:
             if scale == 1.0:
                 return quality
             notes.append(
-                "Canlı emtia fiyatı, tamamlanmış mum fiyat ailesine göre ölçeklendirildi."
+                "CanlÄ± emtia fiyatÄ±, tamamlanmÄ±ÅŸ mum fiyat ailesine gÃ¶re Ã¶lÃ§eklendirildi."
             )
             LOG.warning(
                 "COMMODITY_REFERENCE_SCALE_NORMALIZED | symbol=%s | raw=%s | "
@@ -2222,8 +2233,8 @@ class HybridMarketDataProvider:
                 notes=tuple(notes),
                 reference_price=float(reference) * scale,
                 reference_price_source=(
-                    f"{source} (ölçek normalize edildi)" if source
-                    else "Emtia referans fiyatı (ölçek normalize edildi)"
+                    f"{source} (Ã¶lÃ§ek normalize edildi)" if source
+                    else "Emtia referans fiyatÄ± (Ã¶lÃ§ek normalize edildi)"
                 ),
                 bid=(quality.bid * scale if quality.bid is not None else None),
                 ask=(quality.ask * scale if quality.ask is not None else None),
@@ -2234,7 +2245,7 @@ class HybridMarketDataProvider:
         # the broker quote.  Remove the numerical reference/bid/ask so the
         # deterministic final gate cannot mistake mixed units for a live fill.
         notes.append(
-            "Canlı emtia fiyat ölçeği doğrulanamadı; yürütme fiyatı kullanılamaz."
+            "CanlÄ± emtia fiyat Ã¶lÃ§eÄŸi doÄŸrulanamadÄ±; yÃ¼rÃ¼tme fiyatÄ± kullanÄ±lamaz."
         )
         LOG.warning(
             "COMMODITY_REFERENCE_SCALE_REJECTED | symbol=%s | raw=%s | "
@@ -2245,7 +2256,7 @@ class HybridMarketDataProvider:
             quality,
             notes=tuple(notes),
             reference_price=None,
-            reference_price_source="IG emtia fiyat ölçeği doğrulanamadı",
+            reference_price_source="IG emtia fiyat Ã¶lÃ§eÄŸi doÄŸrulanamadÄ±",
             bid=None,
             ask=None,
             spread=None,
@@ -2261,7 +2272,10 @@ class HybridMarketDataProvider:
         return self.provider_for(symbol).macro_observation(symbol)
 
     def prepare_scan(self, refresh_policies) -> None:
-        """Batch-refresh Yahoo routes while leaving TwelveData budget/routing untouched."""
+        """Batch-refresh analysis routes with verified account limits when split mode is enabled."""
+        if getattr(self,"analysis_split",None) is not None:
+            self.analysis_split.prepare(refresh_policies)
+            return
         yahoo_policies = {
             symbol: policy for symbol, policy in refresh_policies.items()
             if self.provider_for(symbol) is self.yfinance
@@ -2271,6 +2285,8 @@ class HybridMarketDataProvider:
 
     def refresh_m5(self, symbols, expected, *, limit: int = 260):
         """Refresh only M5 through the established route/fallback chain."""
+        if getattr(self,"analysis_split",None) is not None:
+            return self.analysis_split.refresh_m5(symbols,expected,limit=limit)
         for symbol in symbols:
             if (
                 symbol in IG_COMMODITY_ASSETS
@@ -2429,7 +2445,7 @@ class HybridMarketDataProvider:
         if price is None:
             return
         provider = getattr(quality, "provider", None) or self.effective_provider_name(symbol)
-        priority = 4 if source and any(item in str(source).lower() for item in ("mid", "bid", "ask", "canlı")) else 3 if "M5" in str(source) else 2 if "M15" in str(source) else 1
+        priority = 4 if source and any(item in str(source).lower() for item in ("mid", "bid", "ask", "canlÄ±")) else 3 if "M5" in str(source) else 2 if "M15" in str(source) else 1
         previous = self._commodity_reference.get(symbol)
         if previous is None or priority >= int(previous["priority"]):
             self._commodity_reference[symbol] = {
@@ -2819,3 +2835,4 @@ def _is_twelvedata_plan_restriction(exc: Exception) -> bool:
 
 def _environment_flag(value: str) -> bool:
     return value.strip().casefold() in {"1", "true", "yes", "on"}
+
