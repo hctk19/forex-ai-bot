@@ -227,6 +227,18 @@ class ForwardEntryLab(unittest.TestCase):
             self.assertEqual(stats["additional_results"]["closed"],1)
             self.assertLess(stats["additional_results"]["total_r"],0)
 
+    def test_exit_bar_start_does_not_claim_an_exact_early_stop_time(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lab=EntryLab(Path(tmp)/"main.db")
+            run_lab(lab,wick_data())
+            lane=lab.journals["candle_confirmation"]
+            with closing(sqlite3.connect(lane.path)) as db,db:
+                db.execute("UPDATE v3_paper_trades SET status='CLOSED',net_r=-1,closed_at=?",
+                           ((NOW+timedelta(minutes=15)).isoformat(),))
+            stats=lab.report(NOW+timedelta(minutes=20))["lanes"]["candle_confirmation"]
+            self.assertEqual(stats["closed"],1)
+            self.assertEqual(stats["early_stop_losses"],0)
+
     def test_no_observed_realtime_quote_no_experiment_entry(self):
         for kwargs in (dict(delay="DELAYED"),dict(age=31),dict(market=False)):
             with self.subTest(kwargs=kwargs),tempfile.TemporaryDirectory() as tmp:

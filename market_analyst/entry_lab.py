@@ -174,7 +174,7 @@ def read_report(parent_path,*,now=None):
                 stats.update(open=sum(s in {"OPEN","TRACKING"} for _,s,_,_,_ in trades),
                     ambiguous=sum(s=="AMBIGUOUS" for _,s,_,_,_ in trades),
                     early_stop_losses=sum(s=="CLOSED" and type(r) in (int,float) and r<0 and end is not None
-                        and 0<=(datetime.fromisoformat(end)-datetime.fromisoformat(start)).total_seconds()<=900
+                        and 0<=(datetime.fromisoformat(end)+timedelta(minutes=5)-datetime.fromisoformat(start)).total_seconds()<=900
                         for _,s,r,start,end in trades))
                 for group in ("forex","metals","energy","indices"):
                     rows=[r for r in trades if group_for(r[0])==group]
@@ -203,6 +203,7 @@ def report_lines(parent_path,*,now=None):
                      for g,v in stats["groups"].items()))
     lines.extend(["Tum kollar ayni gozlem/kotasyonu kullanir; portfoyler farkli islemler secebilir.",
         "Giris spreadi dahil; cikis spreadi sabit varsayim, kayma varsayim, finansman dogrulanmadi.",
+        "Erken kayip: cikis mumunun tamami acilistan sonraki ilk 15 dakikada tamamlanmis olmali.",
         "En az 40 kapanis/kol ilk inceleme esigidir; ek ileri dogrulama olmadan otomatik terfi YOK.",
         "Deney islemleri ana sinyal defterine veya Telegram islem bildirimlerine karismaz."])
     return lines
