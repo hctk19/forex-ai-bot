@@ -3,7 +3,7 @@ from datetime import UTC,timedelta
 from math import isfinite
 from zoneinfo import ZoneInfo
 from .family_strategies import (_validated,atr,ema,efficiency,trend,
-    opposing_targets,opening_range,weekly_pause,INDEX_CLOCKS)
+    opposing_targets,opening_range,opening_range_window,weekly_pause,INDEX_CLOCKS)
 from .instrument_profiles import get_profile,VERSION
 from .market_groups import group_policy
 
@@ -83,9 +83,15 @@ def _pattern(name,p,histories,side,vol,now):
         info.update(pullback_ema=fast,pullback_lookback=p.pullback_lookback)
     elif name in ("break_retest","opening_range"):
         opening=opening_range(p.symbol,m5,now) if name=="opening_range" else None
-        if name=="opening_range" and opening is None:
-            common["opening_range_data"]=False
-            return info
+        if name=="opening_range":
+            window=opening_range_window(p.symbol,now)
+            info["opening_range_window"]=window
+            info["model_available"]=window["active"]
+            info["model_status"]=window["status"]
+            if opening is None:
+                common["opening_range_data" if window["active"] else "opening_range_window"]=False
+                if window["active"]:info["model_status"]="OPENING_RANGE_CANDLES_MISSING"
+                return info
         candidates=[]
         # A real break may need several closed bars to retest. Never demand an
         # arbitrary exactly-three-bar choreography, or accept a failed hold.
@@ -172,15 +178,16 @@ def propose(snapshot,*,now):
         body_ratio=abs(last.close-last.open)/(last.high-last.low or 1),
         extension_atr=extension)
     if not all(base_checks.values()):return _failure(p,"STRATEGY_EXPANSION_OR_CHASE",evidence)
-    attempts=[];closest=None
+    attempts=[]
     for model in p.playbooks:
         for side in (1,-1):
             pattern=_pattern(model,p,histories,side,vol,now)
             passed=all(pattern["checks"].values())
             failed=[k for k,v in pattern["checks"].items() if not v]
-            attempts.append(dict(model=model,side=pattern["side"],passed=passed,failed=failed,checks=dict(pattern["checks"])))
-            if closest is None or len(failed)<len(closest["failed"]):
-                closest=dict(pattern,failed=failed)
+            attempts.append(dict(model=model,side=pattern["side"],passed=passed,
+                setup_confirmed=passed,failed=failed,checks=dict(pattern["checks"]),
+                model_available=pattern.get("model_available",True),
+                model_status=pattern.get("model_status","ACTIVE")))
             if not passed:continue
             structural=(min(b.low for b in m5[-5:])-p.stop_buffer*vol if side==1 else
                         max(b.high for b in m5[-5:])+p.stop_buffer*vol)
@@ -218,7 +225,14 @@ def propose(snapshot,*,now):
                 target=targets[0],target2=targets[1] if len(targets)>1 else None,
                 atr=vol,confidence=score,regime="mean_reversion" if mean_reversion else "strong_trend",
                 trend="bullish" if trend(h1)==1 else "bearish" if trend(h1)==-1 else "neutral",evidence=ev)
-    best=min(attempts,key=lambda a:len(a["failed"])) if attempts else None
+    # Expired opening windows must not hide an active model or a confirmed
+    # setup rejected by stop/target/RR validation. This ranking never admits a trade.
+    best=min(attempts,key=lambda a:(not a["model_available"],
+        not a["setup_confirmed"],len(a["failed"]))) if attempts else None
     evidence.update(attempts=attempts,closest_model=best["model"] if best else None,
+                    closest_side=best["side"] if best else None,
+                    closest_model_status=best["model_status"] if best else None,
+                    failed_checks=list(best["failed"]) if best else [],
                     checks=dict(base_checks,**(best["checks"] if best else {})))
     return _failure(p,"INSTRUMENT_SETUPS_NOT_CONFIRMED",evidence)
+

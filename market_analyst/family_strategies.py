@@ -122,13 +122,25 @@ def opposing_targets(histories, side, entry):
         levels.add(max(b.high for b in bars) if side == 1 else min(b.low for b in bars))
     return sorted((x for x in levels if side*(x-entry) > 0), reverse=side == -1)
 
-def opening_range(symbol, bars, now):
+def opening_range_window(symbol, now):
+    """Keep an expired strategy window distinct from missing candle evidence."""
     zone, hour, minute = INDEX_CLOCKS[symbol]
     local = now.astimezone(ZoneInfo(zone))
     start = local.replace(hour=hour, minute=minute, second=0, microsecond=0).astimezone(UTC)
     elapsed = (now-start).total_seconds()
-    if local.weekday() >= 5 or not 1800 <= elapsed <= 12600:
+    status = ("NON_TRADING_DAY" if local.weekday() >= 5 else
+              "BEFORE_ENTRY_WINDOW" if elapsed < 1800 else
+              "ENTRY_WINDOW_ENDED" if elapsed > 12600 else "ACTIVE")
+    return dict(status=status, active=status == "ACTIVE", session_start=start.isoformat(),
+                timezone=zone, elapsed_seconds=elapsed)
+
+
+def opening_range(symbol, bars, now):
+    window = opening_range_window(symbol, now)
+    if not window["active"]:
         return None
+    zone = window["timezone"]
+    start = datetime.fromisoformat(window["session_start"])
     opening = [b for b in bars if start <= b.timestamp < start+timedelta(minutes=30)]
     expected = [start+timedelta(minutes=5*i) for i in range(6)]
     if [b.timestamp for b in opening] != expected:
@@ -270,3 +282,4 @@ def propose(snapshot, *, now):
                 target=targets[0], target2=targets[1] if len(targets)>1 else None,
                 atr=volatility, confidence=score, regime='mean_reversion' if setup=='METAL_RANGE_SWEEP' else 'strong_trend',
                 trend='bullish' if side==1 else 'bearish', evidence=evidence)
+
