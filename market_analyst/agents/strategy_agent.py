@@ -24,7 +24,12 @@ def evaluate(c):
         e=c.strategy_evidence
         setup=e.get('setup')
         checks=e.get('checks',{})
-        if (setup not in p.playbooks or c.strategy_id!=p.profile_id+'_'+str(setup)
+        from ..entry_policies import strategy_id
+        experiment=e.get('entry_experiment')
+        expected=strategy_id(p,setup,experiment)
+        if experiment is not None and not c.reference_only:
+            return Finding('strategy',False,'ENTRY_EXPERIMENT_PAPER_ONLY')
+        if (setup not in p.playbooks or expected is None or c.strategy_id!=expected
                 or e.get('profile_fingerprint')!=p.fingerprint
                 or not checks or not all(v is True for v in checks.values())
                 or not e.get('session',{}).get('active')
@@ -62,4 +67,5 @@ def evaluate(c):
         return Finding('strategy', True, 'FAMILY_PLAN_CONFIRMED',
                        dict(regime=regime, strategy_id=c.strategy_id, **evidence))
     return Finding("strategy", True, "REGIME_COMPATIBLE", {"regime": regime})
+
 

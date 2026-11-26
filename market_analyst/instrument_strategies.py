@@ -56,7 +56,7 @@ def _decelerating(h1):
     recent=sum(changes[-3:])/3
     return before>0 and recent<=.8*before
 
-def _pattern(name,p,histories,side,vol,now):
+def _pattern(name,p,histories,side,vol,now,entry_policy=None):
     from .models import Timeframe
     m5,m15,h1=(histories[tf] for tf in (Timeframe.M5,Timeframe.M15,Timeframe.H1))
     last,previous=m5[-1],m5[-2]
@@ -148,9 +148,12 @@ def _pattern(name,p,histories,side,vol,now):
             position=(last.close-lo)/(hi-lo) if hi>lo else .5
             common["range_edge"]=position<=.3 if side==1 else position>=.7
             info.update(range_position=position,range_low=lo,range_high=hi)
+    if entry_policy is not None:
+        from .entry_policies import apply_pattern
+        info=apply_pattern(info,name,p,histories,side,vol,entry_policy)
     return info
 
-def propose(snapshot,*,now):
+def propose(snapshot,*,now,entry_policy=None):
     from .models import Timeframe
     symbol=getattr(snapshot,"symbol",None)
     try:p=get_profile(symbol)
@@ -161,6 +164,9 @@ def propose(snapshot,*,now):
     evidence=dict(profile_id=p.profile_id,profile_fingerprint=p.fingerprint,
         evaluated_at=now.isoformat(),profile_version=VERSION,setup="INSTRUMENT_MODELS",news_topics=list(p.news_topics),
         profile_rationale=p.rationale,rules_revision=p.rules_revision,profitability_verified=False,costs_verified=False)
+    if entry_policy is not None:
+        from .entry_policies import experiment_evidence
+        evidence["entry_experiment"]=experiment_evidence(entry_policy)
     if error:return _failure(p,error,evidence)
     if weekly_pause(now):return _failure(p,"STRATEGY_MARKET_WEEKEND",evidence)
     session=session_evidence(p,now)
@@ -181,7 +187,7 @@ def propose(snapshot,*,now):
     attempts=[]
     for model in p.playbooks:
         for side in (1,-1):
-            pattern=_pattern(model,p,histories,side,vol,now)
+            pattern=_pattern(model,p,histories,side,vol,now,**(dict(entry_policy=entry_policy) if entry_policy is not None else {}))
             passed=all(pattern["checks"].values())
             failed=[k for k,v in pattern["checks"].items() if not v]
             attempts.append(dict(model=model,side=pattern["side"],passed=passed,
@@ -191,6 +197,10 @@ def propose(snapshot,*,now):
             if not passed:continue
             structural=(min(b.low for b in m5[-5:])-p.stop_buffer*vol if side==1 else
                         max(b.high for b in m5[-5:])+p.stop_buffer*vol)
+            stop_evidence={}
+            if entry_policy is not None:
+                from .entry_policies import stop_anchor
+                structural,stop_evidence=stop_anchor(pattern,p,histories,side,vol,entry_policy,structural)
             distance=max(abs(last.close-structural),p.stop_floor*vol)
             if distance>p.stop_ceiling*vol:
                 attempts[-1].update(passed=False,failed=["stop_ceiling"])
@@ -218,9 +228,11 @@ def propose(snapshot,*,now):
                 attempts=attempts,net_rr=rr,minimum_rr=minimum,stop_atr=distance/vol,
                 target_source="NEAREST_CONFIRMED_M15_H1_PIVOT_OR_EXTREME",
                 countertrend=model=="countertrend_reclaim")
+            if entry_policy is not None:ev["stop_policy_evidence"]=stop_evidence
             score=min(85,66+int(evidence["body_ratio"]*10)+int(efficiency(h1)*8))
             mean_reversion=model in ("range_reversal","countertrend_reclaim")
-            return dict(symbol=symbol,group=p.group,strategy_id=p.profile_id+"_"+model,
+            from .entry_policies import strategy_id
+            return dict(symbol=symbol,group=p.group,strategy_id=strategy_id(p,model,ev.get("entry_experiment")),
                 accepted=True,side=pattern["side"],reason=model,entry=last.close,stop=stop,
                 target=targets[0],target2=targets[1] if len(targets)>1 else None,
                 atr=vol,confidence=score,regime="mean_reversion" if mean_reversion else "strong_trend",

@@ -17,10 +17,20 @@ LOG = logging.getLogger(__name__)
 
 def finalize_snapshot(snapshot, *, now, journal, calendar_batch=None,
                       related_events=(), news_sources_verified=False, provider=None, quote_clock=None,
-                      instrument_mode=False, news_context=None):
+                      instrument_mode=False, news_context=None,
+                      entry_policy=None, quote_evidence=None):
     planner=propose
     if instrument_mode:
         from ..instrument_strategies import propose as planner
+    if entry_policy is not None:
+        from ..entry_lab import ExperimentJournal
+        if (not instrument_mode or not isinstance(journal,ExperimentJournal)
+                or journal.entry_experiment_policy!=entry_policy):
+            raise ValueError("ENTRY_EXPERIMENT_ISOLATION_REQUIRED")
+        base_planner=planner
+        planner=lambda data,*,now:base_planner(data,now=now,entry_policy=entry_policy)
+    elif quote_evidence is not None:
+        raise ValueError("SHARED_QUOTE_REQUIRES_ENTRY_EXPERIMENT")
     proposal = planner(snapshot, now=now)
     def wait(reason):
         result = dict(symbol=proposal['symbol'], side=proposal['side'], decision='WAIT',
@@ -42,16 +52,16 @@ def finalize_snapshot(snapshot, *, now, journal, calendar_batch=None,
             result['research_news_evidence']=dict(verified=ok,reason=news_reason)
         if journal is not None:
             journal.record_review(result, now)
-        LOG.info('V3_FAMILY_DECISION | symbol=%s | strategy=%s | result=WAIT | reason=%s',
-                 result['symbol'], result['strategy_id'], reason)
+        LOG.info('%s | symbol=%s | strategy=%s | result=WAIT | reason=%s',
+                 'V3_ENTRYLAB_DECISION' if entry_policy is not None else 'V3_FAMILY_DECISION',result['symbol'], result['strategy_id'], reason)
         checks=proposal['evidence'].get('checks',{})
-        LOG.info('V3_FAMILY_CHECKS | symbol=%s | failed=%s | checks=%s',
-                 proposal['symbol'],','.join(k for k,v in checks.items() if v is False),
+        LOG.info('%s | symbol=%s | failed=%s | checks=%s',
+                 'V3_ENTRYLAB_CHECKS' if entry_policy is not None else 'V3_FAMILY_CHECKS',proposal['symbol'],','.join(k for k,v in checks.items() if v is False),
                  json.dumps(checks,allow_nan=False))
         attempts=proposal['evidence'].get('attempts',())
         if attempts:
-            LOG.info('V3_INSTRUMENT_ATTEMPTS | symbol=%s | closest_model=%s | closest_side=%s | attempts=%s',
-                proposal['symbol'],proposal['evidence'].get('closest_model'),
+            LOG.info('%s | symbol=%s | closest_model=%s | closest_side=%s | attempts=%s',
+                'V3_ENTRYLAB_ATTEMPTS' if entry_policy is not None else 'V3_INSTRUMENT_ATTEMPTS',proposal['symbol'],proposal['evidence'].get('closest_model'),
                 proposal['evidence'].get('closest_side'),
                 json.dumps([dict(model=a['model'],side=a['side'],passed=a['passed'],
                     failed=a['failed'],model_status=a.get('model_status','ACTIVE'),
@@ -64,6 +74,16 @@ def finalize_snapshot(snapshot, *, now, journal, calendar_batch=None,
         return wait('PAPER_JOURNAL_UNAVAILABLE')
     if not proposal['accepted']:
         return wait(proposal['reason'])
+    if entry_policy is not None:
+        if (not isinstance(quote_evidence,dict) or not quote_evidence.get('available')
+                or quote_evidence.get('delay_status')!='REALTIME'
+                or quote_evidence.get('new_entry_allowed') is not True):
+            return wait('ENTRYLAB_REALTIME_QUOTE_REQUIRED')
+        try:
+            quote_at=datetime.fromisoformat(quote_evidence['quote_at'])
+            if not 0<=(now-quote_at).total_seconds()<=30:raise ValueError()
+        except (KeyError,TypeError,ValueError):
+            return wait('ENTRYLAB_QUOTE_STALE_OR_UNVERIFIED')
     try:
         equity = float(os.getenv('V3_DEMO_EQUITY', '1000'))
     except (ValueError, TypeError):
@@ -97,9 +117,10 @@ def finalize_snapshot(snapshot, *, now, journal, calendar_batch=None,
                                        strategy_id=proposal['strategy_id']))
     cost_evidence=dict(available=False,applied=False,fill_model='REFERENCE_ASSUMED',
                        reason='QUOTE_PROVIDER_UNAVAILABLE',costs_verified=False)
-    if provider is not None:
+    if provider is not None or quote_evidence is not None:
         from ..paper_costs import capture_quote,apply_quote
-        observed=capture_quote(provider,snapshot,now,allow_http=True,clock=quote_clock)
+        observed=(dict(quote_evidence) if quote_evidence is not None else
+                  capture_quote(provider,snapshot,now,allow_http=True,clock=quote_clock))
         if quote_clock is not None:
             now=datetime.fromisoformat(observed['at'])
             rechecked=planner(snapshot,now=now)
@@ -164,7 +185,8 @@ def finalize_snapshot(snapshot, *, now, journal, calendar_batch=None,
                                         for tf in (Timeframe.M5,Timeframe.M15,Timeframe.H1)}
     review['entry_audit']['strategy_input_sha256'] = hashlib.sha256(
         json.dumps(history,sort_keys=True,allow_nan=False).encode()).hexdigest()
-    review['paper_opened'] = journal.open(candidate, review, now, queue_notification=True)
+    if entry_policy is not None:review['entry_experiment']=proposal['evidence']['entry_experiment']
+    review['paper_opened'] = journal.open(candidate, review, now, queue_notification=entry_policy is None)
     if review['decision']=='PAPER_CANDIDATE' and not review['paper_opened']:
         review['decision']='WAIT'
         review['blockers']=[journal.last_admission_reason or 'PAPER_ADMISSION_BLOCKED']
@@ -176,8 +198,8 @@ def finalize_snapshot(snapshot, *, now, journal, calendar_batch=None,
     journal.record_review(review, now)
     if review['paper_opened']:
         journal.consider_team_experiments(candidate, review, now)
-    LOG.info('V3_FAMILY_DECISION | symbol=%s | strategy=%s | setup=%s | result=%s | paper_opened=%s | blockers=%s',
-             candidate.symbol, candidate.strategy_id, proposal['reason'], review['decision'],
+    LOG.info('%s | symbol=%s | strategy=%s | setup=%s | result=%s | paper_opened=%s | blockers=%s',
+             'V3_ENTRYLAB_DECISION' if entry_policy is not None else 'V3_FAMILY_DECISION',candidate.symbol, candidate.strategy_id, proposal['reason'], review['decision'],
              review['paper_opened'], ','.join(review['blockers']))
     return review
 
