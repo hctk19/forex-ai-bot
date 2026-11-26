@@ -843,6 +843,16 @@ def _paper_only_finalization(pending, counts, quality_counts, *, provider=None,
     from .agents.runtime import relevant_calendar_events
     from .market_groups import interleave_candidates, group_for
     directional = approved = 0
+    entry_lab = None
+    from .agents.runtime import PaperJournal
+    if (os.getenv("V3_INSTRUMENT_STRATEGIES_ENABLED","false").lower()=="true"
+            and os.getenv("V3_ENTRY_EXPERIMENTS_ENABLED","true").lower()=="true"
+            and isinstance(journal,PaperJournal) and journal.team_lab):
+        try:
+            from .entry_lab import EntryLab
+            entry_lab=EntryLab(journal.path)
+        except Exception:
+            LOG.exception("V3_ENTRYLAB_INITIALIZATION_FAILED")
     for item in interleave_candidates(pending):
         analysis = item["analysis"]
         quality_counts[analysis.setup_quality.value] += 1
@@ -872,6 +882,13 @@ def _paper_only_finalization(pending, counts, quality_counts, *, provider=None,
                 if journal is not None:
                     journal.record_review(result, datetime.now(UTC))
                 LOG.exception("V3_FAMILY_EVALUATION_FAILED | symbol=%s", analysis.asset)
+            if entry_lab is not None:
+                try:
+                    entry_lab.evaluate(item.get("snapshot"),now=datetime.now(UTC),provider=provider,
+                        calendar_batch=calendar_batch,news_sources_verified=news_sources_verified,
+                        news_context=(instrument_news or {}).get(analysis.asset))
+                except Exception:
+                    LOG.exception("V3_ENTRYLAB_SYMBOL_FAILED | symbol=%s",analysis.asset)
             counts["WAIT"] += 1
             continue
         if analysis.decision not in {Decision.BUY, Decision.SELL}:
@@ -898,6 +915,11 @@ def _paper_only_finalization(pending, counts, quality_counts, *, provider=None,
             approved += int(bool(result and result.get("paper_opened")))
         except Exception:
             LOG.exception("V3_FINAL_GATE_FAILED | symbol=%s | result=WAIT", analysis.asset)
+    if entry_lab is not None:
+        try:
+            LOG.info("V3_ENTRYLAB_SCAN | %s",json.dumps(entry_lab.report(datetime.now(UTC)),allow_nan=False))
+        except Exception:
+            LOG.exception("V3_ENTRYLAB_REPORT_FAILED")
     delivery = {"attempted": 0, "sent": 0, "failed": 0}
     if journal is not None and os.getenv("V2_TELEGRAM_ENABLED", "false").lower() == "true":
         try:
@@ -4442,4 +4464,5 @@ def _configure_logging() -> None:
     # conditional then left the root logger at WARNING and hid every INFO
     # startup diagnostic.  Always set the requested runtime level.
     root.setLevel(configured_level)
+
 

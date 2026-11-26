@@ -12,7 +12,7 @@ from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 LOG=logging.getLogger(__name__)
-COMMANDS={'/ajantoplanti','/arastirma','/saglik','/profiller','/haberler','/ajannotlari','/nedenyok','/durum','/pozisyonlar','/veri','/ajanlar','/piyasalar','/adaylar','/kayiplar','/deneyler','/hareketler','/basari','/stratejiler','/maliyetler','/cikislar'}
+COMMANDS={'/girisdeneyleri','/ajantoplanti','/arastirma','/saglik','/profiller','/haberler','/ajannotlari','/nedenyok','/durum','/pozisyonlar','/veri','/ajanlar','/piyasalar','/adaylar','/kayiplar','/deneyler','/hareketler','/basari','/stratejiler','/maliyetler','/cikislar'}
 
 def authorized_command(update, chat_id, now):
     message=update.get('message') or {}
@@ -126,9 +126,14 @@ def status_text(path, command, *, now=None):
             elif command=='/kayiplar':
                 from .evidence_reports import loss_report
                 lines.extend(loss_report(db))
+            elif command=='/girisdeneyleri':
+                from .entry_lab import report_lines
+                lines.extend(report_lines(path,now=now))
             elif command=='/deneyler':
                 from .agents.lab import AgentLab
                 from .evidence_reports import experiment_report
+                from .entry_lab import report_lines
+                lines.extend(report_lines(path,now=now))
                 lines.extend(experiment_report(AgentLab(path).report()))
             else:
                 from .evidence_reports import team_report, blocker_summary
