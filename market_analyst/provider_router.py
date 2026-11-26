@@ -1961,10 +1961,10 @@ class HybridMarketDataProvider:
         )
         return ExecutionQuality(
             70, None, True, (
-                "IG REST son kotasyonu alÄ±namadÄ±; gecikmeli IG PRICE stream yalnÄ±z manuel referans olarak kullanÄ±ldÄ±. "
-                "Ä°ÅŸlemden Ã¶nce gÃ¼ncel fiyat ve spread IG ekranÄ±nda doÄŸrulanmalÄ±dÄ±r.",
+                "IG REST son kotasyonu alınamadı; gecikmeli IG PRICE stream yalnız manuel referans olarak kullanıldı. "
+                "İşlemden önce güncel fiyat ve spread IG ekranında doğrulanmalıdır.",
             ),
-            float(mid), "IG gecikmeli PRICE stream orta fiyatÄ± (manuel doÄŸrulama gerekli)",
+            float(mid), "IG gecikmeli PRICE stream orta fiyatı (manuel doğrulama gerekli)",
             provider="ig_stream_delayed_manual",
             quote_timestamp=timestamp,
             proxy_type="ig_delayed_stream_manual_verification",
@@ -2002,11 +2002,11 @@ class HybridMarketDataProvider:
             None,
             True,
             (
-                "IG son kotasyonu alÄ±namadÄ±; tamamlanmÄ±ÅŸ M5 FX referansÄ± kullanÄ±ldÄ±. "
-                "GiriÅŸten Ã¶nce gÃ¼ncel fiyat ve spread manuel doÄŸrulanmalÄ±dÄ±r.",
+                "IG son kotasyonu alınamadı; tamamlanmış M5 FX referansı kullanıldı. "
+                "Girişten önce güncel fiyat ve spread manuel doğrulanmalıdır.",
             ),
             float(candle.close),
-            "M5 kapanmÄ±ÅŸ FX referansÄ± (manuel doÄŸrulama gerekli)",
+            "M5 kapanmış FX referansı (manuel doğrulama gerekli)",
             provider="yfinance_closed_m5",
             quote_timestamp=completed_at,
             proxy_type="fx_closed_m5_manual_verification",
@@ -2040,7 +2040,7 @@ class HybridMarketDataProvider:
             dealing_flag=flag,
             delayed_price=delayed,
             notes=tuple(quality.notes or ()) + (
-                "Endeks iÅŸlem yapÄ±labilirlik durumu IG stream DLG_FLAG verisinden doÄŸrulandÄ±.",
+                "Endeks işlem yapılabilirlik durumu IG stream DLG_FLAG verisinden doğrulandı.",
             ),
         )
 
@@ -2093,11 +2093,11 @@ class HybridMarketDataProvider:
             spread_is_acceptable=None,
             data_is_fresh=True,
             notes=tuple(delayed_quality.notes or ()) + (
-                "IG endeks fiyatÄ± gecikmeli; referans tamamlanmÄ±ÅŸ IG M5 kapanÄ±ÅŸÄ±dÄ±r. "
-                "GiriÅŸten Ã¶nce gÃ¼ncel fiyat ve spread manuel doÄŸrulanmalÄ±dÄ±r.",
+                "IG endeks fiyatı gecikmeli; referans tamamlanmış IG M5 kapanışıdır. "
+                "Girişten önce güncel fiyat ve spread manuel doğrulanmalıdır.",
             ),
             reference_price=float(candle.close),
-            reference_price_source="IG endeks tamamlanmÄ±ÅŸ M5 kapanÄ±ÅŸÄ± (manuel doÄŸrulama gerekli)",
+            reference_price_source="IG endeks tamamlanmış M5 kapanışı (manuel doğrulama gerekli)",
             bid=None,
             ask=None,
             spread_bps=None,
@@ -2150,8 +2150,8 @@ class HybridMarketDataProvider:
             return None
 
         notes = tuple((*tuple(delayed_quality.notes or ()),
-            "IG canlÄ± fiyatÄ± gecikmeli; referans tamamlanmÄ±ÅŸ IG M5 kapanÄ±ÅŸÄ±dÄ±r. "
-            "GiriÅŸten Ã¶nce gÃ¼ncel fiyat ve spread manuel doÄŸrulanmalÄ±dÄ±r.",
+            "IG canlı fiyatı gecikmeli; referans tamamlanmış IG M5 kapanışıdır. "
+            "Girişten önce güncel fiyat ve spread manuel doğrulanmalıdır.",
         ))
         LOG.warning(
             "IG_DELAYED_M5_FALLBACK | symbol=%s | completed_at=%s | "
@@ -2165,7 +2165,7 @@ class HybridMarketDataProvider:
             data_is_fresh=True,
             notes=notes,
             reference_price=float(candle.close),
-            reference_price_source="IG tamamlanmÄ±ÅŸ M5 kapanÄ±ÅŸÄ± (manuel doÄŸrulama gerekli)",
+            reference_price_source="IG tamamlanmış M5 kapanışı (manuel doğrulama gerekli)",
             bid=None,
             ask=None,
             spread_bps=None,
@@ -2219,7 +2219,7 @@ class HybridMarketDataProvider:
             if scale == 1.0:
                 return quality
             notes.append(
-                "CanlÄ± emtia fiyatÄ±, tamamlanmÄ±ÅŸ mum fiyat ailesine gÃ¶re Ã¶lÃ§eklendirildi."
+                "Canlı emtia fiyatı, tamamlanmış mum fiyat ailesine göre ölçeklendirildi."
             )
             LOG.warning(
                 "COMMODITY_REFERENCE_SCALE_NORMALIZED | symbol=%s | raw=%s | "
@@ -2233,8 +2233,8 @@ class HybridMarketDataProvider:
                 notes=tuple(notes),
                 reference_price=float(reference) * scale,
                 reference_price_source=(
-                    f"{source} (Ã¶lÃ§ek normalize edildi)" if source
-                    else "Emtia referans fiyatÄ± (Ã¶lÃ§ek normalize edildi)"
+                    f"{source} (ölçek normalize edildi)" if source
+                    else "Emtia referans fiyatı (ölçek normalize edildi)"
                 ),
                 bid=(quality.bid * scale if quality.bid is not None else None),
                 ask=(quality.ask * scale if quality.ask is not None else None),
@@ -2245,7 +2245,7 @@ class HybridMarketDataProvider:
         # the broker quote.  Remove the numerical reference/bid/ask so the
         # deterministic final gate cannot mistake mixed units for a live fill.
         notes.append(
-            "CanlÄ± emtia fiyat Ã¶lÃ§eÄŸi doÄŸrulanamadÄ±; yÃ¼rÃ¼tme fiyatÄ± kullanÄ±lamaz."
+            "Canlı emtia fiyat ölçeği doğrulanamadı; yürütme fiyatı kullanılamaz."
         )
         LOG.warning(
             "COMMODITY_REFERENCE_SCALE_REJECTED | symbol=%s | raw=%s | "
@@ -2256,7 +2256,7 @@ class HybridMarketDataProvider:
             quality,
             notes=tuple(notes),
             reference_price=None,
-            reference_price_source="IG emtia fiyat Ã¶lÃ§eÄŸi doÄŸrulanamadÄ±",
+            reference_price_source="IG emtia fiyat ölçeği doğrulanamadı",
             bid=None,
             ask=None,
             spread=None,
@@ -2445,7 +2445,7 @@ class HybridMarketDataProvider:
         if price is None:
             return
         provider = getattr(quality, "provider", None) or self.effective_provider_name(symbol)
-        priority = 4 if source and any(item in str(source).lower() for item in ("mid", "bid", "ask", "canlÄ±")) else 3 if "M5" in str(source) else 2 if "M15" in str(source) else 1
+        priority = 4 if source and any(item in str(source).lower() for item in ("mid", "bid", "ask", "canlı")) else 3 if "M5" in str(source) else 2 if "M15" in str(source) else 1
         previous = self._commodity_reference.get(symbol)
         if previous is None or priority >= int(previous["priority"]):
             self._commodity_reference[symbol] = {

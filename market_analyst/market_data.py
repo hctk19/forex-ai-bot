@@ -323,7 +323,7 @@ class TwelveDataV2Provider:
         ages = [(now - series.latest.timestamp).total_seconds() for series in snapshot.series.values()]
         fresh = bool(ages) and min(ages) <= 3600
         coverage = len(snapshot.series) / len(self.INTERVALS)
-        notes = [] if fresh else ["En son kapanmÄ±ÅŸ mum bir saatten daha eski."]
+        notes = [] if fresh else ["En son kapanmış mum bir saatten daha eski."]
         spread_ok = None
         spread_score = 0
         midpoint = bid = ask = spread_bps = None
@@ -336,13 +336,13 @@ class TwelveDataV2Provider:
             spread_ok = 0 <= spread_bps <= maximum
             spread_score = max(0, round(20 * (1 - min(spread_bps, maximum) / maximum))) if maximum else 0
             if not spread_ok:
-                notes.append(f"GÃ¼ncel spread {spread_bps:.2f} bps ve {maximum:.2f} bps sÄ±nÄ±rÄ±nÄ± aÅŸÄ±yor.")
+                notes.append(f"Güncel spread {spread_bps:.2f} bps ve {maximum:.2f} bps sınırını aşıyor.")
         except Exception as exc:
-            notes.append(f"GÃ¼ncel bid/ask verisi mevcut deÄŸil: {exc}")
+            notes.append(f"Güncel bid/ask verisi mevcut değil: {exc}")
         score = round(30 + coverage * 35 + (15 if fresh else 0) + spread_score)
         return ExecutionQuality(
             min(100, score), spread_ok, fresh, tuple(notes), midpoint,
-            "CanlÄ± bid/ask orta fiyatÄ±" if midpoint is not None else None,
+            "Canlı bid/ask orta fiyatı" if midpoint is not None else None,
             bid, ask, spread_bps,
         )
 
@@ -700,7 +700,7 @@ class TwelveDataV2Provider:
             return json.loads(row[1])
         self._metrics["cache_misses"] += 1
         if not allow_http:
-            raise TwelveDataUnavailable("GÃ¼ncel execution quote cache kaydÄ± mevcut deÄŸil.")
+            raise TwelveDataUnavailable("Güncel execution quote cache kaydı mevcut değil.")
         self._reject_plan_restriction(symbol, "quote")
         if not self.api_key:
             raise TwelveDataUnavailable("TWELVE_KEY is required by the V2 market data provider.")
