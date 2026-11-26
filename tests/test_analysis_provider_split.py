@@ -233,4 +233,54 @@ class YahooAndReports(unittest.TestCase):
                     self.assertEqual(provider.effective_provider_name(symbol,tf),"yfinance")
             ig.get_completed_candles.assert_not_called()
 
+class IGAnalysisRouting(unittest.TestCase):
+    def test_configured_ig_routes_all_15_non_fx_without_td_credits(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lab,parent=setup(tmp);parent.ig.configured=True
+            with patch("market_analyst.paper_costs.capture_quote",return_value=quote()):
+                result=lab.prepare({s:{} for s in PROFILES})
+            self.assertEqual(len(result["ig_symbols"]),15)
+            self.assertEqual(len(result["yahoo_symbols"]),31)
+            self.assertEqual(len(result["active_twelvedata"]),2)
+            self.assertEqual(parent.twelve_data.get_completed_candles.call_count,2)
+            self.assertEqual(len(parent.yfinance._split_excluded_primary),17)
+            self.assertIn("BRENT",result["ig_symbols"])
+            self.assertFalse(lab.uses_ig("USD/JPY"))
+            text="\n".join(report_lines(Path(tmp)/"main.db"))
+            self.assertIn("IG: 15",text)
+            self.assertIn("guncel veri sayisi degildir",text)
+
+    def test_ig_refresh_uses_existing_budgeted_path_without_yahoo_duplicates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lab,parent=setup(tmp);parent.ig.configured=True
+            parent._refresh_legacy_m5=Mock(return_value=dict(requested=("NAS100","XAU/USD"),updated=("NAS100",),failed=("XAU/USD",)))
+            result=lab.refresh_m5(("NAS100","XAU/USD","USD/JPY"),NOW)
+            parent._refresh_legacy_m5.assert_called_once_with(("NAS100","XAU/USD"),NOW,limit=260)
+            parent.yfinance.prepare_m5_refresh.assert_called_once_with(["USD/JPY"],NOW,limit=260)
+            self.assertEqual(result["updated"],("NAS100",))
+            self.assertEqual(result["failed"],("XAU/USD",))
+
+    def test_router_restores_commodity_route_and_protects_shared_td_budget(self):
+        from market_analyst.provider_router import HybridMarketDataProvider
+        with tempfile.TemporaryDirectory() as tmp,patch.dict(os.environ,{"ANALYSIS_PROVIDER_SPLIT_ENABLED":"true","COMMODITY_TWELVEDATA_ENABLED":"true"}):
+            td=TwelveDataV2Provider(cache_path=Path(tmp)/"td.db")
+            provider=HybridMarketDataProvider(twelve_data=td,yfinance=Mock(),ig=NS(configured=True))
+            self.assertFalse(provider.commodity_twelvedata_enabled)
+            provider._commodity_completed_candles=Mock(return_value=bars()[-260:])
+            provider.analysis_split.get=Mock(side_effect=AssertionError("IG asset routed to Yahoo/TD"))
+            for tf in PRIMARY:provider.get_completed_candles("XAU/USD",tf,260)
+            self.assertEqual(provider._commodity_completed_candles.call_count,3)
+            provider.analysis_split.get.assert_not_called()
+
+    def test_router_restores_persisted_index_m5_without_rest(self):
+        from market_analyst.provider_router import HybridMarketDataProvider
+        with tempfile.TemporaryDirectory() as tmp,patch.dict(os.environ,{"ANALYSIS_PROVIDER_SPLIT_ENABLED":"true","IG_INDEX_INTRADAY_ENABLED":"true"}):
+            td=TwelveDataV2Provider(cache_path=Path(tmp)/"td.db");ig=Mock();ig.configured=True
+            provider=HybridMarketDataProvider(twelve_data=td,yfinance=Mock(),ig=ig)
+            provider._persistent_ig_m5=Mock(return_value=(bars()[-260:],"OK"))
+            actual=provider.get_completed_candles("NAS100",Timeframe.M5,260)
+            self.assertEqual(len(actual),260)
+            self.assertEqual(provider.effective_provider_name("NAS100",Timeframe.M5),"ig_persistent")
+            ig.get_completed_candles.assert_not_called()
+
 if __name__=="__main__":unittest.main()
