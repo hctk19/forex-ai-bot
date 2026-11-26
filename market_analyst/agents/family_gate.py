@@ -48,6 +48,15 @@ def finalize_snapshot(snapshot, *, now, journal, calendar_batch=None,
         LOG.info('V3_FAMILY_CHECKS | symbol=%s | failed=%s | checks=%s',
                  proposal['symbol'],','.join(k for k,v in checks.items() if v is False),
                  json.dumps(checks,allow_nan=False))
+        attempts=proposal['evidence'].get('attempts',())
+        if attempts:
+            LOG.info('V3_INSTRUMENT_ATTEMPTS | symbol=%s | closest_model=%s | closest_side=%s | attempts=%s',
+                proposal['symbol'],proposal['evidence'].get('closest_model'),
+                proposal['evidence'].get('closest_side'),
+                json.dumps([dict(model=a['model'],side=a['side'],passed=a['passed'],
+                    failed=a['failed'],model_status=a.get('model_status','ACTIVE'),
+                    **({k:a[k] for k in ('net_rr','minimum_rr') if k in a})) for a in attempts],
+                    allow_nan=False))
         return result
     if os.getenv('V3_REFERENCE_DEMO_ENABLED', 'false').lower() != 'true':
         return wait('FAMILY_REFERENCE_DEMO_REQUIRED')
@@ -171,3 +180,4 @@ def finalize_snapshot(snapshot, *, now, journal, calendar_batch=None,
              candidate.symbol, candidate.strategy_id, proposal['reason'], review['decision'],
              review['paper_opened'], ','.join(review['blockers']))
     return review
+

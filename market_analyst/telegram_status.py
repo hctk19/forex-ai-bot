@@ -114,10 +114,12 @@ def status_text(path, command, *, now=None):
                     lines.append(f"{symbol}: M5 yas={h.get('close_age_seconds','bilinmiyor')} sn | "+','.join(row.get('blockers',()))[:120])
                 lines.append('Piyasa kapaliysa eski son mum tek basina ariza kaniti degildir.')
             elif command=='/adaylar':
-                from .evidence_reports import nonfx_veto_report
-                rows=db.execute('SELECT at,payload FROM v3_market_group_scans WHERE at>=? ORDER BY id DESC LIMIT 288',
-                    ((now-timedelta(hours=24)).isoformat(),)).fetchall()
-                lines.extend(nonfx_veto_report(rows))
+                from .evidence_reports import candidate_report
+                # Include the latest record even when stale; the header warns
+                # about age. Older directional observations are labelled history.
+                rows=db.execute('SELECT at,payload FROM v3_market_group_scans WHERE id=(SELECT MAX(id) FROM v3_market_group_scans) OR (at>=? AND at<=?) ORDER BY id DESC LIMIT 865',
+                    ((now-timedelta(hours=72)).isoformat(),now.isoformat())).fetchall()
+                lines.extend(candidate_report(rows))
             elif command=='/hareketler':
                 from .evidence_reports import movement_report
                 lines.extend(movement_report(db))
@@ -256,3 +258,4 @@ class StatusCommandService:
         self.stop_event.set()
         if self.thread:
             self.thread.join(timeout=9)
+

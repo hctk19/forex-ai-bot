@@ -98,3 +98,51 @@ def movement_report(db):
     lines.append('Cikis mumundaki sira bilinmediginden o mum MFE/MAE hesabina katilmaz. Olcum eksik gecmisteki gercek maksimum hareketi kanitlamaz.')
     lines.append('Eski kapanmis islemlere geriye donuk veri uydurulmaz. Gercek emir/fiyat akisi kaydi degildir.')
     return lines
+
+
+
+def candidate_report(rows):
+    """Show every current instrument, including WAITs, without promoting old ideas."""
+    from .assets import list_asset_profiles
+    profiles=tuple(list_asset_profiles())
+    lines=[f"ADAYLAR | {len(profiles)} ENSTRUMAN | son tarama + 72 saatlik gozlem"]
+    if not rows:
+        return lines+["Tarama kaydi yok; adaylar ve veri durumu dogrulanamiyor."]
+    latest=json.loads(rows[0]['payload']).get('assets',{})
+    history={}
+    for scan in rows:
+        for symbol,row in json.loads(scan['payload']).get('assets',{}).items():
+            if symbol not in history and row.get('decision') in {'BUY','SELL'}:
+                history[symbol]=(scan['at'],row)
+    for profile in profiles:
+        symbol=profile.symbol
+        row=latest.get(symbol)
+        if row is None:
+            lines.append(f"{symbol} | SON TARAMADA KAYIT YOK | veri dogrulanmadi")
+            continue
+        evidence=row.get('strategy_evidence') or {}
+        checks=evidence.get('checks') or {}
+        failed=[key for key,value in checks.items() if value is False]
+        blockers=row.get('blockers') or []
+        decision=row.get('final_decision') or row.get('decision') or 'UNKNOWN'
+        model=evidence.get('closest_model') or evidence.get('setup') or '-'
+        side=evidence.get('closest_side') or evidence.get('side') or row.get('decision','-')
+        health=row.get('data_state') or ('CURRENT_DATA' if row.get('data_ready') is True else 'UNVERIFIED')
+        block=[f"{symbol} | {decision} | veri={health} | model={model} {side}"]
+        detail=', '.join(failed)
+        if blockers:
+            detail=('Engel: '+blocker_summary(blockers)+' | ' if detail else 'Engel: '+blocker_summary(blockers))+detail
+        else:
+            detail=detail or ('PAPER ACILDI' if row.get('stage')=='paper_opened' else 'Kayitli engel yok; acilis kaniti yok.')
+        block.append('  '+detail[:180])
+        best=next((a for a in evidence.get('attempts',())
+                   if a.get('model')==model and a.get('side')==side),{})
+        if 'net_rr' in best:
+            block.append(f"  Net RR={best['net_rr']:.2f} | gereken={best.get('minimum_rr','?')}")
+        old=history.get(symbol)
+        if old and old[0]!=rows[0]['at']:
+            block.append(f"  Onceki yon UTC {old[0]}: {old[1]['decision']} (guncel giris degil)")
+        text="\n".join(block)
+        lines.append(text if len(text)<=270 else text[:267]+"...")
+    lines.append(f"Gozlenen kayit: {len(rows)} / en fazla 865. WAIT modeli/yoni islem onayi degildir.")
+    return lines
