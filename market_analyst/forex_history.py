@@ -92,13 +92,14 @@ def complete_yahoo_hourly(symbol,native,m5,now):
     if group_for(symbol)!='forex' or len(native)<32 or recent_valid(native,3600,now):
         return native,False
     hourly=tuple(aggregate_complete_candles(m5,Timeframe.M5,Timeframe.H1,now=now))
-    if not recent_valid(hourly,3600,now):return native,False
+    if not hourly:return native,False
     by_stamp={b.timestamp:b for b in native}
     overlap=[(b,by_stamp[b.timestamp]) for b in hourly if b.timestamp in by_stamp]
     # Same source needs neither a guessed price scale nor a cross-feed splice.
     if not overlap or any(not isfinite(a.close/b.close) or abs(a.close/b.close-1)>.002
                           for a,b in overlap if b.close>0):return native,False
     if any(b.close<=0 for a,b in overlap):return native,False
-    joined=tuple([b for b in native if b.timestamp<hourly[0].timestamp]+list(hourly))[-len(native):]
+    by_stamp.update((b.timestamp,b) for b in hourly)
+    joined=tuple(by_stamp[t] for t in sorted(by_stamp))[-len(native):]
     if len(joined)<len(native) or not recent_valid(joined,3600,now):return native,False
     return joined,True

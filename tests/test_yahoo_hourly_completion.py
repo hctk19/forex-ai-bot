@@ -27,6 +27,12 @@ class HourlyCompletion(unittest.TestCase):
         source=tuple(b for b in m5() if b.timestamp!=NOW.replace(day=26,hour=23,minute=35))
         got,ok=complete_yahoo_hourly('EUR/USD',native(),source,NOW)
         self.assertFalse(ok);self.assertEqual(got,native())
+    def test_valid_native_hour_is_preserved_when_older_m5_group_is_incomplete(self):
+        source=tuple(b for b in m5() if b.timestamp!=NOW.replace(day=26,hour=22,minute=35))
+        got,ok=complete_yahoo_hourly('EUR/USD',native(),source,NOW)
+        self.assertTrue(ok);self.assertTrue(recent_valid(got,3600,NOW))
+        original={b.timestamp:b for b in native()}
+        self.assertIn(original[NOW.replace(day=26,hour=22,minute=0)],got)
     def test_forming_hour_is_never_promoted(self):
         got,ok=complete_yahoo_hourly('EUR/USD',native(),m5(),NOW)
         self.assertTrue(ok);self.assertLess(got[-1].timestamp+timedelta(hours=1),NOW)
