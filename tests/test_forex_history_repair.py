@@ -121,6 +121,34 @@ class SplitRepairIntegration(unittest.TestCase):
         split.clock=lambda:NOW+timedelta(minutes=10)
         self.assertFalse(split.freshness('EUR/USD',Timeframe.M5,260)['data_fresh'])
 
+class HourlyWarmupPriority(unittest.TestCase):
+    setUp=ForexHistory.setUp
+    native=ForexHistory.native
+    def test_real_hourly_prewarm_reuses_existing_eight_call_budget(self):
+        from market_analyst.analysis_split import QuotaAnalysisSplit
+        from market_analyst.assets import PROFILES
+        self.router.twelve_data=NS(cache_path=Path(self.tmp.name)/'td.db')
+        self.router.yfinance=NS(cached_candles=Mock(return_value=self.native(Timeframe.H1)))
+        def seed_hourly(symbol,**kw):
+            self.store.upsert(symbol,Timeframe.H1,
+                bars(datetime(2026,11,25,9,0,tzinfo=UTC),6,3600),source='IG_REST')
+        self.ig.repair_hourly_tail=Mock(side_effect=seed_hourly)
+        split=QuotaAnalysisSplit(self.router,clock=lambda:NOW)
+        split.warm_hourly_repairs({s:{} for s in PROFILES})
+        self.assertEqual(self.ig.repair_hourly_tail.call_count,8)
+        first={c.args[0] for c in self.ig.repair_hourly_tail.call_args_list}
+        self.assertEqual(len(first),8)
+        self.assertEqual(self.router._forex_repairs_this_scan,8)
+        # The main analysis cannot spend another repair allowance in this scan.
+        split.warm_hourly_repairs({s:{} for s in PROFILES})
+        self.assertEqual(self.ig.repair_hourly_tail.call_count,8)
+        # Next scan rotates and fills other instruments, retaining actual old repairs.
+        self.router._forex_repairs_this_scan=0;split.clock=lambda:NOW+timedelta(minutes=5)
+        split.warm_hourly_repairs({s:{} for s in PROFILES})
+        self.assertEqual(self.ig.repair_hourly_tail.call_count,16)
+        all_symbols={c.args[0] for c in self.ig.repair_hourly_tail.call_args_list}
+        self.assertEqual(len(all_symbols),16)
+
 class ExistingBrokerBatchHealth(unittest.TestCase):
     def test_closed_energy_uses_verified_batch_without_rest_and_stays_distinct(self):
         class IG:

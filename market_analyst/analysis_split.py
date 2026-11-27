@@ -104,6 +104,25 @@ class QuotaAnalysisSplit:
         return (getattr(self.parent.ig,"configured",False) is True
                 and group_for(symbol) in {"metals","energy","indices"})
 
+    def warm_hourly_repairs(self,policies):
+        """Spend the existing eight-call repair allowance before optional context reads."""
+        cached=getattr(self.yf,"cached_candles",None)
+        if not callable(cached):return
+        from .market_groups import group_for
+        from .forex_history import repair
+        symbols=sorted(s for s in policies if group_for(s)=="forex")
+        if not symbols:return
+        offset=(int(self.clock().timestamp())//300*8)%len(symbols)
+        symbols=symbols[offset:]+symbols[:offset]
+        before=getattr(self.parent,"_forex_repairs_this_scan",0);ready=[]
+        for symbol in symbols:
+            native=cached(symbol,Timeframe.H1,260,allow_stale=True)
+            if not native or recent_valid(native,3600,self.clock()):continue
+            _,ok=repair(self.parent,symbol,Timeframe.H1,tuple(native),260,now=self.clock())
+            if ok:ready.append(symbol)
+        LOG.info("V3_FX_H1_PREWARM | extra_downloads=0 | repair_budget_max=8 | repairs_used=%s | ready=%s",
+                 getattr(self.parent,"_forex_repairs_this_scan",0)-before,",".join(ready))
+
     def prepare(self,policies):
         now=self.clock();self.active_td=set();self.series={};self.reasons={};self.yahoo_scan_units=0
         plan=self.audit(now);self._restore_limits(plan)
@@ -147,6 +166,7 @@ class QuotaAnalysisSplit:
         ig_symbols={s for s in policies if self.uses_ig(s)}
         self.yf._split_excluded_primary=set(self.active_td)|ig_symbols
         self.yf.prepare_scan(policies)
+        self.warm_hourly_repairs(policies)
         report=dict(at=self.clock().isoformat(),mode="YAHOO_TWELVEDATA",total=len(policies),
             planned_twelvedata=list(self.planned),active_twelvedata=sorted(self.active_td),
             yahoo_symbols=sorted(set(policies)-self.active_td-ig_symbols),

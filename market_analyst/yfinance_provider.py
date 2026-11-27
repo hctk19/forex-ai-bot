@@ -143,7 +143,13 @@ class YFinanceProvider:
         if recent_valid(native,3600,now):return None
         m5=self.cached_candles(symbol,Timeframe.M5,260,allow_stale=True) or ()
         joined,repaired=complete_yahoo_hourly(symbol,native,m5,now)
-        if not repaired:return None
+        if not repaired:
+            expected=datetime.fromtimestamp((int(now.timestamp())//3600-1)*3600,tz=UTC)
+            seen={b.timestamp for b in m5}
+            observed=sum(expected+timedelta(minutes=5*i) in seen for i in range(12))
+            LOG.info("YF_H1_COMPLETE_M5_WAIT | symbol=%s | native_latest=%s | expected_hour=%s | observed_m5=%s/12 | cached_m5_rows=%s",
+                     symbol,native[-1].timestamp.isoformat() if native else "none",expected.isoformat(),observed,len(m5))
+            return None
         self._write_cache(symbol,Timeframe.H1,limit,joined)
         self._mark_scan_success(symbol,Timeframe.H1,limit)
         origins=getattr(self,"_hourly_m5_origins",None)
@@ -601,7 +607,7 @@ class YFinanceProvider:
             "authoritative_data_fresh": evaluation.data_fresh,
             "effective_provider": "yfinance",
             "source": ("YAHOO_COMPLETE_M5_RESAMPLED_H1" if timeframe==Timeframe.H1
-                       and symbol in getattr(self,"_hourly_m5_origins",()) else "YAHOO_NATIVE"),
+                       and symbol in getattr(self,"_hourly_m5_origins",()) else "YAHOO_CACHED_OR_NATIVE"),
             "refresh_attempted": result not in {"NOT_NEEDED", "SKIPPED_CIRCUIT"},
         }
 
