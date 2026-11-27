@@ -152,7 +152,8 @@ class QuotaAnalysisSplit:
             yahoo_symbols=sorted(set(policies)-self.active_td-ig_symbols),
             ig_symbols=sorted(ig_symbols),quota=plan,
             allocation_checks=self.reasons,
-            forex_primary_timeframes_single_source=True,
+            forex_primary_timeframes_single_source=False,
+            forex_history_repair_enabled=True,
             ig_role="CANDLES_AND_EXECUTION_QUOTES" if ig_symbols else "EXECUTION_QUOTES_ONLY",
             yahoo_limits=dict(symbol_units_per_minute=self.yahoo_minute_limit,
                               symbol_units_per_day=self.yahoo_daily_limit,
@@ -185,11 +186,30 @@ class QuotaAnalysisSplit:
         else:
             bars=tuple(self.yf.get_completed_candles(symbol,timeframe,limit,
                 **{k:v for k,v in kwargs.items() if k=="minimum_refresh_seconds"}))
-            self.parent._effective_sources[(symbol,timeframe)]="yfinance"
+            repaired=False
+            if timeframe in PRIMARY:
+                from .forex_history import repair
+                bars,repaired=repair(self.parent,symbol,timeframe,bars,limit,now=self.clock())
+            self.parent._effective_sources[(symbol,timeframe)]=(
+                "ig_forex_yfinance_backfill" if repaired else "yfinance")
+            if repaired:
+                LOG.info("V3_FX_SELECTED_HISTORY | symbol=%s | timeframe=%s | latest=%s | rows=%s | tail=IG | older_history=YAHOO",
+                         symbol,timeframe.value,bars[-1].timestamp.isoformat(),len(bars))
         self.last_metadata[(symbol,timeframe)]=bars
         return bars
 
     def freshness(self,symbol,timeframe,limit,*,freshness_limit_seconds=None):
+        if (self.parent._effective_sources.get((symbol,timeframe))=="ig_forex_yfinance_backfill"
+                and self.last_metadata.get((symbol,timeframe))):
+            bars=self.last_metadata[(symbol,timeframe)];now=self.clock()
+            seconds={Timeframe.M5:300,Timeframe.M15:900,Timeframe.H1:3600}[timeframe]
+            expected=datetime.fromtimestamp((int(now.timestamp())//seconds-1)*seconds,tz=UTC)
+            result=evaluate_freshness(bars[-1].timestamp,expected,seconds,True,now=now,
+                    candle_duration_seconds=seconds,require_expected_match=True).metadata()
+            fresh=bool(result["data_fresh"]) and recent_valid(bars,seconds,now)
+            return dict(result,data_fresh=fresh,authoritative_data_fresh=fresh,usable_for_analysis=fresh,
+                        source="IG_FX_TAIL_WITH_DISCLOSED_YAHOO_HISTORY",history_backfill_source="YAHOO",
+                        refresh_result="VERIFIED_IG_TAIL_REPAIR")
         if symbol not in self.active_td or timeframe not in PRIMARY:
             return self.yf.freshness_metadata(symbol,timeframe,limit,
                         freshness_limit_seconds=freshness_limit_seconds)
@@ -260,7 +280,7 @@ def report_lines(database_path):
         "IG mum rotasi: "+(", ".join(data.get("ig_symbols",[])) or "Yok"),
         "TD urunleri: "+(", ".join(data["active_twelvedata"]) or "Yok"),
         f"Kota dogrulamasi: {q['status']} | dakika={q.get('minute_limit','?')} | gunluk ic butce={q.get('local_operational_budget','?')}",
-        "FX M5/M15/H1 ayni kaynaktan; TD M15/H1 tam M5 gruplarindan uretilir.",
+        "TD M15/H1 tam M5 gruplarindan uretilir. Yahoo FX eksikse IG gercek mumlariyla, fiyat olcegi ve sureklilik dogrulanarak onarilir; eski gosterge gecmisi Yahoo olabilir.",
         "IG rotasi metaller, enerji ve endekslerde mevcut CHART/REST onbellegini once kullanir; rota sayisi guncel veri sayisi degildir.",
         "Yahoo'nun yayimlanmis kesin kotasi yok; yerel tavan ve 429 bekleme korumasi uygulanir.",
         "Emtia Yahoo verisi vadeli kontrat vekilidir; IG spot/CFD fiyatiyla ayni urun sayilmaz."])

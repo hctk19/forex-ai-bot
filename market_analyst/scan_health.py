@@ -10,6 +10,14 @@ LOG=logging.getLogger(__name__)
 def _state(provider,symbol,now):
     ig=getattr(provider,'ig',None) or provider
     from .market_groups import group_for
+    # Reuse the independent broker quote batch for every asset. No status fanout.
+    q=getattr(getattr(ig,'_paper_quote_cache',None),'quotes',{}).get(symbol,{})
+    try:
+        received=datetime.fromisoformat(q['received_at'])
+        status=str(q.get('market_status') or ('TRADEABLE' if q.get('new_entry_allowed') is True else 'UNKNOWN')).upper()
+        if 0<=(now-received).total_seconds()<=120 and status!='UNKNOWN':
+            return dict(status=status,checked_at=q['received_at'],source='IG_EXISTING_BATCH')
+    except (KeyError,TypeError,ValueError):pass
     if group_for(symbol)=='forex':
         # Reuse the existing batch; health reporting must not add 33 REST calls.
         q=getattr(getattr(ig,'_paper_quote_cache',None),'quotes',{}).get(symbol,{})
@@ -57,8 +65,12 @@ def enrich(payload,provider,now):
         row['broker_state']=broker
         row['data_ready']=ready
         counts[state]+=1
+        LOG.info('V3_ASSET_DATA_HEALTH | %s',json.dumps(dict(symbol=symbol,state=state,
+                 timeframes=health,broker=broker),allow_nan=False))
     summary=dict(scanned=len(payload.get('assets',{})),current_data=counts['CURRENT_DATA'],
         broker_closed=counts['BROKER_CLOSED'],unresolved_data=counts['UNRESOLVED_DATA'],
+        resolved=counts['CURRENT_DATA']+counts['BROKER_CLOSED'],
+        all_resolved=bool(counts) and not counts['UNRESOLVED_DATA'],
         all_current=bool(counts) and counts['CURRENT_DATA']==len(payload.get('assets',{})),
         closed_is_fresh_data=False)
     payload['data_coverage']=summary
@@ -75,4 +87,5 @@ def report(payload,now):
         lines.append(f"{symbol}: {row.get('data_state','UNKNOWN')} | M5 UTC={h.get('candle_at','yok')} | kaynak={h.get('provider','-')}")
         if b:lines.append(f"  Broker={b.get('status')} | kontrol UTC={b.get('checked_at','dogrulanmadi')}")
     return lines+['Kapali piyasa guncel veri sayilmaz; eksik/eski mumla yeni islem acilmaz.']
+
 
