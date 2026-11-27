@@ -233,6 +233,18 @@ class YahooAndReports(unittest.TestCase):
                     self.assertEqual(provider.effective_provider_name(symbol,tf),"yfinance")
             ig.get_completed_candles.assert_not_called()
 
+class YahooBudgetPriority(unittest.TestCase):
+    def test_primary_frames_get_budget_before_context_only_in_split_mode(self):
+        from market_analyst.yfinance_provider import YFinanceProvider
+        for guarded in (False,True):
+            fake=NS(_metrics={},cached_candles=Mock(return_value=bars()[-260:]))
+            if guarded:fake._split_request_guard=lambda units:None
+            YFinanceProvider.prepare_scan(fake,{"EUR/JPY":{}})
+            actual=[call.args[1] for call in fake.cached_candles.call_args_list]
+            expected=([Timeframe.M5,Timeframe.M15,Timeframe.H1,Timeframe.DAILY,Timeframe.WEEKLY]
+                      if guarded else [Timeframe.WEEKLY,Timeframe.DAILY,Timeframe.H1,Timeframe.M15,Timeframe.M5])
+            self.assertEqual(actual,expected)
+
 class IGAnalysisRouting(unittest.TestCase):
     def test_configured_ig_routes_all_15_non_fx_without_td_credits(self):
         with tempfile.TemporaryDirectory() as tmp:

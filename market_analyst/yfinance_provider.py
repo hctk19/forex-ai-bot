@@ -237,7 +237,11 @@ class YFinanceProvider:
         max_workers = max(1, int(os.getenv("YFINANCE_MAX_WORKERS", "3")))
         self._metrics["batch_size"] = batch_size
         self._metrics["max_workers"] = max_workers
-        for timeframe in (Timeframe.WEEKLY, Timeframe.DAILY, Timeframe.H1, Timeframe.M15, Timeframe.M5):
+        # Spend bounded download units on entry data before optional context.
+        order = ((Timeframe.M5, Timeframe.M15, Timeframe.H1, Timeframe.DAILY, Timeframe.WEEKLY)
+                 if callable(getattr(self,"_split_request_guard",None)) else
+                 (Timeframe.WEEKLY, Timeframe.DAILY, Timeframe.H1, Timeframe.M15, Timeframe.M5))
+        for timeframe in order:
             stage_started = time.monotonic()
             due_by_period: dict[str, list[str]] = {}
             target_limit = (limit or REQUIRED_HISTORY[timeframe])
