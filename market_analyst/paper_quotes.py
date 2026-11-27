@@ -78,6 +78,7 @@ class PaperQuoteCache:
                     timestamp_source="IG_BATCH_EPOCH_MS" if batch_timestamp(snap) else "IG_BATCH_CLOCK_ANCHORED_TO_V4_UTC",
                     timestamp_date_status="PROVIDER_EPOCH" if batch_timestamp(snap) else "DATE_INFERRED_FROM_V4_ANCHOR",
                     delay_source="IG_REST_SNAPSHOT_DELAY_TIME",
+                    market_status=str(snap.get("marketStatus") or "UNKNOWN"),
                     received_at=datetime.now(UTC).isoformat())
             nas=self.quotes.get("NAS100")
             if nas is not None:
@@ -181,3 +182,4 @@ def prepare_quotes(provider,symbols):
     symbols = tuple(dict.fromkeys(symbols))[:50]
     if not isinstance(cache,PaperQuoteCache) or cache.symbols != symbols:
         ig._paper_quote_cache = PaperQuoteCache(ig,symbols)
+

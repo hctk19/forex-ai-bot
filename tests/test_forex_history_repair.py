@@ -90,5 +90,53 @@ class ForexHistory(unittest.TestCase):
         result=enrich(payload,IG(),NOW)
         self.assertEqual(result['data_coverage']['unresolved_data'],3)
 
+class SplitRepairIntegration(unittest.TestCase):
+    setUp=ForexHistory.setUp
+    seed=ForexHistory.seed
+    native=ForexHistory.native
+    def split(self):
+        from market_analyst.analysis_split import QuotaAnalysisSplit
+        td=NS(cache_path=Path(self.tmp.name)/'td.db')
+        yf=NS(get_completed_candles=Mock(side_effect=lambda symbol,tf,limit,**kw:self.native(tf)),
+              freshness_metadata=Mock(return_value={'data_fresh':False}))
+        self.router.twelve_data=td;self.router.yfinance=yf;self.router._effective_sources={}
+        return QuotaAnalysisSplit(self.router,clock=lambda:NOW)
+    def test_split_repairs_all_primary_frames_and_reports_selected_tail_freshness(self):
+        self.seed();split=self.split()
+        for tf in (Timeframe.M5,Timeframe.M15,Timeframe.H1):
+            got=split.get('EUR/USD',tf,260)
+            self.assertEqual(len(got),260)
+            self.assertEqual(self.router._effective_sources[('EUR/USD',tf)],'ig_forex_yfinance_backfill')
+            meta=split.freshness('EUR/USD',tf,260)
+            self.assertTrue(meta['data_fresh'])
+            self.assertEqual(meta['history_backfill_source'],'YAHOO')
+        self.ig.repair_intraday_gap.assert_not_called()
+    def test_split_price_mismatch_cannot_be_reported_as_current(self):
+        self.seed(price=2.3);split=self.split()
+        got=split.get('EUR/USD',Timeframe.M5,260)
+        self.assertEqual(got,self.native(Timeframe.M5))
+        self.assertFalse(split.freshness('EUR/USD',Timeframe.M5,260)['data_fresh'])
+    def test_split_freshness_expires_after_repair_without_new_bars(self):
+        self.seed();split=self.split();split.get('EUR/USD',Timeframe.M5,260)
+        split.clock=lambda:NOW+timedelta(minutes=10)
+        self.assertFalse(split.freshness('EUR/USD',Timeframe.M5,260)['data_fresh'])
+
+class ExistingBrokerBatchHealth(unittest.TestCase):
+    def test_closed_energy_uses_verified_batch_without_rest_and_stays_distinct(self):
+        class IG:
+            def _request(self,*a,**k):raise AssertionError('Unexpected broker status HTTP')
+        ig=IG();ig._paper_quote_cache=NS(quotes={'BRENT':dict(received_at=NOW.isoformat(),market_status='EDITS_ONLY',new_entry_allowed=False)})
+        result=enrich(dict(assets={'BRENT':dict(health={})}),NS(ig=ig),NOW)
+        self.assertEqual(result['data_coverage']['broker_closed'],1)
+        self.assertEqual(result['data_coverage']['current_data'],0)
+        self.assertTrue(result['data_coverage']['all_resolved'])
+        self.assertFalse(result['data_coverage']['all_current'])
+    def test_active_broker_quote_does_not_make_missing_candles_fresh(self):
+        ig=NS(_paper_quote_cache=NS(quotes={'NAS100':dict(received_at=NOW.isoformat(),market_status='TRADEABLE',new_entry_allowed=True)}))
+        result=enrich(dict(assets={'NAS100':dict(health={})}),NS(ig=ig),NOW)
+        self.assertEqual(result['data_coverage']['unresolved_data'],1)
+        self.assertFalse(result['data_coverage']['all_resolved'])
+
 if __name__=='__main__':unittest.main()
+
 
