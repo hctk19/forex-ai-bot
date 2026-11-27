@@ -125,6 +125,37 @@ class YFinanceProvider:
     def get_completed_candles(
         self, symbol: str, timeframe: Timeframe, limit: int, *, minimum_refresh_seconds: int | None = None,
     ) -> Sequence[Candle]:
+        guarded_hourly=(timeframe==Timeframe.H1 and callable(getattr(self,"_split_request_guard",None)))
+        if guarded_hourly:
+            cached=self.cached_candles(symbol,timeframe,limit,allow_stale=True)
+            if cached:
+                repaired=self._complete_hourly_from_cached_m5(symbol,tuple(cached),limit)
+                if repaired is not None:return repaired
+        candles=self._get_completed_candles(symbol,timeframe,limit,minimum_refresh_seconds=minimum_refresh_seconds)
+        if guarded_hourly:
+            repaired=self._complete_hourly_from_cached_m5(symbol,tuple(candles),limit)
+            if repaired is not None:return repaired
+        return candles
+
+    def _complete_hourly_from_cached_m5(self,symbol,native,limit):
+        from .forex_history import complete_yahoo_hourly,recent_valid
+        now=datetime.now(UTC)
+        if recent_valid(native,3600,now):return None
+        m5=self.cached_candles(symbol,Timeframe.M5,260,allow_stale=True) or ()
+        joined,repaired=complete_yahoo_hourly(symbol,native,m5,now)
+        if not repaired:return None
+        self._write_cache(symbol,Timeframe.H1,limit,joined)
+        self._mark_scan_success(symbol,Timeframe.H1,limit)
+        origins=getattr(self,"_hourly_m5_origins",None)
+        if origins is None:self._hourly_m5_origins=set();origins=self._hourly_m5_origins
+        origins.add(symbol)
+        LOG.info("YF_H1_COMPLETE_M5_RECOVERY | symbol=%s | latest=%s | rows=%s | extra_http=0 | complete_groups_only=true",
+                 symbol,joined[-1].timestamp.isoformat(),len(joined))
+        return joined
+
+    def _get_completed_candles(
+        self, symbol: str, timeframe: Timeframe, limit: int, *, minimum_refresh_seconds: int | None = None,
+    ) -> Sequence[Candle]:
         minimum_valid = _minimum_valid(limit)
         key = (symbol, timeframe)
         cached = self.cached_candles(symbol, timeframe, limit, allow_stale=False, minimum_refresh_seconds=minimum_refresh_seconds)
@@ -569,6 +600,8 @@ class YFinanceProvider:
             **evaluation.metadata(),
             "authoritative_data_fresh": evaluation.data_fresh,
             "effective_provider": "yfinance",
+            "source": ("YAHOO_COMPLETE_M5_RESAMPLED_H1" if timeframe==Timeframe.H1
+                       and symbol in getattr(self,"_hourly_m5_origins",()) else "YAHOO_NATIVE"),
             "refresh_attempted": result not in {"NOT_NEEDED", "SKIPPED_CIRCUIT"},
         }
 
