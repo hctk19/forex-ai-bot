@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import json
+from .storage_codec import loads as stored_json_loads, dumps as stored_json_dumps
 import os
 import sqlite3
 from dataclasses import asdict
@@ -93,7 +94,7 @@ class AnalysisMemory:
                 activated_at,
             ) = row
             try:
-                payload = json.loads(payload_json)
+                payload = stored_json_loads(payload_json)
             except (TypeError, ValueError, json.JSONDecodeError):
                 payload = {}
             context = payload.get("review_context", {}) if isinstance(payload, dict) else {}
@@ -221,7 +222,7 @@ class AnalysisMemory:
             ).fetchall()
         for row in rows:
             try:
-                payload = json.loads(row[0])
+                payload = stored_json_loads(row[0])
                 candidate = payload.get("candidate", {})
                 previous_validation = candidate.get("trade_plan_validation") or {}
                 previous_idea = candidate.get("trade_idea") or {}
@@ -263,7 +264,7 @@ class AnalysisMemory:
                     analysis_id, analysis.created_at.isoformat(), analysis.asset,
                     analysis.decision.value, analysis.confidence, analysis.regime.value,
                     analysis.setup_quality.value,
-                    json.dumps(asdict(analysis), default=str),
+                    stored_json_dumps(asdict(analysis), default=str),
                     analysis.ai_review.verdict.value if analysis.ai_review else None,
                     analysis.ai_review.confidence if analysis.ai_review else None,
                     analysis.ai_review.summary if analysis.ai_review else None,
@@ -364,7 +365,7 @@ class AnalysisMemory:
                 (created_at,assets,telegram_sent,payload) VALUES(?,?,?,?)""",
                 (
                     created_at.astimezone(UTC).isoformat(), int(assets),
-                    int(telegram_sent), json.dumps(payload, default=str),
+                    int(telegram_sent), stored_json_dumps(payload, default=str),
                 ),
             )
 
@@ -416,7 +417,7 @@ class AnalysisMemory:
                 if int(row[2])>0:
                     return True
                 try:
-                    payload=json.loads(row[3])
+                    payload=stored_json_loads(row[3])
                     pipeline=payload.get("pipeline",{})
                     return int(pipeline.get("paper_telegram_sent",0))>0
                 except (TypeError,ValueError,AttributeError):
@@ -439,7 +440,7 @@ class AnalysisMemory:
             payloads: list[dict[str, object]] = []
             for row in rows:
                 try:
-                    decoded = json.loads(row[3])
+                    decoded = stored_json_loads(row[3])
                 except (TypeError, ValueError, json.JSONDecodeError):
                     decoded = {}
                 payloads.append(decoded if isinstance(decoded, dict) else {})
@@ -1122,7 +1123,7 @@ class AnalysisMemory:
         outcomes: list[str] = []
         for outcome, payload_json in rows:
             try:
-                payload = json.loads(payload_json)
+                payload = stored_json_loads(payload_json)
             except (TypeError, ValueError, json.JSONDecodeError):
                 continue
             context = payload.get("review_context", {}) if isinstance(payload, dict) else {}

@@ -1,5 +1,6 @@
 """Resolved paper results only. No inferred wins from TP touches or excursions."""
 import json
+from .storage_codec import loads as stored_json_loads, dumps as stored_json_dumps
 from math import isfinite
 from .market_groups import group_for, LABELS
 
@@ -28,7 +29,7 @@ def statistics(db):
     for symbol,status,result,raw in db.execute(
             "SELECT symbol,status,net_r,review_json FROM v3_paper_trades ORDER BY COALESCE(closed_at,opened_at),id"):
         try:
-            review = json.loads(raw)
+            review = stored_json_loads(raw)
             version = review.get('strategy_id','legacy_v3')
             fill_model=review.get('entry_audit',{}).get('cost_evidence',{}).get('fill_model','LEGACY_REFERENCE_ASSUMED')
         except (ValueError,TypeError,AttributeError):
@@ -89,7 +90,7 @@ def strategy_report(db):
     rows=db.execute('SELECT at,payload FROM v3_market_group_scans ORDER BY id DESC LIMIT 1').fetchone()
     if rows:
         lines.append('SON KARARLAR UTC '+rows[0])
-        for symbol,row in json.loads(rows[1]).get('assets',{}).items():
+        for symbol,row in stored_json_loads(rows[1]).get('assets',{}).items():
             evidence=row.get('strategy_evidence',{})
             lines.append(f"{symbol}: {row.get('strategy_id','legacy_v3')} | {row.get('decision','yok')} / {row.get('final_decision','yok')} | kurulum={evidence.get('setup','yok')} | engel={','.join(row.get('blockers',()))}")
     lines.append('Ajanlar kurallara dayalidir; otomatik kod/parametre degisikligi yok. Esikler ileri demo hipotezleridir; basari olasiligi degildir.')
