@@ -113,29 +113,37 @@ def collect(now,path,*,feeds=None,transport=None):
     feeds=tuple(feeds or catalog())
     transport=transport or urlopen
     path=Path(path);path.parent.mkdir(parents=True,exist_ok=True)
-    with closing(sqlite3.connect(path)) as db,db:
-        db.execute("CREATE TABLE IF NOT EXISTS v3_specialty_feed_cache(feed_id TEXT PRIMARY KEY,payload TEXT NOT NULL)")
-        saved={}
-        for k,v in db.execute("SELECT feed_id,payload FROM v3_specialty_feed_cache"):
-            try:
-                data=json.loads(v)
-                if isinstance(data,dict) and isinstance(data.get("items",[]),list):saved[k]=data
-            except (ValueError,TypeError):pass
+    saved={}
+    try:
+        with closing(sqlite3.connect(path,timeout=5)) as db,db:
+            db.execute("CREATE TABLE IF NOT EXISTS v3_specialty_feed_cache(feed_id TEXT PRIMARY KEY,payload TEXT NOT NULL)")
+            for k,v in db.execute("SELECT feed_id,payload FROM v3_specialty_feed_cache"):
+                try:
+                    data=json.loads(v)
+                    if isinstance(data,dict) and isinstance(data.get("items",[]),list):saved[k]=data
+                except (ValueError,TypeError):pass
+    except sqlite3.Error as exc:
+        LOG.warning('V3_SPECIALTY_CACHE_UNAVAILABLE | stage=READ | error_type=%s',type(exc).__name__)
     with ThreadPoolExecutor(max_workers=4) as pool:
         states=list(pool.map(lambda f:_fetch(f,saved.get(f.key,{}),now,transport),feeds))
     items=[];health={};by_key={f.key:f for f in feeds}
-    with closing(sqlite3.connect(path)) as db,db:
-        for feed,state in zip(feeds,states):
-            db.execute("INSERT OR REPLACE INTO v3_specialty_feed_cache VALUES(?,?)",
-                       (feed.key,json.dumps(state,allow_nan=False)))
-            health[feed.key]={k:v for k,v in state.items() if k!="items"}
-            if not state["available"]:continue
-            for raw in state.get("items",[]):
-                try:
-                    article=_unpack(raw)
-                    if 0<=(now-article.published_at).total_seconds()<=86400:
-                        items.append(dict(feed_id=feed.key,article=article))
-                except (ValueError,TypeError,KeyError):continue
+    try:
+        with closing(sqlite3.connect(path,timeout=5)) as db,db:
+            db.execute("CREATE TABLE IF NOT EXISTS v3_specialty_feed_cache(feed_id TEXT PRIMARY KEY,payload TEXT NOT NULL)")
+            for feed,state in zip(feeds,states):
+                db.execute("INSERT OR REPLACE INTO v3_specialty_feed_cache VALUES(?,?)",
+                           (feed.key,json.dumps(state,allow_nan=False)))
+    except sqlite3.Error as exc:
+        LOG.warning('V3_SPECIALTY_CACHE_UNAVAILABLE | stage=WRITE | error_type=%s',type(exc).__name__)
+    for feed,state in zip(feeds,states):
+        health[feed.key]={k:v for k,v in state.items() if k!="items"}
+        if not state["available"]:continue
+        for raw in state.get("items",[]):
+            try:
+                article=_unpack(raw)
+                if 0<=(now-article.published_at).total_seconds()<=86400:
+                    items.append(dict(feed_id=feed.key,article=article))
+            except (ValueError,TypeError,KeyError):continue
     distinct={item["article"].canonical_url:item["article"] for item in items}
     LOG.info("V3_SPECIALTY_FEEDS | available=%s | total=%s | articles=%s",
              sum(bool(s["available"]) for s in states),len(feeds),len(distinct))

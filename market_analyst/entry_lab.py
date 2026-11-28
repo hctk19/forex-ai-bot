@@ -25,6 +25,15 @@ class ExperimentJournal(PaperJournal):
         self.last_trade_id=None
         super().__init__(lane_path(parent_path,policy),team_lab=False)
 
+    def record_review(self, review, now):
+        # Shared agent research belongs to the main journal. A lane only needs
+        # its decision ledger and durable admitted-trade evidence for comparison.
+        with closing(sqlite3.connect(self.path, timeout=15)) as db, db:
+            db.execute('INSERT INTO v3_paper_reviews(at,symbol,decision,blockers) VALUES (?,?,?,?)',
+                       (now.isoformat(), review['symbol'], review['decision'], ', '.join(review['blockers'])))
+            db.execute('DELETE FROM v3_paper_reviews WHERE id NOT IN '
+                       '(SELECT id FROM v3_paper_reviews ORDER BY id DESC LIMIT 500)')
+
     def open(self,candidate,review,now,*,queue_notification=False):
         self.last_trade_id=None
         experiment=candidate.strategy_evidence.get("entry_experiment",{})

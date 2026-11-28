@@ -12,7 +12,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from urllib.error import HTTPError
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pandas as pd
 import pytest
@@ -78,29 +78,34 @@ def test_multi_ticker_worker_limit_and_single_ticker_fallback(monkeypatch):
         assert provider._download_batch(tuple(f"T{item}" for item in range(10)), "1h", "90d") == "frame"
         assert provider._download("EURUSD=X", "1h", "90d") == "frame"
 
-    assert calls[0][1]["threads"] == 5
+    assert calls[0][1]["threads"] is False
     assert calls[0][1]["timeout"] == 7.0
     assert calls[1][1]["threads"] is False
     assert calls[1][1]["timeout"] == 7.0
 
 
-def test_mock_multi_ticker_concurrency_beats_serial_baseline(monkeypatch):
-    per_ticker = .01
-
+def test_sdk_downloads_are_serialized_across_callers(monkeypatch):
+    import concurrent.futures
+    import threading
+    active=maximum=0
+    lock=threading.Lock()
     def download(tickers, **kwargs):
-        count = len(tickers) if isinstance(tickers, list) else 1
-        workers = kwargs["threads"] if isinstance(kwargs["threads"], int) else 1
-        time.sleep(per_ticker * ((count + workers - 1) // workers))
-        return "frame"
-
-    monkeypatch.setitem(sys.modules, "yfinance", SimpleNamespace(download=download))
-    with TemporaryDirectory(dir=Path.cwd()) as directory, patch.dict("os.environ", {"YFINANCE_MAX_WORKERS": "5"}):
-        provider = YFinanceProvider(cache_path=Path(directory) / "yf.db")
-        started = time.monotonic()
-        provider._download_batch(tuple(f"T{item}" for item in range(10)), "1h", "90d")
-        optimized = time.monotonic() - started
-    serial_baseline = per_ticker * 10
-    assert optimized < serial_baseline * .5
+        nonlocal active,maximum
+        assert kwargs['threads'] is False
+        with lock:active+=1;maximum=max(maximum,active)
+        try:time.sleep(.02);return 'frame'
+        finally:
+            with lock:active-=1
+    configure=Mock()
+    monkeypatch.setitem(sys.modules,'yfinance',SimpleNamespace(download=download,set_tz_cache_location=configure))
+    with TemporaryDirectory(dir=Path.cwd()) as directory:
+        provider=YFinanceProvider(cache_path=Path(directory)/'yf.db')
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            result=list(pool.map(lambda _:provider._download_batch(('A','B'),'1h','90d'),range(4)))
+        assert result==['frame']*4
+    assert maximum==1
+    configure.assert_called_once()
+    assert 'forex-yfinance-' in configure.call_args.args[0]
 
 
 def test_reduced_periods_h4_reuse_and_ema200_warmup():

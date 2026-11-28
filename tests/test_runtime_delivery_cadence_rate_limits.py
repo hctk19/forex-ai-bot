@@ -232,7 +232,7 @@ def test_yahoo_safe_concurrency_defaults(monkeypatch):
     with TemporaryDirectory(dir=Path.cwd()) as directory:
         metrics = YFinanceProvider(cache_path=Path(directory) / "yf.db").scan_metrics()
     assert metrics["batch_size"] == 8
-    assert metrics["max_workers"] == 3
+    assert metrics["max_workers"] == 1
 
 
 def test_twelvedata_429_attempts_are_bounded_counted_and_stop_other_assets():
