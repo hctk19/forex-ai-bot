@@ -464,7 +464,8 @@ def test_web_research_reaches_reviewer_and_persists_sources_with_full_review():
     assert "web_research" in client.responses.create.call_args.kwargs["input"]
     assert row[0:2] == ("RESEARCHED", "SUPPORTS")
     assert "https://example.org/source-0" in row[2]
-    stored_payload = json.loads(row[3])
+    from market_analyst.storage_codec import loads as stored_json_loads
+    stored_payload = stored_json_loads(row[3])
     assert stored_payload["review"]["summary"] == "Güncel kaynaklar teknik planla çelişmiyor."
 
 

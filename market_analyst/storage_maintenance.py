@@ -3,6 +3,7 @@ from contextlib import closing
 from datetime import UTC, datetime, timedelta
 import json
 import gzip
+import lzma
 import logging
 import os
 from pathlib import Path
@@ -52,7 +53,9 @@ def _restore_backup(backup, path):
     with tempfile.TemporaryDirectory(prefix='forex-recovery-') as temporary:
         decoded = Path(temporary) / 'verified.db'
         # gzip verifies its CRC and length before the original is touched.
-        with gzip.open(backup, 'rb') as source, decoded.open('wb') as target:
+        with backup.open('rb') as header:
+            decoder = lzma.open if header.read(6) == b'\xfd7zXZ\x00' else gzip.open
+        with decoder(backup, 'rb') as source, decoded.open('wb') as target:
             shutil.copyfileobj(source, target)
         _verified_database(decoded)
         required = decoded.stat().st_size
@@ -116,6 +119,14 @@ def _replace_using_persistent_backup(path, compact):
             shutil.copyfileobj(source, target)
         if shutil.disk_usage(path.parent).free < compressed.stat().st_size + 1024 * 1024:
             _evict_regenerable_cache(path.parent)
+            if shutil.disk_usage(path.parent).free < compressed.stat().st_size + 1024 * 1024:
+                # A larger dictionary can exploit repeated historical candle
+                # evidence across rows when gzip's 32 KiB window cannot.
+                tighter=Path(temporary)/'backup.xz'
+                with compact.open('rb') as source, lzma.open(tighter,'wb',preset=3) as target:
+                    shutil.copyfileobj(source,target)
+                if tighter.stat().st_size < compressed.stat().st_size:
+                    compressed=tighter
             if shutil.disk_usage(path.parent).free < compressed.stat().st_size + 1024 * 1024:
                 LOG.warning('STORAGE_BACKUP_ROOM | file=%s | backup_bytes=%s | free_bytes=%s',
                             path.name, compressed.stat().st_size, shutil.disk_usage(path.parent).free)
@@ -189,7 +200,7 @@ def prune_database(path, now):
                 threshold = max(cutoff, boundary[0]) if boundary else cutoff
                 removed['analyses_wait_only'] = _delete(db, 'analyses', condition + ' AND created_at < ?', (threshold,))
         from .storage_codec import compact
-        for table, column in (('analyses', 'payload'), ('no_signal_scan_diagnostics', 'payload'),
+        for table, column in (('analyses', 'payload'), ('trade_ai_reviews', 'payload'), ('no_signal_scan_diagnostics', 'payload'),
                               ('v3_market_group_scans', 'payload'), ('v3_agent_team_sessions', 'review_json')):
             if table not in tables:
                 continue

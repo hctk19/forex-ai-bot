@@ -150,3 +150,28 @@ def test_failed_scan_is_not_logged_as_success(caplog):
     assert not any(m.startswith('SCAN_COMPLETE') for m in messages)
     assert any(m.startswith('SCAN_FAILED') for m in messages)
     assert not app._SCAN_SINGLE_FLIGHT.locked()
+
+
+def test_tight_backup_fallback_is_detected_and_restored_after_interruption(tmp_path):
+    import lzma
+    import gzip
+    import shutil
+    path=tmp_path/'main.db'
+    with closing(sqlite3.connect(path)) as db,db:
+        db.execute('CREATE TABLE history(payload BLOB)')
+        import random
+        block=random.Random(42).randbytes(100000)
+        db.executemany('INSERT INTO history VALUES(?)',[(block,)]*20)
+    original=path.read_bytes()
+    actual=shutil.disk_usage
+    def space(p):
+        return SimpleNamespace(free=1500000) if Path(p)==tmp_path else actual(p)
+    from market_analyst.storage_maintenance import _replace_using_persistent_backup
+    with patch('market_analyst.storage_maintenance.shutil.disk_usage',side_effect=space),patch('market_analyst.storage_maintenance._restore_backup',side_effect=OSError('interrupted')):
+        with pytest.raises(OSError):_replace_using_persistent_backup(path,path)
+    backup=path.with_name(path.name+RECOVERY_SUFFIX)
+    assert backup.read_bytes().startswith(b'\xfd7zXZ\x00')
+    assert lzma.decompress(backup.read_bytes())==original
+    recover_pending(tmp_path)
+    assert path.read_bytes()==original
+    assert not backup.exists()

@@ -301,7 +301,7 @@ class AnalysisMemory:
                     analysis.setup_quality.value, review.verdict.value, review.confidence,
                     review.summary, int(review.levels_plausible), int(review.risk_acceptable),
                     review.model, review.reviewed_at.isoformat(),
-                    json.dumps({"candidate": asdict(analysis), "review": asdict(review)}, default=str),
+                    stored_json_dumps({"candidate": asdict(analysis), "review": asdict(review)}, default=str),
                 ),
             )
             connection.execute(
