@@ -18,6 +18,10 @@ def _state(provider,symbol,now):
         if 0<=(now-received).total_seconds()<=120 and status!='UNKNOWN':
             return dict(status=status,checked_at=q['received_at'],source='IG_EXISTING_BATCH')
     except (KeyError,TypeError,ValueError):pass
+    cache=getattr(ig,'_scan_market_states',None)
+    old=cache.get(symbol) if isinstance(cache,dict) else None
+    if old and 0<=(now-datetime.fromisoformat(old['checked_at'])).total_seconds()<300:
+        return old
     if group_for(symbol)=='forex':
         # Reuse the existing batch; health reporting must not add 33 REST calls.
         q=getattr(getattr(ig,'_paper_quote_cache',None),'quotes',{}).get(symbol,{})

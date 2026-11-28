@@ -184,3 +184,39 @@ def test_invalid_time_only_clock_is_not_accepted(clock):
 @pytest.mark.parametrize("value",["14:05:09.123","2026-11-23 14:05:09","2026/11/23 14:05:09","2026-11-23T14:05:09.123"])
 def test_clock_with_date_or_fraction_preserves_provider_clock(value):
     assert clock_seconds(value)==14*3600+5*60+9
+
+
+def test_closed_broker_state_survives_quote_retry_failure_without_reusing_price():
+    from market_analyst.scan_health import enrich
+    clock=[0]
+    symbols=('EUR/USD','XAU/USD')
+    ig,c=provider(symbols,rows=[detail(f'FX.{i}',marketStatus='CLOSED') for i in range(2)],mono=clock)
+    c.refresh()
+    received=datetime.fromisoformat(c.quotes['EUR/USD']['received_at'])
+    ig._request.side_effect=IGRateLimited('local budget')
+    clock[0]=21
+    assert c.quote('EUR/USD') is None
+    parent=NS(ig=ig)
+    health=enrich({'assets':{s:{'health':{}} for s in symbols}},parent,received+timedelta(seconds=45))
+    assert health['data_coverage']['broker_closed']==2
+    assert health['data_coverage']['current_data']==0
+    assert health['data_coverage']['all_resolved']
+    ig._request.assert_called_with('GET','/markets',version='2',params={'epics':'FX.0,FX.1','filter':'SNAPSHOT_ONLY'})
+    # Expired observations must no longer certify a closed market.
+    assert enrich({'assets':{'EUR/USD':{'health':{}}}},parent,received+timedelta(seconds=301))['data_coverage']['unresolved_data']==1
+
+
+def test_quote_preparation_order_does_not_discard_existing_evidence():
+    from market_analyst.paper_quotes import prepare_quotes
+    from market_analyst.ig_provider import IGMarketDataProvider
+    class Broker(IGMarketDataProvider):
+        @property
+        def configured(self):return True
+        def __init__(self):pass
+    ig=Broker();parent=NS(ig=ig)
+    prepare_quotes(parent,('EUR/USD','XAU/USD'))
+    first=ig._paper_quote_cache
+    first.quotes={'EUR/USD':{'market_status':'CLOSED'}}
+    prepare_quotes(parent,('XAU/USD','EUR/USD'))
+    assert ig._paper_quote_cache is first
+    assert first.quotes['EUR/USD']['market_status']=='CLOSED'
