@@ -1,0 +1,15 @@
+# Authorized recovery capacity increase for the existing worker.
+# Blueprint auto-sync stays disabled; service code continues deploying main.
+services:
+  - type: worker
+    name: forex-ai-bot
+    runtime: python
+    region: frankfurt
+    repo: https://github.com/hctk19/forex-ai-bot
+    branch: main
+    buildCommand: pip install -r requirements.txt
+    startCommand: python main.py
+    disk:
+      name: disk
+      mountPath: /var/data
+      sizeGB: 2
