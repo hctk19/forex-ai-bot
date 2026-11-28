@@ -80,6 +80,16 @@ class PaperQuoteCache:
                     delay_source="IG_REST_SNAPSHOT_DELAY_TIME",
                     market_status=str(snap.get("marketStatus") or "UNKNOWN"),
                     received_at=datetime.now(UTC).isoformat())
+            # Market availability is independent of quote freshness. Preserve
+            # observed states through a later quote retry/backoff, with their
+            # original receipt time; never retain prices for execution.
+            states=getattr(self.ig,"_scan_market_states",None)
+            if not isinstance(states,dict):
+                states={};self.ig._scan_market_states=states
+            for symbol,q in self.quotes.items():
+                if q["market_status"] != "UNKNOWN":
+                    states[symbol]=dict(status=q["market_status"],checked_at=q["received_at"],
+                                        source="IG_EXISTING_BATCH",epic=q["epic"])
             nas=self.quotes.get("NAS100")
             if nas is not None:
                 LOG.info("V3_NAS100_QUOTE | epic=%s | bid=%s | ask=%s | open=%s | delay=%s | scaling_factor=%s",
@@ -180,6 +190,6 @@ def prepare_quotes(provider,symbols):
         return
     cache = getattr(ig,"_paper_quote_cache",None)
     symbols = tuple(dict.fromkeys(symbols))[:50]
-    if not isinstance(cache,PaperQuoteCache) or cache.symbols != symbols:
+    if not isinstance(cache,PaperQuoteCache) or set(cache.symbols) != set(symbols):
         ig._paper_quote_cache = PaperQuoteCache(ig,symbols)
 
