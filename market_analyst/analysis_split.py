@@ -116,6 +116,9 @@ class QuotaAnalysisSplit:
         symbols=symbols[offset:]+symbols[:offset]
         before=getattr(self.parent,"_forex_repairs_this_scan",0);ready=[]
         for symbol in symbols:
+            status=getattr(getattr(self.parent.ig,"_paper_quote_cache",None),"quotes",{}).get(symbol,{})
+            if status.get("market_status") in {"CLOSED","EDITS_ONLY","ON_AUCTION","ON_AUCTION_NO_EDITS"}:
+                continue
             native=cached(symbol,Timeframe.H1,260,allow_stale=True)
             if not native or recent_valid(native,3600,self.clock()):continue
             _,ok=repair(self.parent,symbol,Timeframe.H1,tuple(native),260,now=self.clock())
@@ -136,10 +139,18 @@ class QuotaAnalysisSplit:
             slots_left=math.ceil((86400-(now.hour*3600+now.minute*60+now.second))/300)
             count=min(count,max(0,(min(budget.operational_remaining,budget.remaining_today)-4)//max(1,slots_left)))
         self.planned=tuple(s for s in CANDIDATES if s in policies)[:count]
-        from .paper_quotes import prepare_quotes
+        from .paper_quotes import prepare_quotes, PaperQuoteCache
         prepare_quotes(self.parent,tuple(policies))
+        # Status must be sampled even when every strategy waits (e.g. weekends).
+        # One batch replaces per-symbol status requests and respects retry TTL.
+        quotes=getattr(self.parent.ig,"_paper_quote_cache",None)
+        if isinstance(quotes,PaperQuoteCache) and quotes.symbols:
+            quotes.quote(quotes.symbols[0])
         for symbol in self.planned:
             try:
+                status=getattr(quotes,"quotes",{}).get(symbol,{})
+                if status.get("market_status") in {"CLOSED","EDITS_ONLY","ON_AUCTION","ON_AUCTION_NO_EDITS"}:
+                    raise MarketDataUnavailable("IG_MARKET_CLOSED")
                 rows=self.td_series(symbol,now)
                 # Validate against an independently observed IG execution quote.
                 from .paper_costs import capture_quote
@@ -160,7 +171,7 @@ class QuotaAnalysisSplit:
             except Exception as exc:
                 # Only fixed safe reason codes are emitted; no HTTP exception text.
                 code=str(exc) if isinstance(exc,MarketDataUnavailable) and str(exc) in {
-                    "IG_QUOTE_UNVERIFIED","TD_IG_PRICE_ALIGNMENT_FAILED","TD_SPLIT_HISTORY_INSUFFICIENT",
+                    "IG_QUOTE_UNVERIFIED","IG_MARKET_CLOSED","TD_IG_PRICE_ALIGNMENT_FAILED","TD_SPLIT_HISTORY_INSUFFICIENT",
                     "TD_SPLIT_HISTORY_STALE_OR_GAPPED","TD_SPLIT_REFRESH_BUDGET_WAIT"} else type(exc).__name__
                 self.reasons[symbol]=dict(status="YAHOO_FALLBACK",reason=code)
         ig_symbols={s for s in policies if self.uses_ig(s)}
