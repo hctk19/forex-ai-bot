@@ -189,7 +189,7 @@ def prune_database(path, now):
                 threshold = max(cutoff, boundary[0]) if boundary else cutoff
                 removed['analyses_wait_only'] = _delete(db, 'analyses', condition + ' AND created_at < ?', (threshold,))
         from .storage_codec import compact
-        for table, column in (('analyses', 'payload'), ('no_signal_scan_diagnostics', 'payload'),
+        for table, column in (('analyses', 'payload'), ('trade_ai_reviews', 'payload'), ('no_signal_scan_diagnostics', 'payload'),
                               ('v3_market_group_scans', 'payload'), ('v3_agent_team_sessions', 'review_json')):
             if table not in tables:
                 continue

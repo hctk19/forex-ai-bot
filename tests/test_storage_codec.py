@@ -67,3 +67,21 @@ def test_compressed_scan_and_team_evidence_remain_readable_in_telegram(tmp_path)
         {'sender':'execution','recipient':'strategy','issue':'COST_NOT_VERIFIED','action':{'sample':12}}]}]}}
     text='\n'.join(team_report({'at':now.isoformat(),'symbol':'XAU/USD','review_json':codec.dumps(review)}))
     assert 'COST_NOT_VERIFIED' in text and '12' in text
+
+
+def test_large_historical_ai_reviews_are_preserved_losslessly(tmp_path):
+    path=tmp_path/'market_analyst.db'
+    now=datetime.now(UTC)
+    review={'candidate':{'asset':'EUR/USD','decision':'BUY','candles':['full evidence'*200]*300},
+            'review':{'verdict':'APPROVE','confidence':72}}
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute('CREATE TABLE trade_ai_reviews(id TEXT PRIMARY KEY, analysis_id TEXT, payload TEXT)')
+        db.executemany('INSERT INTO trade_ai_reviews VALUES(?,?,?)',
+                       [(str(i),'protected-analysis',json.dumps(review)) for i in range(20)])
+    before=path.stat().st_size
+    prune_database(path,now)
+    assert compact_database(path)>before*.8
+    with closing(sqlite3.connect(path)) as db:
+        rows=db.execute('SELECT analysis_id,payload FROM trade_ai_reviews').fetchall()
+        assert len(rows)==20
+        assert all(link=='protected-analysis' and codec.loads(raw)==review for link,raw in rows)
