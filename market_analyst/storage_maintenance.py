@@ -117,6 +117,8 @@ def _replace_using_persistent_backup(path, compact):
         if shutil.disk_usage(path.parent).free < compressed.stat().st_size + 1024 * 1024:
             _evict_regenerable_cache(path.parent)
             if shutil.disk_usage(path.parent).free < compressed.stat().st_size + 1024 * 1024:
+                LOG.warning('STORAGE_BACKUP_ROOM | file=%s | backup_bytes=%s | free_bytes=%s',
+                            path.name, compressed.stat().st_size, shutil.disk_usage(path.parent).free)
                 return False
         pending = backup.with_name(backup.name + '.pending')
         try:
@@ -236,6 +238,11 @@ def _evict_regenerable_cache(root):
 def compact_database(path):
     """Startup-only verified copy/atomic replacement; keep source until complete."""
     with closing(_connect(path)) as db:
+        try:
+            layout=db.execute('SELECT name,SUM(pgsize) FROM dbstat GROUP BY name ORDER BY SUM(pgsize) DESC LIMIT 12').fetchall()
+            LOG.info('STORAGE_TABLE_LAYOUT | file=%s | table_bytes=%s',path.name,json.dumps(layout))
+        except sqlite3.Error:
+            pass
         page_size = db.execute('PRAGMA page_size').fetchone()[0]
         pages = db.execute('PRAGMA page_count').fetchone()[0]
         free_pages = db.execute('PRAGMA freelist_count').fetchone()[0]
