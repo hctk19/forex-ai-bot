@@ -8,6 +8,8 @@ import math
 import os
 import sqlite3
 import time
+import tempfile
+import threading
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -20,6 +22,18 @@ from .models import Candle, Timeframe
 
 
 LOG = logging.getLogger("market_analyst.yfinance")
+_SDK_LOCK = threading.RLock()
+_SDK_CACHE_MODULE = None
+
+
+def _configure_sdk_cache(yf):
+    global _SDK_CACHE_MODULE
+    if _SDK_CACHE_MODULE is yf:
+        return
+    configure = getattr(yf, 'set_tz_cache_location', None)
+    if callable(configure):
+        configure(tempfile.mkdtemp(prefix='forex-yfinance-'))
+    _SDK_CACHE_MODULE = yf
 
 
 @dataclass(frozen=True)
@@ -271,7 +285,7 @@ class YFinanceProvider:
         """Refresh due Yahoo symbols in bounded multi-ticker downloads before analysis."""
         started = time.monotonic()
         batch_size = max(1, int(os.getenv("YFINANCE_BATCH_SIZE", "8")))
-        max_workers = max(1, int(os.getenv("YFINANCE_MAX_WORKERS", "3")))
+        max_workers = 1
         self._metrics["batch_size"] = batch_size
         self._metrics["max_workers"] = max_workers
         # Spend bounded download units on entry data before optional context.
@@ -640,22 +654,25 @@ class YFinanceProvider:
         if callable(guard):guard(1)
         import yfinance as yf
         timeout = max(1.0, float(os.getenv("YFINANCE_HTTP_TIMEOUT_SEC", "20")))
-        return yf.download(
-            ticker, interval=interval, period=period, progress=False,
-            auto_adjust=False, threads=False, timeout=timeout,
-        )
+        with _SDK_LOCK:
+            _configure_sdk_cache(yf)
+            return yf.download(
+                ticker, interval=interval, period=period, progress=False,
+                auto_adjust=False, threads=False, timeout=timeout,
+            )
 
     def _download_batch(self, tickers: Sequence[str], interval: str, period: str):
         guard=getattr(self,"_split_request_guard",None)
         if callable(guard):guard(len(tickers))
         import yfinance as yf
-        workers = min(len(tickers), max(1, int(os.getenv("YFINANCE_MAX_WORKERS", "3"))))
         timeout = max(1.0, float(os.getenv("YFINANCE_HTTP_TIMEOUT_SEC", "20")))
-        frame = yf.download(
-            list(tickers), interval=interval, period=period, progress=False,
-            auto_adjust=False, threads=workers, group_by="column", timeout=timeout,
-        )
-        self._last_batch_failures = _yfinance_transient_failures(tickers)
+        with _SDK_LOCK:
+            _configure_sdk_cache(yf)
+            frame = yf.download(
+                list(tickers), interval=interval, period=period, progress=False,
+                auto_adjust=False, threads=False, group_by="column", timeout=timeout,
+            )
+            self._last_batch_failures = _yfinance_transient_failures(tickers)
         return frame
 
     def _normalize_frame(
@@ -1003,7 +1020,7 @@ def _empty_metrics() -> dict[str, int | float]:
     return {
         "cache_hits": 0, "cache_misses": 0, "downloads": 0, "batches": 0,
         "batch_size": max(1, int(os.getenv("YFINANCE_BATCH_SIZE", "8"))),
-        "max_workers": max(1, int(os.getenv("YFINANCE_MAX_WORKERS", "3"))),
+        "max_workers": 1,
         "max_batch_tickers": 0,
         "raw_rows": 0, "market_missing_removed": 0, "invalid_dropped": 0,
         "repaired": 0, "cleaned_valid_rows": 0, "rows_cached": 0, "max_rows_cached": 0,

@@ -7,7 +7,7 @@ if __name__ == "__main__":
     import os
     previous_mode=os.environ.get("V3_INSTRUMENT_STRATEGIES_ENABLED")
     split_defaults={"ANALYSIS_PROVIDER_SPLIT_ENABLED":"true",
-                    "YFINANCE_MAX_WORKERS":"2","YFINANCE_BATCH_SIZE":"6",
+                    "YFINANCE_MAX_WORKERS":"1","YFINANCE_BATCH_SIZE":"6",
                     "YF_RATE_LIMIT_CIRCUIT_SECONDS":"900"}
     previous_split={key:os.environ.get(key) for key in split_defaults}
     for key,value in split_defaults.items():os.environ.setdefault(key,value)

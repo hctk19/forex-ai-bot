@@ -7,6 +7,7 @@ import itertools
 import logging
 import os
 import shutil
+import sqlite3
 import threading
 import time
 import uuid
@@ -106,6 +107,8 @@ def main() -> None:
 def _main_impl() -> None:
     _configure_logging()
     _configure_default_state_dir()
+    from .storage_maintenance import maintain_storage
+    maintain_storage(_state_database_path().parent, startup=True)
     _log_runtime_instance()
     interval = int(os.getenv("SCAN_INTERVAL_SEC", "300"))
     once = os.getenv("RUN_ONCE", "false").lower() == "true"
@@ -124,7 +127,16 @@ def _main_impl() -> None:
     try:
         while True:
             cycle_started = time.monotonic()
-            scan_once(provider=provider)
+            maintain_storage(_state_database_path().parent)
+            try:
+                scan_once(provider=provider)
+            except sqlite3.OperationalError as exc:
+                if not any(word in str(exc).lower() for word in ('disk is full', 'database is locked', 'database table is locked')):
+                    raise
+                LOG.error('SCAN_STORAGE_UNAVAILABLE | error_type=%s | action=RECOVER_AND_RETRY | trade_admission=BLOCKED', type(exc).__name__)
+                maintain_storage(_state_database_path().parent, force=True)
+                if once:
+                    raise
             elapsed = time.monotonic() - cycle_started
             if once:
                 return
@@ -266,18 +278,21 @@ def scan_once(
         )
         return _empty_scan_counts()
     started = time.monotonic()
+    completed = False
     LOG.info("SCAN_START | instance_id=%s | scan_id=%s", _RUNTIME_INSTANCE_ID, scan_id)
     try:
-        return _scan_once_impl(
+        result = _scan_once_impl(
             provider=provider, articles=articles, calendar=calendar,
             observations=observations, semantic_interpreter=semantic_interpreter,
             semantic_cache_path=semantic_cache_path, trade_reviewer=trade_reviewer,
             web_researcher=web_researcher, _instance_id=_RUNTIME_INSTANCE_ID,
             _scan_id=scan_id,
         )
+        completed = True
+        return result
     finally:
         LOG.info(
-            "SCAN_COMPLETE | instance_id=%s | scan_id=%s | duration_seconds=%.2f",
+            ("SCAN_COMPLETE" if completed else "SCAN_FAILED") + " | instance_id=%s | scan_id=%s | duration_seconds=%.2f",
             _RUNTIME_INSTANCE_ID, scan_id, time.monotonic() - started,
         )
         _SCAN_SINGLE_FLIGHT.release()
