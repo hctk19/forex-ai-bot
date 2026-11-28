@@ -1,5 +1,6 @@
 """Bounded evidence reports. Formatting never changes strategy or journal state."""
 import json
+from .storage_codec import loads as stored_json_loads, dumps as stored_json_dumps
 import re
 
 def blocker_summary(value):
@@ -11,7 +12,7 @@ def blocker_summary(value):
 def team_report(session):
     if not session:
         return ['Kayitli ajan gorusmesi yok. Son veto bir gorusme yapildigini kanitlamaz.']
-    review=json.loads(session['review_json'])
+    review=stored_json_loads(session['review_json'])
     lines=[f"GORUSME UTC {session['at']} | {session['symbol']} | karar={review.get('decision','bilinmiyor')}"]
     for round_ in review.get('collaboration',{}).get('rounds',()):
         for message in round_.get('messages',())[:16]:
@@ -46,7 +47,7 @@ def nonfx_veto_report(rows):
     from .market_groups import group_for
     seen=set();lines=['SON FOREX DISI YONLU ADAY KANITLARI']
     for scan in rows:
-        for symbol,row in json.loads(scan['payload']).get('assets',{}).items():
+        for symbol,row in stored_json_loads(scan['payload']).get('assets',{}).items():
             if (group_for(symbol) not in {'metals','energy','indices'} or symbol in seen
                     or row.get('decision') not in {'BUY','SELL'}):
                 continue
@@ -68,7 +69,7 @@ def loss_report(db):
     rows=db.execute("SELECT id,symbol,side,opened_at,closed_at,entry,original_stop,tp1,tp2,net_r,review_json,costs_verified FROM v3_paper_trades WHERE status='CLOSED' AND net_r<0 ORDER BY id DESC LIMIT 6").fetchall()
     lines=['SON 6 KAYIP - GIRIS KANITLARI (NEDEN ANALIZI ICIN; NEDENSELLIK KANITI DEGIL)']
     for row in rows:
-        review=json.loads(row['review_json']);audit=review.get('entry_audit',{})
+        review=stored_json_loads(row['review_json']);audit=review.get('entry_audit',{})
         lines.append(f"#{row['id']} {row['symbol']} {row['side']} | {row['net_r']:.3f}R | acilis UTC {row['opened_at']}")
         lines.append(f"Giris={row['entry']} ilk_SL={row['original_stop']} TP1={row['tp1']} TP2={row['tp2']}")
         if audit:
@@ -108,10 +109,10 @@ def candidate_report(rows):
     lines=[f"ADAYLAR | {len(profiles)} ENSTRUMAN | son tarama + 72 saatlik gozlem"]
     if not rows:
         return lines+["Tarama kaydi yok; adaylar ve veri durumu dogrulanamiyor."]
-    latest=json.loads(rows[0]['payload']).get('assets',{})
+    latest=stored_json_loads(rows[0]['payload']).get('assets',{})
     history={}
     for scan in rows:
-        for symbol,row in json.loads(scan['payload']).get('assets',{}).items():
+        for symbol,row in stored_json_loads(scan['payload']).get('assets',{}).items():
             if symbol not in history and row.get('decision') in {'BUY','SELL'}:
                 history[symbol]=(scan['at'],row)
     for profile in profiles:

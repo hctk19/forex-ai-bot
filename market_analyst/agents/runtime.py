@@ -3,6 +3,7 @@ from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, ROUND_DOWN
 import json
+from ..storage_codec import loads as stored_json_loads, dumps as stored_json_dumps
 import logging
 from math import isfinite
 import os
@@ -460,7 +461,7 @@ class PaperJournal:
             db.execute('DELETE FROM v3_paper_reviews WHERE id NOT IN (SELECT id FROM v3_paper_reviews ORDER BY id DESC LIMIT 500)')
             if self.team_lab and review.get('collaboration'):
                 db.execute('INSERT INTO v3_agent_team_sessions(at,symbol,review_json) VALUES (?,?,?)',
-                           (now.isoformat(), review['symbol'], json.dumps(review, allow_nan=False)))
+                           (now.isoformat(), review['symbol'], stored_json_dumps(review, allow_nan=False)))
                 db.execute('DELETE FROM v3_agent_team_sessions WHERE id NOT IN (SELECT id FROM v3_agent_team_sessions ORDER BY id DESC LIMIT 1000)')
 
     def record_group_scan(self, profiles, pending, unavailable, now, *, provider=None):
@@ -478,7 +479,7 @@ class PaperJournal:
                         blockers=['BROKER_CLOSED'] if row.get('data_state')=='BROKER_CLOSED' else row['blockers'],
                         findings=[],strategy_evidence=dict(health=row['health'],broker_state=row.get('broker_state',{}))),now)
             db.execute('INSERT INTO v3_market_group_scans(at,payload) VALUES (?,?)',
-                       (now.isoformat(),json.dumps(report,allow_nan=False)))
+                       (now.isoformat(),stored_json_dumps(report,allow_nan=False)))
             db.execute('DELETE FROM v3_market_group_scans WHERE at<?',
                        ((now-timedelta(days=5)).isoformat(),))
         for group, summary in report['groups'].items():
@@ -595,7 +596,7 @@ class PaperJournal:
         lines.append('\nAJAN KARAR VE GELISTIRME DEFTERI')
         lines.append('Kurallara dayali mesajlar; bagimsiz LLM sohbeti veya otomatik kod degisikligi yok.')
         for session in reversed(sessions):
-            review = json.loads(session['review_json'])
+            review = stored_json_loads(session['review_json'])
             lines.append(f"{session['at']} | {clean(session['symbol'])} | {clean(review.get('decision'))}")
             for round_ in review.get('collaboration', {}).get('rounds', ()):
                 for message in round_.get('messages', ()):

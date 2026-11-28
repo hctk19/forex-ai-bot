@@ -2,6 +2,7 @@
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 import json
+from .storage_codec import loads as stored_json_loads
 import logging
 import os
 from pathlib import Path
@@ -50,7 +51,7 @@ def status_text(path, command, *, now=None):
                 freshness=f"Son tarama (UTC): {scan['at']} | yas: {int(age)} sn"
                 if age>900 or age<0:
                     freshness+=' | DIKKAT: GUNCELLIGI DOGRULANMADI'
-                payload=json.loads(scan['payload'])
+                payload=stored_json_loads(scan['payload'])
             lines=[header,freshness]
             if command in {'/ajantoplanti','/arastirma'}:
                 from .agent_research import report
@@ -159,7 +160,7 @@ def market_diagnostics(rows, latest):
     profiles=[p for p in list_asset_profiles() if group_for(p.symbol) in {'metals','energy','indices'}]
     counters={p.symbol:dict(scans=0,directional=0,opened=0,m5_bad=0,blockers=Counter()) for p in profiles}
     for scan in rows:
-        payload=json.loads(scan['payload'])
+        payload=stored_json_loads(scan['payload'])
         for symbol,record in payload.get('assets',{}).items():
             if symbol not in counters: continue
             item=counters[symbol]

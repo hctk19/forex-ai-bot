@@ -115,7 +115,9 @@ def _replace_using_persistent_backup(path, compact):
         with compact.open('rb') as source, gzip.open(compressed, 'wb', compresslevel=6) as target:
             shutil.copyfileobj(source, target)
         if shutil.disk_usage(path.parent).free < compressed.stat().st_size + 1024 * 1024:
-            return False
+            _evict_regenerable_cache(path.parent)
+            if shutil.disk_usage(path.parent).free < compressed.stat().st_size + 1024 * 1024:
+                return False
         pending = backup.with_name(backup.name + '.pending')
         try:
             fd = os.open(pending, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -184,6 +186,35 @@ def prune_database(path, now):
                                       'ORDER BY created_at DESC LIMIT 1 OFFSET 2000').fetchone()
                 threshold = max(cutoff, boundary[0]) if boundary else cutoff
                 removed['analyses_wait_only'] = _delete(db, 'analyses', condition + ' AND created_at < ?', (threshold,))
+        from .storage_codec import compact
+        for table, column in (('analyses', 'payload'), ('no_signal_scan_diagnostics', 'payload'),
+                              ('v3_market_group_scans', 'payload'), ('v3_agent_team_sessions', 'review_json')):
+            if table not in tables:
+                continue
+            columns = {r[1] for r in db.execute(f'PRAGMA table_info("{table}")')}
+            if column not in columns:
+                continue
+            ids = [r[0] for r in db.execute(f'SELECT rowid FROM "{table}" WHERE length("{column}")>=4096 '
+                                           f'AND length("{column}")<=? AND instr("{column}",?)=0',
+                                           (64*MIB, '"$storage"'))]
+            saved = compressed = 0
+            for row_id in ids:
+                raw = db.execute(f'SELECT "{column}" FROM "{table}" WHERE rowid=?', (row_id,)).fetchone()[0]
+                try:
+                    packed = compact(raw)
+                except (ValueError, TypeError):
+                    continue
+                if packed == raw:
+                    continue
+                db.execute(f'UPDATE "{table}" SET "{column}"=? WHERE rowid=?', (packed, row_id))
+                compressed += 1
+                saved += len(raw.encode('utf-8'))-len(packed.encode('utf-8'))
+                if compressed % 25 == 0:
+                    db.commit()
+            db.commit()
+            if compressed:
+                LOG.info('STORAGE_JSON_COMPACT | file=%s | table=%s | rows=%s | saved_json_bytes=%s | lossless=true',
+                         path.name, table, compressed, saved)
     return removed
 
 def _evict_regenerable_cache(root):
@@ -208,8 +239,10 @@ def compact_database(path):
         page_size = db.execute('PRAGMA page_size').fetchone()[0]
         pages = db.execute('PRAGMA page_count').fetchone()[0]
         free_pages = db.execute('PRAGMA freelist_count').fetchone()[0]
+        LOG.info('STORAGE_DB_LAYOUT | file=%s | allocated_bytes=%s | free_page_bytes=%s | active_page_bytes=%s',
+                 path.name, pages*page_size, free_pages*page_size, (pages-free_pages)*page_size)
         threshold = 256 * 1024 if shutil.disk_usage(path.parent).free < 64 * MIB else 4 * MIB
-        if free_pages * page_size < threshold or free_pages < pages * .10:
+        if free_pages * page_size < threshold or (shutil.disk_usage(path.parent).free >= 64*MIB and free_pages < pages * .10):
             return 0
         # A WAL checkpoint must finish before replacing a SQLite database.
         checkpoint = db.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone()
