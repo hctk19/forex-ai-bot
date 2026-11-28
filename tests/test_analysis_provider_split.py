@@ -246,6 +246,31 @@ class YahooBudgetPriority(unittest.TestCase):
             self.assertEqual(actual,expected)
 
 class IGAnalysisRouting(unittest.TestCase):
+    def test_closed_market_status_is_sampled_without_an_actionable_candidate(self):
+        from market_analyst.ig_provider import IGMarketDataProvider
+        from market_analyst.scan_health import enrich
+        class Broker(IGMarketDataProvider):
+            @property
+            def configured(self):return True
+            def __init__(self):
+                self._markets={s:NS(ig_epic=s) for s in ('EUR/USD','GBP/USD')}
+                self.environment='demo'
+                self._request=Mock(return_value=dict(marketDetails=[
+                    dict(instrument=dict(epic=s),snapshot=dict(marketStatus='CLOSED',
+                        updateTimestampUTC=int(NOW.timestamp()*1000),delayTime=0,bid=1.1,offer=1.1001))
+                    for s in self._markets]))
+        with tempfile.TemporaryDirectory() as tmp:
+            lab,parent=setup(tmp);parent.ig=Broker()
+            with patch('market_analyst.paper_costs.capture_quote',side_effect=AssertionError('No entry review on a closed market')):
+                result=lab.prepare({'EUR/USD':{},'GBP/USD':{}})
+            parent.ig._request.assert_called_once()
+            parent.twelve_data.get_completed_candles.assert_not_called()
+            self.assertTrue(all(c['reason']=='IG_MARKET_CLOSED' for c in result['allocation_checks'].values()))
+            health=enrich(dict(assets={s:dict(health={}) for s in ('EUR/USD','GBP/USD')}),parent,datetime.now(UTC))
+            self.assertEqual(health['data_coverage']['broker_closed'],2)
+            self.assertEqual(health['data_coverage']['current_data'],0)
+            self.assertTrue(health['data_coverage']['all_resolved'])
+
     def test_configured_ig_routes_all_15_non_fx_without_td_credits(self):
         with tempfile.TemporaryDirectory() as tmp:
             lab,parent=setup(tmp);parent.ig.configured=True

@@ -2,6 +2,7 @@
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 import json
+import gzip
 import logging
 import os
 from pathlib import Path
@@ -29,6 +30,108 @@ LANE_DUPLICATES = ('v3_market_group_scans', 'v3_agent_team_sessions',
                    'v3_research_observations', 'v3_research_meetings',
                    'v3_agent_research_notes', 'v3_family_diagnostics')
 _last_run = {}
+RECOVERY_SUFFIX = '.storage-recovery.gz'
+
+
+def _sync_directory(path):
+    descriptor = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def _verified_database(path):
+    with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True)) as db:
+        if db.execute('PRAGMA quick_check').fetchone()[0] != 'ok':
+            raise sqlite3.DatabaseError('Storage recovery integrity check failed')
+
+
+def _restore_backup(backup, path):
+    """Keep a verified persistent recovery copy throughout replacement and retry."""
+    with tempfile.TemporaryDirectory(prefix='forex-recovery-') as temporary:
+        decoded = Path(temporary) / 'verified.db'
+        # gzip verifies its CRC and length before the original is touched.
+        with gzip.open(backup, 'rb') as source, decoded.open('wb') as target:
+            shutil.copyfileobj(source, target)
+        _verified_database(decoded)
+        required = decoded.stat().st_size
+        destination = path.with_name(path.name + '.storage-next')
+        if destination.is_symlink():
+            raise OSError('Refusing symlink storage recovery output')
+        if destination.exists():
+            # A killed restore may leave only a partial output. The sealed,
+            # verified recovery backup remains authoritative.
+            destination.unlink()
+        reclaimable = path.stat().st_size if path.exists() else 0
+        if shutil.disk_usage(path.parent).free + reclaimable < required + 1024 * 1024:
+            raise OSError('Insufficient room to restore verified storage backup')
+        # This is only entered at startup, before any provider/status connection.
+        # A sealed backup on the SAME persistent volume is already authoritative.
+        if path.exists():
+            path.unlink()
+        for suffix in ('-wal', '-shm'):
+            sidecar = Path(str(path) + suffix)
+            if sidecar.exists():
+                sidecar.unlink()
+        try:
+            with decoded.open('rb') as source, destination.open('wb') as target:
+                shutil.copyfileobj(source, target)
+                target.flush()
+                os.fsync(target.fileno())
+            _verified_database(destination)
+            os.replace(destination, path)
+            _sync_directory(path.parent)
+            backup.unlink()
+            _sync_directory(path.parent)
+            LOG.info('STORAGE_RECOVERY_RESTORED | file=%s | bytes=%s | protected_history=true', path.name, required)
+        finally:
+            if destination.exists():
+                destination.unlink()
+
+
+def recover_pending(root):
+    for pending in root.glob('*' + RECOVERY_SUFFIX + '.pending'):
+        source = pending.with_name(pending.name[:-len(RECOVERY_SUFFIX + '.pending')])
+        sealed = pending.with_name(pending.name[:-len('.pending')])
+        if not pending.is_symlink() and (source.is_file() or sealed.is_file()):
+            pending.unlink()
+    for backup in sorted(root.glob('*' + RECOVERY_SUFFIX)):
+        if backup.is_symlink():
+            raise OSError('Refusing symlink storage recovery')
+        path = backup.with_name(backup.name[:-len(RECOVERY_SUFFIX)])
+        if path.suffix not in {'.db', '.sqlite3'} or path.is_symlink():
+            raise OSError('Invalid storage recovery target')
+        _restore_backup(backup, path)
+
+
+def _replace_using_persistent_backup(path, compact):
+    """A compressed durable copy lets a full volume recover without extra capacity."""
+    backup = path.with_name(path.name + RECOVERY_SUFFIX)
+    if backup.exists():
+        raise OSError('Pending storage recovery must finish first')
+    with tempfile.TemporaryDirectory(prefix='forex-compress-') as temporary:
+        compressed = Path(temporary) / 'backup.gz'
+        with compact.open('rb') as source, gzip.open(compressed, 'wb', compresslevel=6) as target:
+            shutil.copyfileobj(source, target)
+        if shutil.disk_usage(path.parent).free < compressed.stat().st_size + 1024 * 1024:
+            return False
+        pending = backup.with_name(backup.name + '.pending')
+        try:
+            fd = os.open(pending, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with compressed.open('rb') as source, os.fdopen(fd, 'wb') as target:
+                shutil.copyfileobj(source, target)
+                target.flush()
+                os.fsync(target.fileno())
+            os.replace(pending, backup)
+            _sync_directory(path.parent)
+        finally:
+            if pending.exists():
+                pending.unlink()
+    LOG.info('STORAGE_RECOVERY_BACKUP | file=%s | compact_bytes=%s | backup_bytes=%s',
+             path.name, compact.stat().st_size, backup.stat().st_size)
+    _restore_backup(backup, path)
+    return True
 
 def _connect(path):
     db = sqlite3.connect(path, timeout=5)
@@ -105,7 +208,8 @@ def compact_database(path):
         page_size = db.execute('PRAGMA page_size').fetchone()[0]
         pages = db.execute('PRAGMA page_count').fetchone()[0]
         free_pages = db.execute('PRAGMA freelist_count').fetchone()[0]
-        if free_pages * page_size < 4 * MIB or free_pages < pages * .10:
+        threshold = 256 * 1024 if shutil.disk_usage(path.parent).free < 64 * MIB else 4 * MIB
+        if free_pages * page_size < threshold or free_pages < pages * .10:
             return 0
         # A WAL checkpoint must finish before replacing a SQLite database.
         checkpoint = db.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone()
@@ -122,6 +226,10 @@ def compact_database(path):
                     raise sqlite3.DatabaseError('Compacted database integrity check failed')
             size = compact.stat().st_size
             if shutil.disk_usage(path.parent).free < size + 8 * MIB:
+                before = path.stat().st_size
+                db.close()
+                if _replace_using_persistent_backup(path, compact):
+                    return max(0, before - path.stat().st_size)
                 return 0
             destination = path.with_name(path.name + '.storage-next')
             try:
@@ -132,11 +240,7 @@ def compact_database(path):
                 before = path.stat().st_size
                 db.close()
                 os.replace(destination, path)
-                directory_fd = os.open(path.parent, os.O_RDONLY)
-                try:
-                    os.fsync(directory_fd)
-                finally:
-                    os.close(directory_fd)
+                _sync_directory(path.parent)
                 for suffix in ('-wal', '-shm'):
                     sidecar = Path(str(path) + suffix)
                     if sidecar.exists():
@@ -149,6 +253,10 @@ def compact_database(path):
 def maintain_storage(state_dir, *, startup=False, now=None, force=False):
     root = Path(state_dir).resolve()
     root.mkdir(parents=True, exist_ok=True)
+    if startup:
+        # Failure intentionally blocks startup: never admit new writes while
+        # a sealed recovery backup still needs restoration.
+        recover_pending(root)
     now = now or datetime.now(UTC)
     stamp = now.timestamp()
     if not startup and not force and stamp - _last_run.get(str(root), 0) < 1800:
@@ -169,6 +277,8 @@ def maintain_storage(state_dir, *, startup=False, now=None, force=False):
             LOG.info('STORAGE_MAINTENANCE | file=%s | removed=%s | reclaimed_bytes=%s',
                      path.name, json.dumps(removed), reclaimed)
         except (sqlite3.Error, OSError) as exc:
+            if path.with_name(path.name + RECOVERY_SUFFIX).exists():
+                raise
             LOG.error('STORAGE_MAINTENANCE_FAILED | file=%s | error_type=%s | code=%s',
                       path.name, type(exc).__name__, getattr(exc, 'sqlite_errorname', getattr(exc, 'errno', 'UNKNOWN')))
     LOG.info('STORAGE_HEALTH | free_bytes=%s | protected_trade_history=true', shutil.disk_usage(root).free)

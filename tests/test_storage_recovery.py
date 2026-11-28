@@ -2,12 +2,13 @@ from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 import sqlite3
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
 
 from market_analyst.storage_maintenance import (
-    _evict_regenerable_cache, compact_database, prune_database,
+    _evict_regenerable_cache, compact_database, prune_database, recover_pending, RECOVERY_SUFFIX,
 )
 
 NOW = datetime(2026, 11, 28, 10, tzinfo=UTC)
@@ -57,6 +58,49 @@ def test_failed_compact_copy_keeps_original_database(tmp_path):
         with pytest.raises(OSError):compact_database(path)
     assert path.read_bytes()==original
     assert not path.with_name(path.name+'.storage-next').exists()
+
+
+def low_space(root):
+    import shutil
+    actual=shutil.disk_usage
+    return lambda p: SimpleNamespace(free=2*1024*1024) if Path(p)==root else actual(p)
+
+
+def test_compressed_persistent_backup_recovers_when_second_copy_cannot_fit(tmp_path):
+    path=tmp_path/'entrylab_v1_baseline.db';bloated_database(path);prune_database(path,NOW)
+    with patch('market_analyst.storage_maintenance.shutil.disk_usage',side_effect=low_space(tmp_path)):
+        assert compact_database(path)>8*1024*1024
+    assert not path.with_name(path.name+RECOVERY_SUFFIX).exists()
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute('SELECT * FROM v3_paper_trades').fetchall()==[(1,'OPEN','original trade evidence')]
+
+
+def test_interrupted_replacement_restores_from_sealed_backup_on_next_start(tmp_path):
+    import shutil
+    path=tmp_path/'entrylab_v1_baseline.db';bloated_database(path);prune_database(path,NOW)
+    actual=shutil.copyfileobj
+    def interrupted(source,target,*args,**kwargs):
+        if str(getattr(target,'name','')).endswith('.storage-next'):
+            target.write(b'partial restore')
+            raise OSError('simulated process interruption after original removal')
+        return actual(source,target,*args,**kwargs)
+    with patch('market_analyst.storage_maintenance.shutil.disk_usage',side_effect=low_space(tmp_path)),patch('market_analyst.storage_maintenance.shutil.copyfileobj',side_effect=interrupted):
+        with pytest.raises(OSError):compact_database(path)
+    assert not path.exists()
+    assert path.with_name(path.name+RECOVERY_SUFFIX).exists()
+    recover_pending(tmp_path)
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute('SELECT * FROM v3_paper_trades').fetchall()==[(1,'OPEN','original trade evidence')]
+        assert db.execute('PRAGMA quick_check').fetchone()==('ok',)
+    assert not path.with_name(path.name+RECOVERY_SUFFIX).exists()
+
+
+def test_corrupt_recovery_backup_never_removes_existing_database(tmp_path):
+    path=tmp_path/'main.db';bloated_database(path)
+    original=path.read_bytes()
+    path.with_name(path.name+RECOVERY_SUFFIX).write_bytes(b'not a valid gzip backup')
+    with pytest.raises(OSError):recover_pending(tmp_path)
+    assert path.read_bytes()==original
 
 
 def test_emergency_eviction_refuses_any_database_with_budget_or_trade_tables(tmp_path):
