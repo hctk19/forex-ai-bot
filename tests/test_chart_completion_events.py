@@ -1,0 +1,49 @@
+"""A MERGE state value must not turn into a new completed candle."""
+import unittest
+from datetime import UTC, datetime
+from tempfile import TemporaryDirectory
+from pathlib import Path
+from market_analyst.ig_streaming import chart_completion_event, IGChartM5CandleBuilder
+from market_analyst.commodity_store import CommodityCandleStore
+from market_analyst.models import Timeframe
+
+
+class Update:
+    def __init__(self, values, *, snapshot=False, changed=()):
+        self.values=values; self.snapshot=snapshot; self.changed=set(changed)
+    def getValue(self, field):return self.values.get(field)
+    def isSnapshot(self):return self.snapshot
+    def isValueChanged(self, field):return field in self.changed
+
+
+class ChartCompletionEvents(unittest.TestCase):
+    def test_snapshot_is_not_observed_close(self):
+        event=Update({'CONS_END':'1'},snapshot=True,changed=('CONS_END',))
+        self.assertEqual(chart_completion_event(event),'SNAPSHOT_STATE')
+
+    def test_forming_and_retained_flags_are_not_close_events(self):
+        for value in ('0',None):
+            self.assertEqual(chart_completion_event(Update({'CONS_END':value},changed=('CONS_END',))),'FORMING_CANDLE')
+        self.assertEqual(chart_completion_event(Update({'CONS_END':'1'},changed=('UTM','BID_CLOSE'))),'RETAINED_COMPLETION_FLAG')
+
+    def test_real_transition_only_persists_one_canonical_bar(self):
+        at=datetime(2026,11,30,15,5,tzinfo=UTC)
+        values={'UTM':str(int(at.timestamp()*1000)), 'CONS_END':'1'}
+        for side,offset in (('BID',0),('OFR',2)):
+            values.update({side+'_'+key:str(value+offset) for key,value in zip(('OPEN','HIGH','LOW','CLOSE'),(100,104,99,103))})
+        events=[Update(values,snapshot=True,changed=tuple(values)),
+                Update(values,changed=('CONS_END',)),
+                Update(dict(values,UTM=str(int(at.timestamp()*1000)+300000)),changed=('UTM',))]
+        with TemporaryDirectory() as tmp:
+            store=CommodityCandleStore(database_url='',sqlite_path=Path(tmp)/'candles.sqlite3')
+            builder=IGChartM5CandleBuilder(store)
+            for event in events:
+                if chart_completion_event(event)=='NEW_COMPLETION':
+                    builder.on_update('NAS100',event.values,received_at=at)
+            rows=store.completed_candles('NAS100',Timeframe.M5,10)
+            self.assertEqual(len(rows),1)
+            self.assertEqual(rows[0].timestamp,datetime(2026,11,30,15,tzinfo=UTC))
+            self.assertEqual(rows[0].close,104)
+
+
+if __name__=='__main__':unittest.main()
