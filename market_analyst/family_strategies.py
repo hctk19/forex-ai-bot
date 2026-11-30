@@ -77,32 +77,11 @@ def _validated(snapshot, now):
     histories = {}
     for tf, seconds in DURATIONS.items():
         series = snapshot.series.get(tf)
-        bars = list(getattr(series, 'candles', ()))[-96:]
-        if len(bars) < 32:
-            return None, 'STRATEGY_HISTORY_INSUFFICIENT_'+tf.value
-        if getattr(series, 'symbol', None) != snapshot.symbol or getattr(series, 'timeframe', None) != tf:
-            return None, 'STRATEGY_SERIES_IDENTITY_MISMATCH'
-        stamps = []
-        for bar in bars:
-            if bar.timestamp.utcoffset() is None:
-                return None, 'STRATEGY_TIMESTAMP_UNVERIFIED'
-            if bar.timestamp + timedelta(seconds=seconds) > now:
-                return None, 'STRATEGY_INCOMPLETE_CANDLE'
-            values = (bar.open, bar.high, bar.low, bar.close)
-            if not all(type(v) in (float, int) and isfinite(v) and v > 0 for v in values):
-                return None, 'STRATEGY_INVALID_OHLC'
-            if bar.high < max(bar.open, bar.close, bar.low) or bar.low > min(bar.open, bar.close, bar.high):
-                return None, 'STRATEGY_INVALID_OHLC'
-            stamps.append(bar.timestamp)
-        if stamps != sorted(set(stamps)):
-            return None, 'STRATEGY_NON_MONOTONIC_HISTORY'
-        age = (now-bars[-1].timestamp).total_seconds()-seconds
-        if not 0 <= age <= seconds:
-            return None, 'STRATEGY_STALE_'+tf.value
-        tail = bars[-6:] if tf == Timeframe.M5 else bars[-3:]
-        if any((b.timestamp-a.timestamp).total_seconds() != seconds for a,b in zip(tail,tail[1:])):
-            return None, 'STRATEGY_RECENT_DATA_GAP_'+tf.value
-        histories[tf] = bars
+        from .candle_health import series_health
+        health = series_health(series, snapshot.symbol, tf, now)
+        if not health['valid']:
+            return None, health['reason']
+        histories[tf] = list(series.candles)[-96:]
     family = assess_price_family_coherence(snapshot)
     if not family.passed:
         return None, 'STRATEGY_PRICE_FAMILY_MISMATCH'

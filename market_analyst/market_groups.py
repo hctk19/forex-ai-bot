@@ -85,35 +85,32 @@ def group_blockers(candidate, analysis):
     return blockers, dict(policy, net_rr=rr)
 
 def reference_health(snapshot, now):
-    report = {}
-    for tf, duration in ((Timeframe.M5,300),(Timeframe.M15,900),(Timeframe.H1,3600)):
-        series = getattr(snapshot, 'series', {}).get(tf) if snapshot is not None else None
-        bars = getattr(series, 'candles', ())
-        if not bars:
-            report[tf.value] = {'available':False}
-            continue
-        bar = bars[-1]
-        stamp = bar.timestamp
-        if stamp.utcoffset() is None:
-            report[tf.value] = {'available':False, 'reason':'NAIVE_CANDLE_TIMESTAMP'}
-            continue
-        age = (now-stamp-timedelta(seconds=duration)).total_seconds()
-        report[tf.value] = dict(available=True, provider=str(getattr(series,'provider','unknown'))[:80],
-                               candle_at=stamp.isoformat(), close_age_seconds=age,
-                               fresh=0<=age<=duration)
-    return report
+    from .candle_health import SECONDS, series_health
+    return {tf.value:series_health(getattr(snapshot,'series',{}).get(tf) if snapshot is not None else None,
+                getattr(snapshot,'symbol',None),tf,now) for tf in SECONDS}
 
 def repair_reference_snapshot(profile, provider, snapshot, now, attempts):
     """Retry through the existing budget/session/source guards, before re-analysis."""
     group = group_for(profile.symbol)
-    h = reference_health(snapshot,now).get('5m',{})
-    if h.get('available') and h.get('fresh'):
+    health = reference_health(snapshot,now)
+    h = health.get('5m',{})
+    if all(row.get('valid') is True for row in health.values()):
         return snapshot, {'status':'NOT_NEEDED'}
     if group=='forex' or group=='unknown' or not hasattr(provider,'refresh_m5'):
         return snapshot, {'status':'REFRESH_NOT_AVAILABLE'}
     if attempts.get(group,0)>=2:
         return snapshot, {'status':'GROUP_REFRESH_BUDGET_WAIT'}
     attempts[group] = attempts.get(group,0)+1
+    from .commodity_store import CommodityCandleStore
+    ig=getattr(provider,'ig',None)
+    if isinstance(getattr(ig,'candle_store',None),CommodityCandleStore):
+        from .primary_history_repair import repair_snapshot
+        try:
+            return repair_snapshot(provider,snapshot,now,attempts,group)
+        except Exception as exc:
+            return snapshot,dict(status='PRIMARY_REPAIR_FAILED',error_type=type(exc).__name__)
+    if h.get('valid'):
+        return snapshot,dict(status='PRIMARY_REPAIR_UNAVAILABLE')
     try:
         expected = now.replace(second=0,microsecond=0)-timedelta(minutes=now.minute%5+5)
         result = provider.refresh_m5((profile.symbol,),expected)
@@ -123,7 +120,7 @@ def repair_reference_snapshot(profile, provider, snapshot, now, attempts):
         # price-family checks. Never splice a proxy candle into an old analysis.
         from .runner import build_provider_snapshot
         refreshed = build_provider_snapshot(profile.symbol,provider,timeframes=tuple(snapshot.series))
-        fresh = reference_health(refreshed,now).get('5m',{}).get('fresh',False)
+        fresh = all(row.get('valid') is True for row in reference_health(refreshed,now).values())
         return (refreshed if fresh else snapshot), {'status':'REFRESHED' if fresh else 'STILL_STALE_AFTER_REFRESH'}
     except Exception as exc:
         return snapshot, {'status':'REFRESH_FAILED','error_type':type(exc).__name__}
@@ -159,19 +156,21 @@ def coverage_payload(profiles, pending, unavailable, now):
                 codes = []
                 stat['paper_opened'] += 1
             health = reference_health(item.get('snapshot'),now)
+            from .family_strategies import _validated
+            _,integrity_error=_validated(item.get('snapshot'),now)
             row = dict(group=group,stage='paper_opened' if final.get('paper_opened') else 'waiting',
                        decision=side,confidence=final.get('entry_audit',{}).get('confidence',analysis.confidence),
                        legacy_decision=analysis.decision.value,
                        strategy_id=final.get('strategy_id','legacy_v3'),
                        strategy_evidence=final.get('strategy_evidence',{}),
-                       blockers=codes,health=health,repair=item.get('group_repair',{}),
+                       blockers=codes,health=health,integrity_error=integrity_error,repair=item.get('group_repair',{}),
                        reference_diagnostics=final.get('reference_diagnostics',{}),
                        final_decision=final.get('decision'),
                        group_policy=final.get('group_policy',{}),
                        agent_findings=[dict(agent=f.get('agent'),passed=f.get('passed'),reason=f.get('reason'))
                                        for f in final.get('findings',())])
-        h = row['health'].get('5m',{})
-        if not h.get('available') or not h.get('fresh'):
+        if (row.get('integrity_error') or not all(row['health'].get(tf,{}).get('valid') is True
+                for tf in ('5m','15m','1h'))):
             stat['data_issues'] += 1
         for code in row['blockers']:
             stat['blockers'][code] = stat['blockers'].get(code,0)+1
