@@ -125,3 +125,25 @@ def test_healthy_snapshot_needs_no_repair_or_history_http(tmp_path):
     fixed,report=repair_reference_snapshot(get_asset_profile('XAU/USD'),router,old,NOW,{})
     assert fixed is old and report['status']=='NOT_NEEDED'
     ig.repair_hourly_tail.assert_not_called()
+
+
+def test_silver_repair_uses_only_documented_display_scale(tmp_path):
+    router,ig,store=provider(tmp_path)
+    raw=tuple(replace(b,open=b.open*100,high=b.high*100,low=b.low*100,close=b.close*100) for b in bars(Timeframe.H1))
+    ig.repair_hourly_tail.side_effect=lambda symbol,**kw:store.upsert(symbol,Timeframe.H1,raw,source='IG_REST')
+    fixed,report=repair_reference_snapshot(get_asset_profile('XAG/USD'),router,snapshot('XAG/USD'),NOW,{})
+    assert report['status']=='REFRESHED'
+    assert fixed.series[Timeframe.H1].candles[-1].close==pytest.approx(100.2)
+    assert _validated(fixed,NOW)[1] is None
+
+
+def test_incomplete_m5_bucket_never_invents_missing_h1(tmp_path):
+    router,ig,store=provider(tmp_path)
+    ig.repair_hourly_tail.side_effect=None
+    missing=datetime(2026,11,30,13,30,tzinfo=UTC)
+    source=tuple(b for b in bars(Timeframe.M5,100) if b.timestamp!=missing)
+    store.upsert('XAU/USD',Timeframe.M5,source,source='IG_STREAM')
+    old=snapshot('XAU/USD')
+    fixed,report=repair_reference_snapshot(get_asset_profile('XAU/USD'),router,old,NOW,{})
+    assert fixed is old
+    assert report['status']=='PRIMARY_REPAIR_UNRESOLVED'
