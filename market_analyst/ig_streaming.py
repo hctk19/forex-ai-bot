@@ -187,6 +187,7 @@ class IGChartM5CandleBuilder:
         self.invalid_updates = 0
         self.incomplete_updates = 0
         self.completed_updates = 0
+        self._accepted_evidence = {}
 
     def on_update(
         self, symbol: str, values: Mapping[str, object], *,
@@ -197,7 +198,9 @@ class IGChartM5CandleBuilder:
             self.incomplete_updates += 1
             return None
         raw_utm = _epoch_millis(values.get("UTM"))
-        timestamp = completed_m5_open_boundary(values.get("UTM"))
+        open_stamped = ("_observed_chart_open_utm" in values
+                        and values["_observed_chart_open_utm"] == values.get("UTM"))
+        timestamp = raw_utm if open_stamped else completed_m5_open_boundary(values.get("UTM"))
         if raw_utm is None or timestamp is None:
             self.invalid_updates += 1
             self._log_timestamp_reject(symbol, values.get("UTM"), None, "INVALID_UTM")
@@ -215,7 +218,8 @@ class IGChartM5CandleBuilder:
             )
             return None
         offset = raw_utm - timestamp
-        if not timedelta(0) < offset <= timedelta(minutes=5):
+        if (open_stamped and (offset != timedelta(0) or timestamp.second or timestamp.microsecond or timestamp.minute % 5)
+                or not open_stamped and not timedelta(0) < offset <= timedelta(minutes=5)):
             self.invalid_updates += 1
             self._log_timestamp_reject(symbol, raw_utm, timestamp, "UNEXPECTED_UTM_OFFSET")
             return None
@@ -234,6 +238,12 @@ class IGChartM5CandleBuilder:
         candle = Candle(timestamp, midpoint[0], midpoint[1], midpoint[2], midpoint[3])
         self.store.upsert(symbol, Timeframe.M5, (candle,), source="IG_STREAM", completed=True)
         self.completed_updates += 1
+        if self._accepted_evidence.get(symbol,0) < 3:
+            self._accepted_evidence[symbol] = self._accepted_evidence.get(symbol,0)+1
+            LOG.info("IG_CHART_CANDLE_ACCEPTED | symbol=%s | candle_at=%s | raw_utm=%s | basis=%s | received_at=%s | ohlc=%s",
+                symbol,timestamp.isoformat(),raw_utm.isoformat(),
+                "OBSERVED_FORMING_OPEN" if open_stamped else "END_UPDATE_TIME",
+                received_at.isoformat(),midpoint)
         self._promote(symbol, received_at)
         return candle
 
@@ -825,6 +835,7 @@ class LightstreamerSDKConnection:
             def __init__(self, spec: StreamSubscription):
                 self.spec = spec
                 self.chart_events = {}
+                self.forming_times = {}
 
             def onItemUpdate(self, update):
                 if self.spec.name == "CHART":
@@ -839,9 +850,11 @@ class LightstreamerSDKConnection:
                         LOG.info("IG_CHART_EVENT | item=%s | utm=%s | snapshot=%s | end_changed=%s | result=%s",
                             item, update.getValue("UTM"), update.isSnapshot(),
                             update.isValueChanged("CONS_END"), reason)
-                    if reason != "NEW_COMPLETION":
+                    values = chart_event_payload(update,self.spec.fields,self.forming_times)
+                    if values is None:
                         return
-                values = {field: update.getValue(field) for field in self.spec.fields}
+                else:
+                    values = {field: update.getValue(field) for field in self.spec.fields}
                 owner.update_callback(str(update.getItemName()), values)
 
             def onSubscriptionError(self, code, message):
@@ -943,6 +956,30 @@ def _epoch_millis(value: object) -> datetime | None:
         return datetime.fromtimestamp(milliseconds / 1000.0, tz=UTC)
     except (OSError, OverflowError, TypeError, ValueError):
         return None
+
+
+def chart_event_payload(update,fields,forming_times):
+    """Preserve a timestamp observed while this same candle was still forming.
+
+    Production CHART items retain the candle-open UTM through CONS_END=1.
+    End/update-stamped adapters remain supported when UTM advances at close.
+    No inference from receipt time, price similarity or a delayed snapshot.
+    """
+    item=str(update.getItemName())
+    utm=update.getValue("UTM")
+    reason=chart_completion_event(update)
+    if not _consolidation_complete(update.getValue("CONS_END")):
+        forming_times[item]=utm
+        return None
+    if reason != "NEW_COMPLETION":
+        return None
+    values={field:update.getValue(field) for field in fields}
+    previous=forming_times.pop(item,None)
+    stamp=_epoch_millis(utm)
+    aligned=(stamp is not None and not stamp.second and not stamp.microsecond and stamp.minute%5==0)
+    if aligned and previous==utm:
+        values["_observed_chart_open_utm"]=utm
+    return values
 
 
 def chart_completion_event(update):
