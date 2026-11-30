@@ -824,8 +824,23 @@ class LightstreamerSDKConnection:
         class SubscriptionListener:
             def __init__(self, spec: StreamSubscription):
                 self.spec = spec
+                self.chart_events = {}
 
             def onItemUpdate(self, update):
+                if self.spec.name == "CHART":
+                    item = str(update.getItemName())
+                    # MERGE getValue includes retained fields. A retained 1 is
+                    # not another close event; snapshots are current state,
+                    # not an observed consolidation transition.
+                    reason = chart_completion_event(update)
+                    count = self.chart_events.get(item, 0)
+                    if count < 4 and _consolidation_complete(update.getValue("CONS_END")):
+                        self.chart_events[item] = count + 1
+                        LOG.info("IG_CHART_EVENT | item=%s | utm=%s | snapshot=%s | end_changed=%s | result=%s",
+                            item, update.getValue("UTM"), update.isSnapshot(),
+                            update.isValueChanged("CONS_END"), reason)
+                    if reason != "NEW_COMPLETION":
+                        return
                 values = {field: update.getValue(field) for field in self.spec.fields}
                 owner.update_callback(str(update.getItemName()), values)
 
@@ -930,6 +945,17 @@ def _epoch_millis(value: object) -> datetime | None:
         return None
 
 
+def chart_completion_event(update):
+    """Classify an SDK event before losing its MERGE change/snapshot evidence."""
+    if update.isSnapshot():
+        return "SNAPSHOT_STATE"
+    if not _consolidation_complete(update.getValue("CONS_END")):
+        return "FORMING_CANDLE"
+    if not update.isValueChanged("CONS_END"):
+        return "RETAINED_COMPLETION_FLAG"
+    return "NEW_COMPLETION"
+
+
 def completed_m5_open_boundary(value: object) -> datetime | None:
     """Map a completed CHART update time to its canonical M5 open boundary."""
     try:
@@ -1008,5 +1034,6 @@ def _number(value: object) -> float | None:
         return float(value) if value is not None and str(value).strip() else None
     except (TypeError, ValueError):
         return None
+
 
 
