@@ -32,6 +32,9 @@ def finalize_snapshot(snapshot, *, now, journal, calendar_batch=None,
     elif quote_evidence is not None:
         raise ValueError("SHARED_QUOTE_REQUIRES_ENTRY_EXPERIMENT")
     proposal = planner(snapshot, now=now)
+    if instrument_mode and entry_policy is None:
+        from ..input_replay import record
+        record(snapshot,now)
     def wait(reason):
         result = dict(symbol=proposal['symbol'], side=proposal['side'], decision='WAIT',
                       blockers=[reason], findings=[], strategy_id=proposal['strategy_id'],
@@ -202,4 +205,5 @@ def finalize_snapshot(snapshot, *, now, journal, calendar_batch=None,
              'V3_ENTRYLAB_DECISION' if entry_policy is not None else 'V3_FAMILY_DECISION',candidate.symbol, candidate.strategy_id, proposal['reason'], review['decision'],
              review['paper_opened'], ','.join(review['blockers']))
     return review
+
 
