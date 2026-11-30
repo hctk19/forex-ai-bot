@@ -147,3 +147,30 @@ def test_incomplete_m5_bucket_never_invents_missing_h1(tmp_path):
     fixed,report=repair_reference_snapshot(get_asset_profile('XAU/USD'),router,old,NOW,{})
     assert fixed is old
     assert report['status']=='PRIMARY_REPAIR_UNRESOLVED'
+
+
+@pytest.mark.parametrize('symbol',SYMBOLS)
+@pytest.mark.parametrize('side',('BUY','SELL'))
+def test_all_non_fx_planners_can_admit_a_confirmed_setup_without_mocking_gates(symbol,side):
+    from market_analyst.instrument_strategies import propose
+    at=(NOW.replace(hour=0,minute=15) if symbol=='AUS200' else
+        NOW.replace(hour=2,minute=0) if symbol in {'JPN225','HK50'} else NOW)
+    series={}
+    for tf,seconds in SECONDS.items():
+        end=datetime.fromtimestamp(int(at.timestamp())//seconds*seconds,UTC)
+        values=[]
+        for i in range(80):
+            close=100+i*.004
+            values.append(Candle(end-timedelta(seconds=seconds*(80-i)),close-.02,close+.3,close-.3,close))
+        if tf==Timeframe.M5:
+            values[-2]=replace(values[-2],open=100.6,high=100.65,low=100.,close=100.3)
+            values[-1]=replace(values[-1],open=100.3,high=100.9,low=100.15,close=100.8)
+        else:
+            values[30]=replace(values[30],high=105.)
+        if side=='SELL':
+            values=[replace(b,open=200-b.open,high=200-b.low,low=200-b.high,close=200-b.close) for b in values]
+        series[tf]=CandleSeries(symbol,tf,values,'verified_closed_fixture',at)
+    result=propose(MultiTimeframeData(symbol,series,at),now=at)
+    assert result['accepted'], result
+    assert result['side']==side
+    assert result['evidence']['net_rr']>=get_asset_profile(symbol).minimum_rr
