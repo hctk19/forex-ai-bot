@@ -25,9 +25,12 @@ def candidate(symbol='EUR/USD'):
         maximum_quantity=10,quantity_unit='DEMO_PRICE_UNIT',reference_only=True,confidence=80)
 
 def snapshot(symbol='BRENT',age=60):
-    bar=Candle(NOW-timedelta(seconds=300+age),100,101,99.5,100)
-    series=CandleSeries(symbol,Timeframe.M5,(bar,),'verified_fixture',NOW)
-    return MultiTimeframeData(symbol,{Timeframe.M5:series},NOW)
+    series={}
+    for tf,seconds in ((Timeframe.M5,300),(Timeframe.M15,900),(Timeframe.H1,3600)):
+        end=NOW-timedelta(seconds=seconds+(age if tf==Timeframe.M5 else 0))
+        bars=tuple(Candle(end-timedelta(seconds=seconds*(63-i)),100,101,99.5,100) for i in range(64))
+        series[tf]=CandleSeries(symbol,tf,bars,'verified_fixture',NOW)
+    return MultiTimeframeData(symbol,series,NOW)
 
 def analysis(symbol='BRENT',confidence=80):
     return NS(asset=symbol,decision=Decision.BUY,confidence=confidence,
@@ -160,3 +163,4 @@ def test_refresh_budget_is_per_family():
 
 def test_legacy_ai_wording_is_not_repeated_as_a_live_requirement():
     assert g.reason_text(['CHASE_RSI: zorunlu AI incelemesi'])=='Ajan kontrolu: CHASE_RSI'
+

@@ -58,8 +58,9 @@ def enrich(payload,provider,now):
     counts=Counter()
     for symbol,row in payload.get('assets',{}).items():
         health=row.get('health') or {}
-        ready=all(health.get(tf,{}).get('available') is True and health[tf].get('fresh') is True
-                  for tf in ('5m','15m','1h'))
+        ready=(not row.get('integrity_error') and all(health.get(tf,{}).get('available') is True
+                  and health[tf].get('fresh') is True and health[tf].get('valid') is True
+                  for tf in ('5m','15m','1h')))
         if ready:state='CURRENT_DATA';broker={}
         else:
             broker=_state(provider,symbol,now)
@@ -85,10 +86,13 @@ def report(payload,now):
     summary=payload.get('data_coverage')
     if not summary:return ['48 ENSTRUMAN VERI SAGLIGI','Ayrintili saglik kaydi henuz yok.']
     lines=['48 ENSTRUMAN VERI SAGLIGI',
-        f"Taranan={summary['scanned']}/48 | guncel veri={summary['current_data']} | broker kapali={summary['broker_closed']} | cozulmemis veri={summary['unresolved_data']}"]
+        f"Taranan={summary['scanned']}/48 | guncel ve eksiksiz veri={summary['current_data']} | broker kapali={summary['broker_closed']} | cozulmemis veri={summary['unresolved_data']}"]
     for symbol,row in payload.get('assets',{}).items():
         h=row.get('health',{}).get('5m',{});b=row.get('broker_state',{})
         lines.append(f"{symbol}: {row.get('data_state','UNKNOWN')} | M5 UTC={h.get('candle_at','yok')} | kaynak={h.get('provider','-')}")
+        failures=[tf+': '+str(info.get('reason','DOGRULANMADI')) for tf,info in row.get('health',{}).items() if info.get('valid') is not True]
+        if failures:lines.append('  Veri engeli: '+'; '.join(failures))
+        if row.get('integrity_error'):lines.append('  Butunluk: '+row['integrity_error'])
         if b:lines.append(f"  Broker={b.get('status')} | kontrol UTC={b.get('checked_at','dogrulanmadi')}")
     return lines+['Kapali piyasa guncel veri sayilmaz; eksik/eski mumla yeni islem acilmaz.']
 

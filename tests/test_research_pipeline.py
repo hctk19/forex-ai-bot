@@ -75,7 +75,7 @@ class HealthCoverage(unittest.TestCase):
             self.assertEqual(p['data_coverage']['unresolved_data'],1)
     def test_current_three_timeframes_do_not_trigger_extra_network(self):
         ig=self.IG('TRADEABLE')
-        h={tf:dict(available=True,fresh=True) for tf in ('5m','15m','1h')}
+        h={tf:dict(available=True,fresh=True,valid=True) for tf in ('5m','15m','1h')}
         p=enrich(dict(assets={'BRENT':dict(health=h)}),ig,NOW)
         self.assertTrue(p['data_coverage']['all_current']);self.assertEqual(ig.calls,0)
     def test_state_cache_rechecks_after_five_minutes(self):
@@ -127,4 +127,5 @@ class ScanPhase(unittest.TestCase):
             self.assertEqual(_scheduled_scan_wait(60,20,NOW),40)
 
 if __name__=='__main__':unittest.main()
+
 
