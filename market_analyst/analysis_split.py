@@ -180,7 +180,7 @@ class QuotaAnalysisSplit:
         # Reuse the same Yahoo budget guard; only exact real minute buckets
         # may replace a stalled five-minute endpoint. Never bless stale input.
         from .yahoo_minute_repair import repair_cached_sources
-        repair_cached_sources(self.yf,tuple(set(policies)-self.active_td-ig_symbols),
+        repair_cached_sources(self.yf,tuple(set(policies)-self.active_td),
                               now=self.clock(),ig=self.parent.ig)
         self.warm_hourly_repairs(policies)
         report=dict(at=self.clock().isoformat(),mode="YAHOO_TWELVEDATA",total=len(policies),

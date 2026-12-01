@@ -56,7 +56,7 @@ def repair_cached_sources(yf,symbols,*,now,ig=None):
         return
     native={}
     for symbol in sorted(set(symbols)):
-        if group_for(symbol)!='forex':continue
+        if group_for(symbol) not in {'forex', 'metals', 'energy', 'indices'}:continue
         bars=yf.cached_candles(symbol,Timeframe.M5,REQUIRED_HISTORY[Timeframe.M5],allow_stale=True)
         if not bars or recent_valid(bars,300,now):continue
         store=getattr(ig,'candle_store',None)
@@ -64,6 +64,7 @@ def repair_cached_sources(yf,symbols,*,now,ig=None):
             existing=store.completed_candles(symbol,Timeframe.M5,6,sources=IG_CANONICAL_SOURCES)
             if recent_valid(existing,300,now):continue
         native[symbol]=tuple(bars)
+    # Write exclusively to Yahoo's native analysis cache. IG history and execution quotes stay independent.
     candidates=list(native)
     if not candidates:return
     # At most four ordinary six-symbol batches, rotating unresolved assets.

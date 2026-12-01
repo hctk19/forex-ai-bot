@@ -67,6 +67,12 @@ class MinuteRepair(unittest.TestCase):
         yf=FakeYahoo();yf.minutes=tuple(Candle(b.timestamp,11,11.03,10.98,11.001) for b in yf.minutes);run(yf)
         self.assertEqual(yf.writes,[])
 
+    def test_stalled_commodity_cache_uses_same_yahoo_ticker_only(self):
+        yf = FakeYahoo()
+        run(yf, ('BRENT',))
+        self.assertEqual(yf.requests, [(('BRENT',), '1m', '5d')])
+        self.assertEqual(yf.data[Timeframe.M5][-1].timestamp, END-timedelta(minutes=5))
+
     def test_current_native_data_requires_no_extra_download(self):
         yf=FakeYahoo();yf.data[Timeframe.M5]=rows(300,400,END);run(yf)
         self.assertEqual(yf.requests,[])
