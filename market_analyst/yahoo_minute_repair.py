@@ -2,6 +2,7 @@
 from datetime import UTC, datetime, timedelta
 import logging
 import os
+import json
 
 from .commodity_store import CommodityCandleStore, IG_CANONICAL_SOURCES, aggregate_complete_candles
 from .forex_history import recent_valid
@@ -100,8 +101,15 @@ def repair_cached_sources(yf,symbols,*,now,ig=None):
                 m5=exact_m5(minutes,now)
                 joined=coherent_join(native[symbol],m5,300,now)
                 if not joined:
-                    LOG.info('YF_MINUTE_REPAIR | symbol=%s | result=NOT_FRESH_OR_COHERENT | source_latest=%s',
-                             symbol,m5[-1].timestamp.isoformat() if m5 else None)
+                    old={b.timestamp:b for b in native[symbol]}
+                    overlap=[b for b in m5 if b.timestamp in old][-6:]
+                    evidence=dict(source_recent_valid=recent_valid(m5,300,now),
+                        source_tail=[b.timestamp.isoformat() for b in m5[-6:]],
+                        overlap_bars=len(overlap),
+                        maximum_overlap_error=max((abs(b.close/old[b.timestamp].close-1) for b in overlap),default=None),
+                        native_latest=native[symbol][-1].timestamp.isoformat(),clock=now.isoformat())
+                    LOG.info('YF_MINUTE_REPAIR | symbol=%s | result=NOT_FRESH_OR_COHERENT | source_latest=%s | evidence=%s',
+                             symbol,m5[-1].timestamp.isoformat() if m5 else None,json.dumps(evidence,allow_nan=False))
                     continue
                 yf._write_cache(symbol,Timeframe.M5,len(joined),joined)
                 success=getattr(yf,'_mark_scan_success',None)
