@@ -47,10 +47,37 @@ def summary(db,now,hours=24):
         recent=db.execute("SELECT id,symbol,side,opened_at,status FROM v3_paper_trades WHERE opened_at>=? AND opened_at<=? ORDER BY id DESC LIMIT 5",(since,end)).fetchall()
     except sqlite3.OperationalError:
         opened=active=sent=None;recent=[]
-    return dict(window_hours=hours,paper_opened=opened,paper_active=active,
+    details = {}
+    for trade in recent:
+        try:
+            detail = db.execute("""SELECT closed_at,net_r,mfe_r,mae_r,excursion_bars,observed_bars,
+                (SELECT detail FROM v3_paper_events WHERE trade_id=t.id AND event='CLOSED' ORDER BY id DESC LIMIT 1)
+                FROM v3_paper_trades t WHERE t.id=?""", (trade[0],)).fetchone()
+        except sqlite3.OperationalError:
+            break
+        closed, net, mfe, mae, measured, observed, event = detail
+        reason = event.rpartition("exit=")[2] if event else None
+        details[trade[0]] = dict(closed_at=closed, net_r=net, mfe_r=mfe, mae_r=mae,
+                                measured_bars=measured, observed_bars=observed, exit_reason=reason)
+    reach = {}
+    try:
+        closed_rows = db.execute("""SELECT symbol,review_json,excursion_bars,mfe_r FROM v3_paper_trades
+            WHERE status='CLOSED' AND closed_at>=? AND closed_at<=?""", (since,end))
+        for symbol, review, measured, mfe in closed_rows:
+            audit = json.loads(review or "{}").get("entry_audit", {})
+            key = symbol + "/" + str(audit.get("setup") or "unknown")
+            counts = reach.setdefault(key, dict(closed=0, measured=0, thresholds={str(v):0 for v in (.5,1,1.5)}))
+            counts["closed"] += 1
+            if measured and mfe is not None:
+                counts["measured"] += 1
+                for threshold in counts["thresholds"]:
+                    counts["thresholds"][threshold] += int(mfe >= float(threshold))
+    except sqlite3.OperationalError:
+        pass
+    return dict(pre_exit_reach=reach,window_hours=hours,paper_opened=opened,paper_active=active,
         paper_telegram_sent=sent,evaluations=len(rows),capped=capped,groups=groups,
         observed_start=rows[0][0] if rows else None,observed_end=rows[-1][0] if rows else None,
-        recent=[dict(id=r[0],symbol=r[1],side=r[2],opened_at=r[3],status=r[4]) for r in recent])
+        recent=[dict(id=r[0],symbol=r[1],side=r[2],opened_at=r[3],status=r[4],**details.get(r[0],{})) for r in recent])
 
 LABELS=dict(h1_direction="H1 yonu",mtf_alignment="H1/M15 uyumu",h1_efficiency="H1 trend verimliligi",
     pullback_touch="EMA geri cekilmesi",trigger_break="Giris kirilim teyidi",
@@ -66,6 +93,18 @@ def report(db,now):
         f"Acilan={s['paper_opened']} | aktif={s['paper_active']} | Telegram basarili={s['paper_telegram_sent']}"]
     for r in s["recent"]:
         lines.append(f"#{r['id']} {r['symbol']} {r['side']} | {r['status']} | acilis UTC={r['opened_at']}")
+        if r.get("closed_at"):
+            net = r["net_r"]
+            result = f"{net:+.2f}R" if net is not None else "belirsiz"
+            lines.append(f"Kapanis UTC={r['closed_at']} | {r['exit_reason'] or 'neden bilinmiyor'} | {result}")
+            if r["measured_bars"] and r["mfe_r"] is not None and r["mae_r"] is not None:
+                lines.append(f"Cikis oncesi MFE={r['mfe_r']:.2f}R | MAE={r['mae_r']:.2f}R | olculen mum={r['measured_bars']}")
+            else:
+                lines.append(f"Cikis oncesi tam mum olcumu yok | gozlenen mum={r['observed_bars']}")
+    for key, counts in s["pre_exit_reach"].items():
+        marks = counts["thresholds"]
+        lines.append(f"{key} | kapanan={counts['closed']} | olculen={counts['measured']} | "
+                     f"cikis oncesi +0.5R/+1R/+1.5R={marks['0.5']}/{marks['1']}/{marks['1.5']}")
     if not s["evaluations"]:
         lines.append("Ayrintili kosul kaydi henuz yok; gecmise donuk neden uydurulmaz.")
     else:

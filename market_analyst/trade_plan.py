@@ -338,6 +338,21 @@ def build_trade_plan(
         selected_candidate=(candidates[selected_index] if selection_valid and continuation_target is None and candidates else None),
         bypassed_candidates=bypassed_candidates,
     )
+    if (not selection_valid and first_zone.timeframe in {Timeframe.M5, Timeframe.M15}
+            and abs(first_price - reference_price) / stop_distance < minimum_rr):
+        first_rr = abs(first_price - reference_price) / stop_distance
+    elif not selection_valid:
+        reason = NO_TARGET_REASON
+        _log_target_summary(audit_symbol, direction, reference_price, reference_price_source,
+                            _raw_target_count(direction, reference_price, target_zones),
+                            len(candidates), minimum_rr, None, None, "NO_SCALP_TARGET", reason,
+                            selected_rr=None)
+        watch = _target_breakout_watch_plan(direction=direction, candidates=candidates[selected_index:],
+            reference_price=reference_price, setup_atr=setup_atr, stop_distance=stop_distance,
+            minimum_rr=minimum_rr, scalp_only=True)
+        return None, _invalid(reference_price, reference_price_source, setup_atr, minimum_rr,
+                              reason, stop_distance, stop_atr_multiple, stop_percent,
+                              target_breakout_watch=watch)
     if first_rr < minimum_rr:
         watch = _target_breakout_watch_plan(
             candidates=candidates[selected_index:], reference_price=reference_price,

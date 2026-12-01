@@ -9,6 +9,7 @@ import sqlite3
 from .agents.runtime import PaperJournal, relevant_calendar_events
 from .entry_policies import VERSION, POLICIES, LABELS
 from .models import Timeframe
+from . import retest_study
 
 LOG=logging.getLogger(__name__)
 
@@ -65,6 +66,9 @@ class EntryLab:
                 at TEXT NOT NULL,side TEXT,decision TEXT,opened INTEGER NOT NULL,
                 trade_id INTEGER,blockers TEXT,
                 PRIMARY KEY(policy,symbol,candle_at))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS retest_pairs (
+                trade_id INTEGER PRIMARY KEY, symbol TEXT NOT NULL, provider TEXT NOT NULL,
+                inputs TEXT NOT NULL, result TEXT)""")
             db.execute("CREATE INDEX IF NOT EXISTS entry_observation_time ON entry_observations(at)")
 
     def evaluate(self,snapshot,*,now,provider=None,calendar_batch=None,
@@ -86,6 +90,20 @@ class EntryLab:
                 "SELECT policy FROM entry_observations WHERE symbol=? AND candle_at=?",
                 (symbol,candle_at))}
         pending=[p for p in POLICIES if p not in existing]
+        series_provider = snapshot.get(Timeframe.M5).provider
+        if symbol in retest_study.SYMBOLS:
+            with closing(sqlite3.connect(self.path)) as db, db:
+                pairs = db.execute("SELECT trade_id,provider,inputs FROM retest_pairs WHERE symbol=? AND result IS NULL", (symbol,)).fetchall()
+                for tid, source, raw in pairs:
+                    inputs = json.loads(raw)
+                    outcome = retest_study.compare(inputs, bars, now)
+                    if outcome is None:
+                        continue
+                    if source != series_provider:
+                        outcome = {"status": "SOURCE_CHANGED"}
+                    db.execute("UPDATE retest_pairs SET result=? WHERE trade_id=? AND result IS NULL",
+                               (json.dumps(outcome, allow_nan=False), tid))
+                    LOG.info("V3_RETEST_PAIR | symbol=%s | baseline_id=%s | %s", symbol, tid, outcome)
         if not pending:return
         proposals={p:propose(snapshot,now=now,entry_policy=p) for p in pending}
         # One immutable cached quote for all lanes; never spend extra REST budget.
@@ -110,6 +128,15 @@ class EntryLab:
                     (policy,symbol,candle_at,now.isoformat(),result["side"],result["decision"],
                      int(bool(result.get("paper_opened"))),journal.last_trade_id,
                      json.dumps(result.get("blockers",[]))))
+                if (policy == "baseline" and journal.last_trade_id and symbol in retest_study.SYMBOLS
+                        and observed and observed.get("spread_observed") and series_provider.startswith("ig")):
+                    with closing(sqlite3.connect(journal.path)) as journal_db:
+                        trade = journal_db.execute("SELECT side,original_stop,tp1,opened_at FROM v3_paper_trades WHERE id=?",
+                                                   (journal.last_trade_id,)).fetchone()
+                    inputs = dict(side=1 if trade[0] == "BUY" else -1, stop=trade[1], target=trade[2],
+                                  opened_at=trade[3], signal_at=candle_at, spread=observed["spread"])
+                    db.execute("INSERT OR IGNORE INTO retest_pairs(trade_id,symbol,provider,inputs) VALUES(?,?,?,?)",
+                               (journal.last_trade_id,symbol,series_provider,json.dumps(inputs,allow_nan=False)))
                 db.execute("DELETE FROM entry_observations WHERE at<?",
                            ((now-timedelta(days=5)).isoformat(),))
             self.new_observations[policy]+=1
@@ -137,6 +164,20 @@ def read_report(parent_path,*,now=None):
     path=ledger_path(parent_path)
     if not path.exists():return dict(result,available=False)
     with closing(sqlite3.connect(path.resolve().as_uri()+"?mode=ro",uri=True)) as db:
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='retest_pairs'").fetchone():
+            counts = Counter()
+            paired = []
+            for (raw,) in db.execute("SELECT result FROM retest_pairs WHERE json_extract(inputs,'$.opened_at')>=?", (since,)):
+                item = json.loads(raw) if raw else {"status":"PENDING"}
+                counts[item["status"]] += 1
+                if item["status"] == "COMPARED":
+                    first, delayed = item["immediate"], item["retest"]
+                    counts[delayed["status"]] += 1
+                    if "r" in first and ("r" in delayed or delayed["status"] in {"NO_RETEST","LEVEL_REACHED_BEFORE_ENTRY"}):
+                        paired.append((first["r"], delayed.get("r", 0)))
+            result["commodity_retest"] = dict(counts=dict(counts), comparable=len(paired),
+                immediate_total_r=sum(x for x,y in paired), retest_total_r=sum(y for x,y in paired),
+                horizon_m5=24, wait_m5=6, exit_rule="FIRST_TP1_OR_SL_OR_HORIZON", no_fill_r=0)
         for policy in POLICIES:
             observed,opened,errors=db.execute(
                 "SELECT COUNT(*),COALESCE(SUM(opened),0),COALESCE(SUM(decision='ERROR'),0) "
@@ -210,6 +251,10 @@ def report_lines(parent_path,*,now=None):
         lines.append("  Engeller: "+", ".join(f"{k}:{v}" for k,v in stats["blockers"].items()))
         lines.append("  Gruplar: "+", ".join(f"{g}={v['opened']} acilis/{v['total_r']:.2f}R"
                      for g,v in stats["groups"].items()))
+    study = report.get("commodity_retest")
+    if study:
+        lines.append(f"Emtia M5 geri test | eslesen={study['comparable']} | hemen={study['immediate_total_r']:.2f}R | "
+                     f"geri test={study['retest_total_r']:.2f}R | durumlar={study['counts']}")
     lines.extend(["Tum kollar ayni gozlem/kotasyonu kullanir; portfoyler farkli islemler secebilir.",
         "Giris spreadi dahil; cikis spreadi sabit varsayim, kayma varsayim, finansman dogrulanmadi.",
         "Erken kayip: cikis mumunun tamami acilistan sonraki ilk 15 dakikada tamamlanmis olmali.",
