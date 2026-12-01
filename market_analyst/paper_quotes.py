@@ -4,6 +4,7 @@ from math import isfinite
 import logging
 import time
 import re
+import json
 from urllib.parse import quote
 from .ig_provider import IGMarketDataProvider, IGRateLimited
 LOG = logging.getLogger("market_analyst.paper_quotes")
@@ -18,6 +19,7 @@ class PaperQuoteCache:
         self.quotes = {}
         self.cursor = 0
         self.next_discovery = 0.0
+        self.session_spec_day = None
 
     def quote(self, symbol):
         if self.clock() >= self.next_refresh:
@@ -47,9 +49,26 @@ class PaperQuoteCache:
             by_epic = {m.ig_epic: s for s,m in markets.items()}
             if not by_epic:
                 return
+            from .market_groups import group_for
+            day=datetime.now(UTC).date().isoformat()
+            full_specs=(self.session_spec_day!=day and any(group_for(s) in {'metals','energy','indices'} for s in by_epic.values()))
             payload = self.ig._request("GET", "/markets", version="2",
-                params={"epics": ",".join(by_epic), "filter": "SNAPSHOT_ONLY"})
+                params={"epics": ",".join(by_epic), "filter": "ALL" if full_specs else "SNAPSHOT_ONLY"})
             details = payload.get("marketDetails", ())
+            if full_specs and details:
+                self.session_spec_day=day
+                specs=getattr(self.ig,'_broker_session_specs',None)
+                if not isinstance(specs,dict):specs={};self.ig._broker_session_specs=specs
+                for detail in details:
+                    if not isinstance(detail,dict):continue
+                    instrument=detail.get('instrument') or {}
+                    symbol=by_epic.get(instrument.get('epic'))
+                    if group_for(symbol) not in {'metals','energy','indices'}:continue
+                    spec=dict(symbol=symbol,epic=instrument.get('epic'),at=datetime.now(UTC).isoformat(),
+                        opening_hours=instrument.get('openingHours'),country=instrument.get('country'),
+                        special_info=instrument.get('specialInfo'),calendar_verified=False)
+                    specs[symbol]=spec
+                    LOG.info('V3_BROKER_SESSION_SPEC | %s',json.dumps(spec,allow_nan=False)[:3000])
             first=next((d.get("snapshot") or {} for d in details if isinstance(d,dict)),{})
             LOG.info("V3_BATCH_TIME_SCHEMA | updateTime=%s | updateTimeUTC=%s | updateTimestampUTC=%s",
                      str(first.get("updateTime"))[:64],str(first.get("updateTimeUTC"))[:64],
@@ -192,4 +211,5 @@ def prepare_quotes(provider,symbols):
     symbols = tuple(dict.fromkeys(symbols))[:50]
     if not isinstance(cache,PaperQuoteCache) or set(cache.symbols) != set(symbols):
         ig._paper_quote_cache = PaperQuoteCache(ig,symbols)
+
 
