@@ -52,6 +52,9 @@ class CommodityCandleStore:
         self._lock = threading.RLock()
         self._backend: str | None = None
         self._fallback_reason = "DATABASE_URL_NOT_CONFIGURED"
+        self.backend_preference=os.getenv('COMMODITY_STORE_BACKEND','auto').strip().lower()
+        if self.backend_preference not in {'auto','sqlite','postgres'}:
+            raise ValueError('COMMODITY_STORE_BACKEND must be auto, sqlite or postgres')
 
     @property
     def backend(self) -> str:
@@ -221,6 +224,20 @@ class CommodityCandleStore:
         with self._lock:
             if self._backend is not None:
                 return
+            persistent=os.getenv('V2_PERSISTENT_STORAGE','false').lower()=='true'
+            pin_local=(self.backend_preference=='sqlite' or
+                       self.backend_preference=='auto' and persistent and self._has_local_canonical_history())
+            if pin_local:
+                self._backend='sqlite'
+                with closing(sqlite3.connect(self.sqlite_path,timeout=30)) as connection:
+                    self._create_schema(connection,postgres=False)
+                    connection.commit()
+                # A recovered remote database must not hide the newer fallback
+                # history. Import its recent real delta once, then keep reads
+                # and writes on the same persistent local database.
+                if self.database_url:self._import_remote_tail()
+                LOG.info('COMMODITY_STORE_PINNED | backend=sqlite | persistent=%s | reason=EXISTING_LOCAL_HISTORY_OR_EXPLICIT_CONFIG',persistent)
+                return
             if self.database_url:
                 attempts = max(1, int(os.getenv("DATABASE_CONNECT_RETRIES", "3")))
                 last_error: Exception | None = None
@@ -254,6 +271,54 @@ class CommodityCandleStore:
             with closing(sqlite3.connect(self.sqlite_path, timeout=30)) as connection:
                 self._create_schema(connection, postgres=False)
                 connection.commit()
+
+    def _has_local_canonical_history(self):
+        if not self.sqlite_path.is_file():return False
+        try:
+            with closing(sqlite3.connect(self.sqlite_path.resolve().as_uri()+'?mode=ro',uri=True,timeout=5)) as db:
+                if db.execute('PRAGMA quick_check').fetchone()[0]!='ok':return False
+                return db.execute("SELECT 1 FROM commodity_candles WHERE completed=1 AND UPPER(REPLACE(source,'-','_')) IN ('IG_STREAM','IG_REST') LIMIT 1").fetchone() is not None
+        except (sqlite3.Error,OSError):return False
+
+    def _import_remote_tail(self):
+        try:
+            with self._postgres_connection() as remote:
+                rows=self._execute(remote,
+                    'SELECT symbol,timeframe,open_time_utc,"open",high,low,close,source,completed,created_at,updated_at FROM ('
+                    'SELECT symbol,timeframe,open_time_utc,"open",high,low,close,source,completed,created_at,updated_at, '
+                    'ROW_NUMBER() OVER(PARTITION BY symbol,timeframe,source ORDER BY open_time_utc DESC) AS tail_rank '
+                    'FROM commodity_candles WHERE completed=?) tails WHERE tail_rank<=300 '
+                    'ORDER BY updated_at DESC LIMIT 200000',(True,)).fetchall()
+            values=[]
+            for symbol,tf,stamp,open_,high,low,close,source,completed,created,updated in rows:
+                if _normalized_source(str(source)) not in KNOWN_CANDLE_SOURCES:continue
+                candle=Candle(_as_utc(stamp),float(open_),float(high),float(low),float(close))
+                values.append((symbol,tf,candle.timestamp.isoformat(),candle.open,candle.high,candle.low,candle.close,
+                               source,bool(completed),_as_utc(created).isoformat(),_as_utc(updated).isoformat()))
+            with closing(sqlite3.connect(self.sqlite_path,timeout=30)) as local,local:
+                if values:
+                    backup=self.sqlite_path.with_name(self.sqlite_path.stem+'.before_backend_reconcile.sqlite3')
+                    if not backup.exists():
+                        pending=backup.with_name(backup.name+'.pending')
+                        with closing(sqlite3.connect(pending)) as destination:
+                            local.backup(destination)
+                            if destination.execute('PRAGMA quick_check').fetchone()[0]!='ok':
+                                raise RuntimeError('CANONICAL_BACKUP_INTEGRITY_FAILED')
+                        os.replace(pending,backup)
+                before=local.total_changes
+                local.executemany('''INSERT INTO commodity_candles
+                    (symbol,timeframe,open_time_utc,"open",high,low,close,source,completed,created_at,updated_at)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?)
+                    ON CONFLICT(symbol,timeframe,open_time_utc,source) DO UPDATE SET
+                    "open"=excluded."open",high=excluded.high,low=excluded.low,close=excluded.close,
+                    completed=excluded.completed,updated_at=excluded.updated_at
+                    WHERE julianday(excluded.updated_at)>julianday(commodity_candles.updated_at)''',values)
+                changed=local.total_changes-before
+            LOG.info('COMMODITY_REMOTE_TAIL_IMPORTED | selected=%s | changed=%s | remote_modified=false',len(rows),changed)
+        except Exception as exc:
+            # Preserve the existing local transaction and all remote rows on
+            # failure. Only exception type is safe; connection errors hold URLs.
+            LOG.warning('COMMODITY_REMOTE_TAIL_UNAVAILABLE | error_type=%s | action=KEEP_PERSISTENT_LOCAL_HISTORY',type(exc).__name__)
 
     @contextmanager
     def _connection(self) -> Iterator[object]:
@@ -394,3 +459,4 @@ def _as_utc(value: object) -> datetime:
 def _normalized_source(value: str) -> str:
     """Normalize persisted spelling without widening the approved source family."""
     return value.strip().upper().replace("-", "_")
+
