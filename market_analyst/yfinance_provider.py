@@ -677,6 +677,7 @@ class YFinanceProvider:
 
     def _normalize_frame(
         self, symbol: str, timeframe: Timeframe, frame, *, required_rows: int | None = None,
+        source_seconds: int | None = None,
     ) -> tuple[Candle, ...]:
         if frame is None or getattr(frame, "empty", True):
             raise MarketDataUnavailable(f"Yahoo Finance returned no data for {symbol} {timeframe.value}.")
@@ -699,7 +700,7 @@ class YFinanceProvider:
         raw = []
         repaired, invalid_dropped = 0, duplicate_rows
         seen_timestamps = set()
-        duration = timedelta(seconds=self.SECONDS[timeframe])
+        duration = timedelta(seconds=source_seconds or self.SECONDS[timeframe])
         for index, row in frame.iterrows():
             try:
                 timestamp = index.to_pydatetime() if hasattr(index, "to_pydatetime") else index
@@ -812,15 +813,15 @@ class YFinanceProvider:
         fresh = bool(ages) and min(ages) <= 7200
         coverage = len(snapshot.series) / 6
         score = min(100, round(45 + coverage * 40 + (15 if fresh else 0)))
-        notes = ("Yahoo Finance broker spreadi sağlamaz; işleme girmeden önce güncel spread manuel olarak kontrol edilmeli.",)
+        notes = ("Yahoo Finance broker spreadi sa�lamaz; i�leme girmeden �nce g�ncel spread manuel olarak kontrol edilmeli.",)
         reference_timeframe = next(
             (item for item in (Timeframe.M5, Timeframe.M15, Timeframe.H1) if item in snapshot.series),
             None,
         )
         reference_price = snapshot.get(reference_timeframe).latest.close if reference_timeframe else None
         reference_source = {
-            Timeframe.M5: "M5 kapanmış mum", Timeframe.M15: "M15 kapanmış mum",
-            Timeframe.H1: "H1 kapanmış mum",
+            Timeframe.M5: "M5 kapanm�� mum", Timeframe.M15: "M15 kapanm�� mum",
+            Timeframe.H1: "H1 kapanm�� mum",
         }.get(reference_timeframe)
         return ExecutionQuality(
             min(score, 70), None, fresh, notes,
@@ -836,7 +837,7 @@ class YFinanceProvider:
             raise MarketDataUnavailable(f"{symbol} macro context requires two completed daily candles.")
         previous, latest = candles[-2], candles[-1]
         change = (latest.close / previous.close - 1) * 100 if previous.close else 0.0
-        return MacroObservation(symbol, latest.close, change, latest.timestamp + timedelta(days=1), "Yahoo Finance kapanmış günlük mumları; zaman damgası mum kapanışıdır")
+        return MacroObservation(symbol, latest.close, change, latest.timestamp + timedelta(days=1), "Yahoo Finance kapanm�� g�nl�k mumlar�; zaman damgas� mum kapan���d�r")
 
     def reset_scan_metrics(self) -> None:
         self._metrics = _empty_metrics()
@@ -1132,4 +1133,5 @@ def _sanitize_yahoo_row(row):
     if volume is not None and (not math.isfinite(volume) or volume < 0):
         volume = None
     return open_price, high, low, close, volume, repaired
+
 
