@@ -177,6 +177,11 @@ class QuotaAnalysisSplit:
         ig_symbols={s for s in policies if self.uses_ig(s)}
         self.yf._split_excluded_primary=set(self.active_td)|ig_symbols
         self.yf.prepare_scan(policies)
+        # Reuse the same Yahoo budget guard; only exact real minute buckets
+        # may replace a stalled five-minute endpoint. Never bless stale input.
+        from .yahoo_minute_repair import repair_cached_sources
+        repair_cached_sources(self.yf,tuple(set(policies)-self.active_td-ig_symbols),
+                              now=self.clock(),ig=self.parent.ig)
         self.warm_hourly_repairs(policies)
         report=dict(at=self.clock().isoformat(),mode="YAHOO_TWELVEDATA",total=len(policies),
             planned_twelvedata=list(self.planned),active_twelvedata=sorted(self.active_td),
@@ -318,3 +323,4 @@ def report_lines(database_path):
     for symbol,check in data["allocation_checks"].items():
         lines.append(f"{symbol}: {check['status']} | {check.get('reason','IG uyumu dogrulandi')}")
     return lines
+
