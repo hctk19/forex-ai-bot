@@ -45,6 +45,11 @@ def repair_snapshot(provider, snapshot, now, attempts, group):
                 return m5
             exact = aggregate_complete_candles(m5, Timeframe.M5, tf, now=now)
             rows = {b.timestamp:b for b in exact}
+            if tf == Timeframe.H1:
+                quarters = store.completed_candles(snapshot.symbol, Timeframe.M15,
+                    max(32, len(native) * 4 + 4), sources=IG_CANONICAL_SOURCES)
+                for hour in aggregate_complete_candles(quarters, Timeframe.M15, tf, now=now):
+                    rows.setdefault(hour.timestamp, hour)
             rows.update((b.timestamp,b) for b in store.completed_candles(
                 snapshot.symbol, tf, max(32,len(native)), sources=IG_CANONICAL_SOURCES))
             return tuple(rows[t] for t in sorted(rows))

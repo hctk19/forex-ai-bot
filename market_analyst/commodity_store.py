@@ -387,6 +387,8 @@ def aggregate_complete_candles(
         source_seconds = 300
         target_seconds = source_seconds * factor
         return _aggregate_fixed(candles, factor, source_seconds, target_seconds, now)
+    if source_timeframe == Timeframe.M15 and target_timeframe == Timeframe.H1:
+        return _aggregate_fixed(candles, 4, 900, 3600, now)
     if source_timeframe == Timeframe.H1 and target_timeframe == Timeframe.H4:
         return _aggregate_fixed(candles, 4, 3600, 14400, now)
     if source_timeframe == Timeframe.DAILY and target_timeframe == Timeframe.WEEKLY:

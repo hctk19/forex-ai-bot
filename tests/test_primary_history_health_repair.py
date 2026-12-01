@@ -81,6 +81,16 @@ def test_complete_canonical_m5_repairs_hourly_without_http(tmp_path):
     assert _validated(fixed,NOW)[1] is None
 
 
+def test_complete_canonical_m15_repairs_hourly_without_http(tmp_path):
+    router, ig, store = provider(tmp_path)
+    store.upsert('NAS100', Timeframe.M15, bars(Timeframe.M15), source='IG_REST')
+    fixed, report = repair_reference_snapshot(
+        get_asset_profile('NAS100'), router, snapshot('NAS100'), NOW, {})
+    assert report['status'] == 'REFRESHED'
+    ig.repair_hourly_tail.assert_not_called()
+    assert _validated(fixed, NOW)[1] is None
+
+
 def test_repair_failure_stays_unresolved_and_keeps_original(tmp_path):
     router,ig,store=provider(tmp_path)
     ig.repair_hourly_tail.side_effect=None
