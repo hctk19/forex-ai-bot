@@ -106,6 +106,8 @@ class PaperQuoteCache:
             if not isinstance(states,dict):
                 states={};self.ig._scan_market_states=states
             for symbol,q in self.quotes.items():
+                from .broker_h1_calendar import observe
+                observe(symbol,q['epic'],q['market_status'],datetime.fromisoformat(q['received_at']))
                 if q["market_status"] != "UNKNOWN":
                     states[symbol]=dict(status=q["market_status"],checked_at=q["received_at"],
                                         source="IG_EXISTING_BATCH",epic=q["epic"])

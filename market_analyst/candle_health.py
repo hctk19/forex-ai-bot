@@ -26,6 +26,15 @@ def series_health(series, symbol, timeframe, now):
     if stamp.utcoffset() is not None:
         age = (now - stamp).total_seconds() - seconds
         result.update(close_age_seconds=age, fresh=0 <= age <= seconds)
+    calendar=None
+    if timeframe==Timeframe.H1 and stamp.utcoffset() is not None:
+        from .broker_h1_calendar import policy,expected_hour
+        calendar=policy(symbol,series,now)
+        if calendar:
+            expected=expected_hour(symbol,now)
+            result.update(session_calendar=calendar,expected_completed_hour=expected.isoformat() if expected else None,
+                          freshness_basis='LAST_TRADABLE_COMPLETED_HOUR')
+            result['fresh']=stamp==expected
     if len(bars) < 32:
         return fail('STRATEGY_HISTORY_INSUFFICIENT_' + timeframe.value)
     if getattr(series, 'symbol', None) != symbol or getattr(series, 'timeframe', None) != timeframe:
@@ -50,9 +59,16 @@ def series_health(series, symbol, timeframe, now):
     for before, after in zip(tail, tail[1:]):
         delta = (after.timestamp - before.timestamp).total_seconds()
         if delta != seconds:
+            if calendar and delta>seconds and delta%seconds==0:
+                from .broker_h1_calendar import closed_gap
+                if closed_gap(symbol,before.timestamp,after.timestamp):
+                    result.setdefault('scheduled_closed_gaps',[]).append(dict(
+                        after=before.timestamp.isoformat(),before=after.timestamp.isoformat(),
+                        closed_hours=int(delta//seconds)-1))
+                    continue
             result['recent_gaps'].append(dict(after=before.timestamp.isoformat(),
                 before=after.timestamp.isoformat(), missing_bars=max(0, int(delta // seconds)-1)))
     if result['recent_gaps']:
         return fail('STRATEGY_RECENT_DATA_GAP_' + timeframe.value)
-    result.update(valid=True, contiguous=True, reason='CURRENT_CONTIGUOUS_COMPLETED_HISTORY')
+    result.update(valid=True, contiguous=True, reason='CURRENT_TRADING_SESSION_HISTORY' if calendar else 'CURRENT_CONTIGUOUS_COMPLETED_HISTORY')
     return result
