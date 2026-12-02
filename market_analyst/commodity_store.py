@@ -7,6 +7,7 @@ as part of an IG canonical series.
 
 from __future__ import annotations
 
+from math import isfinite
 import logging
 import os
 import sqlite3
@@ -271,6 +272,44 @@ class CommodityCandleStore:
             with closing(sqlite3.connect(self.sqlite_path, timeout=30)) as connection:
                 self._create_schema(connection, postgres=False)
                 connection.commit()
+
+    def restore_stream_window(self, symbol: str, start: datetime, end: datetime) -> int:
+        """Fill missing local M5 stream rows from the shared collector archive."""
+        if not self.database_url or self.backend != "sqlite":
+            return 0
+        try:
+            with self._postgres_connection() as remote:
+                rows = self._execute(remote, """
+                    SELECT open_time_utc, "open", high, low, close
+                    FROM commodity_candles
+                    WHERE symbol=? AND timeframe=? AND source='IG_STREAM' AND completed=?
+                      AND open_time_utc BETWEEN ? AND ?
+                    ORDER BY open_time_utc
+                """, (symbol, Timeframe.M5.value, True, start, end)).fetchall()
+            now = datetime.now(UTC).isoformat()
+            with self._lock, self._connection() as local:
+                before = local.total_changes
+                for stamp, opening, high, low, close_price in rows:
+                    utc = _as_utc(stamp)
+                    prices = (opening, high, low, close_price)
+                    if (utc.second or utc.microsecond or utc.minute % 5
+                            or utc + timedelta(minutes=5) > datetime.fromisoformat(now)
+                            or not all(isinstance(v, (int, float)) and isfinite(v) for v in prices)
+                            or not low <= min(opening, close_price) <= max(opening, close_price) <= high):
+                        continue
+                    local.execute("""
+                        INSERT INTO commodity_candles
+                        (symbol,timeframe,open_time_utc,"open",high,low,close,source,
+                         completed,created_at,updated_at) VALUES (?,?,?,?,?,?,?,'IG_STREAM',1,?,?)
+                        ON CONFLICT(symbol,timeframe,open_time_utc,source) DO NOTHING
+                    """, (symbol, Timeframe.M5.value, utc.isoformat(), opening, high,
+                          low, close_price, now, now))
+                local.commit()
+                return local.total_changes - before
+        except Exception as exc:
+            LOG.warning("IG_ARCHIVE_READ_UNAVAILABLE | symbol=%s | error_type=%s",
+                        symbol, type(exc).__name__)
+            return 0
 
     def _has_local_canonical_history(self):
         if not self.sqlite_path.is_file():return False
