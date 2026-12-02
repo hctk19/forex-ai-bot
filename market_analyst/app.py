@@ -843,6 +843,8 @@ def _scan_once_impl(
         try:
             LOG.info('V3_PAPER_PERFORMANCE | %s', json.dumps(paper_journal.metrics(), allow_nan=False))
             paper_journal.log_diagnostics()
+            from .model_team import run as run_model_team
+            run_model_team(paper_journal.path, openai_gateway)
             LOG.info('V3_POSITION_NOTEBOOK | path=%s', paper_journal.export_notebook())
         except Exception:
             LOG.exception('V3_PAPER_PERFORMANCE_UNAVAILABLE')
