@@ -12,7 +12,7 @@ class CandidateWatchTests(unittest.TestCase):
         start = datetime(2026, 12, 2, 14, tzinfo=UTC)
         review = dict(symbol="XAU/USD", side="SELL",
                       blockers=["INSTRUMENT_SETUPS_NOT_CONFIRMED"])
-        evidence = dict(profile_fingerprint="p", setup="pullback", attempts=[
+        evidence = dict(watch_provider="ig", profile_fingerprint="p", setup="pullback", attempts=[
             dict(model_status="ACTIVE", model="pullback", side="SELL", failed=["candle_body"])])
         for minute, price in ((0,100),(0,100),(5,99),(15,99),(30,98),(65,97)):
             now = start + timedelta(minutes=minute)
@@ -20,6 +20,10 @@ class CandidateWatchTests(unittest.TestCase):
                 review.update(paper_opened=minute == 15, blockers=[])
             evidence["watch_bar"] = (now.isoformat(), price)
             observe(db, review, evidence, now + timedelta(minutes=5))
+        evidence["watch_provider"] = "yfinance"
+        later = start + timedelta(minutes=60)
+        evidence["watch_bar"] = (later.isoformat(), 80)
+        observe(db, review, evidence, later + timedelta(minutes=5))
         rows = db.execute("SELECT confirmed,move30,move60 FROM v3_candidate_watch").fetchall()
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0][0], (start + timedelta(minutes=15)).isoformat())

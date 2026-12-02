@@ -7,10 +7,12 @@ import sqlite3
 def observe(db, review, evidence, now):
     stamp, price = evidence["watch_bar"]
     bar = datetime.fromisoformat(stamp)
-    if bar.utcoffset() is None or not isfinite(price) or price <= 0:
+    provider = evidence.get("watch_provider")
+    if (not isinstance(provider, str) or not provider.strip() or bar.utcoffset() is None
+            or bar + timedelta(minutes=5) > now or not isfinite(price) or price <= 0):
         return
     symbol = review["symbol"]
-    profile = evidence["profile_fingerprint"]
+    profile = evidence["profile_fingerprint"] + "|" + provider.strip().lower()
     db.execute("""CREATE TABLE IF NOT EXISTS v3_candidate_watch(
         symbol TEXT, profile TEXT, model TEXT, side TEXT, bar TEXT, missing TEXT,
         price REAL NOT NULL, confirmed TEXT, move30 REAL, move60 REAL,

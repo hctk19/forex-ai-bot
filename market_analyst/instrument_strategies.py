@@ -171,6 +171,7 @@ def propose(snapshot,*,now,entry_policy=None):
     if entry_policy is None:
         bar = histories[Timeframe.M5][-1]
         evidence["watch_bar"] = (bar.timestamp.isoformat(), bar.close)
+        evidence["watch_provider"] = getattr(snapshot.series[Timeframe.M5], "provider", None)
     if weekly_pause(now):return _failure(p,"STRATEGY_MARKET_WEEKEND",evidence)
     session=session_evidence(p,now)
     evidence["session"]=session
