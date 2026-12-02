@@ -266,9 +266,9 @@ def test_1200_randomized_default_trade_plan_outputs_match_authorized_baseline():
     # Reference-paper mode now honors group RR floors; default behavior stays covered below.
     source = Path(__file__).parents[1] / "market_analyst" / "trade_plan.py"
     assert hashlib.sha256(source.read_bytes()).hexdigest() == (
-            # Updated after every asset class planning/final-safety stop floor
-            # was aligned; targets stay fixed and RR is always recomputed.
-            "119dacb3d19c100cbfdcc12f844c1cf8e1a0df89f6814e18aad7af26e20ecea9"
+            # Includes the existing rejection of invalid scalp target selections.
+            # The independent 1,200-case output digest below remains fixed.
+            "9c330717bfb10c4b192cf9ab318d92167045ef07e5bd21decafc377001e96d74"
     )
     rng = random.Random(20260821)
     digest = hashlib.sha256()
