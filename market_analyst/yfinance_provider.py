@@ -127,6 +127,7 @@ class YFinanceProvider:
         self._metrics = _empty_metrics()
         self._sanitize_stats: dict[tuple[str, Timeframe], YFinanceSanitizeStats] = {}
         self._last_batch_failures: dict[str, str] = {}
+        self._fx_minute_cache = {}
         self._rate_limit_until = 0.0
         self._rate_limit_reason: str | None = None
         self._recovery_probe_used = False
@@ -146,10 +147,71 @@ class YFinanceProvider:
                 repaired=self._complete_hourly_from_cached_m5(symbol,tuple(cached),limit)
                 if repaired is not None:return repaired
         candles=self._get_completed_candles(symbol,timeframe,limit,minimum_refresh_seconds=minimum_refresh_seconds)
+        if (symbol in {"USD/NOK", "USD/SEK"} and timeframe in {Timeframe.M5, Timeframe.M15}
+                and callable(getattr(self, "_split_request_guard", None))
+                and os.getenv("V3_INSTRUMENT_STRATEGIES_ENABLED", "false").lower() == "true"):
+            candles = self._restore_fx_interior(symbol, timeframe, candles, limit)
         if guarded_hourly:
             repaired=self._complete_hourly_from_cached_m5(symbol,tuple(candles),limit)
             if repaired is not None:return repaired
         return candles
+
+    def _restore_fx_interior(self, symbol, timeframe, candles, limit):
+        """Fill recent interior gaps only from a complete same-ticker Yahoo minute series."""
+        now = datetime.now(UTC)
+        step = timedelta(seconds=self.SECONDS[timeframe])
+        if not candles or not timedelta(0) <= now - candles[-1].timestamp - step <= step:
+            return candles
+        wanted = set()
+        tail = candles[-13:]
+        for left, right in zip(tail, tail[1:]):
+            delta = right.timestamp - left.timestamp
+            if right.timestamp < now - timedelta(hours=2) or not step < delta <= timedelta(minutes=35):
+                continue
+            if delta % step or int(left.timestamp.timestamp()) % int(step.total_seconds()):
+                continue
+            wanted.update(left.timestamp + i * step for i in range(1, delta // step))
+        if not wanted:
+            return candles
+        cached_at, minutes = self._fx_minute_cache.get(symbol, (None, {}))
+        if cached_at is None or now - cached_at >= timedelta(minutes=15):
+            if self._rate_limit_reason:
+                return candles
+            ticker = self.yahoo_symbol(symbol)
+            minutes = {}
+            self._fx_minute_cache[symbol] = (now, minutes)
+            try:
+                self._metrics["downloads"] += 1
+                raw = self._download(ticker, "1m", "1d")
+                frame = _select_ticker_frame(raw, ticker, 1)
+                for index, row in frame.tail(240).iterrows():
+                    stamp = index.to_pydatetime()
+                    if stamp.utcoffset() is None or stamp.second or stamp.microsecond:
+                        continue
+                    stamp = stamp.astimezone(UTC)
+                    # Duplicated minute timestamps are ambiguous for aggregation.
+                    if stamp in minutes:
+                        minutes[stamp] = None
+                        continue
+                    values = _sanitize_yahoo_row(row)
+                    minutes[stamp] = values[:4] if values and not values[-1] else None
+            except Exception as exc:
+                minutes.clear()
+                if _is_yahoo_rate_limit_error(exc):
+                    self._open_rate_limit_circuit()
+                LOG.info("YF_MINUTE_REPAIR_UNAVAILABLE | symbol=%s | reason=%s", symbol, type(exc).__name__)
+                return candles
+        additions = []
+        for stamp in sorted(wanted):
+            rows = [minutes.get(stamp + timedelta(minutes=i)) for i in range(step // timedelta(minutes=1))]
+            if all(rows):
+                additions.append(Candle(stamp, rows[0][0], max(r[1] for r in rows),
+                                        min(r[2] for r in rows), rows[-1][3]))
+        if not additions:
+            return candles
+        LOG.info("YF_MINUTE_GAP_REPAIR | symbol=%s | timeframe=%s | recovered=%s | missing=%s",
+                 symbol, timeframe.value, len(additions), len(wanted) - len(additions))
+        return tuple(sorted((*candles, *additions), key=lambda c: c.timestamp))[-limit:]
 
     def _complete_hourly_from_cached_m5(self,symbol,native,limit):
         from .forex_history import complete_yahoo_hourly,recent_valid
