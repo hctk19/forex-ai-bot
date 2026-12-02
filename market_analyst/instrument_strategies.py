@@ -168,6 +168,9 @@ def propose(snapshot,*,now,entry_policy=None):
         from .entry_policies import experiment_evidence
         evidence["entry_experiment"]=experiment_evidence(entry_policy)
     if error:return _failure(p,error,evidence)
+    if entry_policy is None:
+        bar = histories[Timeframe.M5][-1]
+        evidence["watch_bar"] = (bar.timestamp.isoformat(), bar.close)
     if weekly_pause(now):return _failure(p,"STRATEGY_MARKET_WEEKEND",evidence)
     session=session_evidence(p,now)
     evidence["session"]=session

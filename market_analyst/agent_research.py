@@ -44,6 +44,9 @@ def record(db, review, now):
     if not strategy.startswith('instrument_v1_'): return
     initialize(db)
     evidence=review.get('strategy_evidence') or {}
+    if evidence.get("watch_bar") and not evidence.get("entry_experiment"):
+        from .candidate_watch import observe
+        observe(db, review, evidence, now)
     blockers=list(review.get('blockers') or [])
     checks=evidence.get('checks') or {}
     failed=[k for k,v in checks.items() if v is False]
@@ -151,6 +154,8 @@ def report(db, *, limit=8):
         rows=db.execute('SELECT symbol,strategy_id,at,payload FROM v3_research_meetings ORDER BY at DESC LIMIT ?',
                         (min(48,max(1,limit)),)).fetchall()
     except sqlite3.OperationalError: rows=[]
+    from .candidate_watch import summary
+    lines.extend(summary(db))
     if not rows:return lines+['Toplanti kaydi henuz yok.']
     for symbol,strategy,at,raw in rows:
         p=json.loads(raw);task=p['task']
