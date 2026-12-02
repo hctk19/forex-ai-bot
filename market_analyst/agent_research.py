@@ -11,7 +11,7 @@ from math import isfinite
 
 LOG = logging.getLogger(__name__)
 ROLES = ('market_scanner','strategy','macro_news','execution','risk_manager',
-         'trade_manager','performance','supervisor')
+         'trade_manager','performance','supervisor','position_coach')
 
 def initialize(db):
     db.execute('''CREATE TABLE IF NOT EXISTS v3_research_meetings(
@@ -116,6 +116,12 @@ def record(db, review, now):
                 wins=sum(v>0 for v in outcomes),losses=sum(v<0 for v in outcomes),
                 total_r=sum(outcomes),minimum_validation_closed=40,
                 validation='INSUFFICIENT' if len(outcomes)<40 else 'REVIEW_REQUIRED')
+        elif role=='position_coach':
+            from .agents.position_coach import context
+            notes = context(db, review['symbol'])
+            status = 'REVIEWED' if notes else 'AWAITING_POSITION'
+            reason = 'POSITION_PATH_AND_OUTCOME' if notes else 'NO_OBSERVED_POSITION'
+            data = dict(notes=notes)
         elif role=='supervisor':
             status='RESOLVED';reason=review.get('decision','WAIT')
             data=dict(final_blockers=blockers,research_owner=owner,live_allowed=False)
@@ -139,22 +145,26 @@ def record(db, review, now):
               dict(sender=owner,recipient='supervisor',issue='RESEARCH_ACCEPTANCE_CRITERION',request=acceptance),
               dict(sender='supervisor',recipient='all',issue='FINAL_RESOLUTION',
                    decision=review.get('decision','WAIT'),blockers=blockers)]
+    if notes:
+        messages.extend([dict(sender='trade_manager',recipient='position_coach',issue='POSITION_REVIEW'),
+                         dict(sender='position_coach',recipient='performance',issue='POSITION_LESSONS',evidence=notes),
+                         dict(sender='position_coach',recipient='strategy',issue='REVIEW_ENTRY_EXIT_PATH',evidence=notes)])
     LOG.info("V3_AGENT_REVIEW_COVERAGE | symbol=%s | planner_blocker=%s | "
              "reviewers_reported=%d/7 | deferred=%s | role_results=%s",
-             review['symbol'], primary, sum(role in findings for role in ROLES[:-1]),
-             ",".join(role for role in ROLES[:-1] if role not in findings) or "none",
+             review['symbol'], primary, sum(role in findings for role in ROLES[:7]),
+             ",".join(role for role in ROLES[:7] if role not in findings) or "none",
              ",".join(f"{role}={finding.get('reason')}" for role, finding in findings.items()))
     payload=dict(mode='RESEARCH_REVIEW_NOT_TRADE_APPROVAL',agents=reports,messages=messages,
         task=task,unique_candle_observations=unique,automatic_code_changes=False,
         automatic_policy_promotion=False,profitability_verified=False)
     db.execute('INSERT OR REPLACE INTO v3_research_meetings VALUES(?,?,?,?)',
         (review['symbol'],strategy,now.isoformat(),json.dumps(payload,allow_nan=False)))
-    LOG.info('V3_RESEARCH_MEETING | symbol=%s | agents=8 | strategy=%s | blocker=%s | owner=%s | action=%s | unique_candles=%s | matched_closed=%s',
+    LOG.info('V3_RESEARCH_MEETING | symbol=%s | agents=9 | strategy=%s | blocker=%s | owner=%s | action=%s | unique_candles=%s | matched_closed=%s',
              review['symbol'],strategy,primary,owner,action,unique,len(outcomes))
     return payload
 
 def report(db, *, limit=8):
-    lines=['8 AJAN ARASTIRMA TOPLANTISI | islem onayindan ayri']
+    lines=['9 AJAN ARASTIRMA TOPLANTISI | islem onayindan ayri']
     try:
         rows=db.execute('SELECT symbol,strategy_id,at,payload FROM v3_research_meetings ORDER BY at DESC LIMIT ?',
                         (min(48,max(1,limit)),)).fetchall()

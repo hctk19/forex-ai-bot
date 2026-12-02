@@ -146,6 +146,8 @@ class PaperJournal:
             db.execute("CREATE UNIQUE INDEX IF NOT EXISTS v3_one_open_symbol ON v3_paper_trades(symbol) WHERE status='OPEN'")
             db.execute('''CREATE TABLE IF NOT EXISTS v3_paper_events (
                 id INTEGER PRIMARY KEY, trade_id INTEGER, at TEXT, event TEXT, detail TEXT)''')
+            from . import position_coach
+            position_coach.initialize(db)
             from ..family_diagnostics import initialize as initialize_family_diagnostics
             initialize_family_diagnostics(db)
             from ..instrument_journal import initialize as initialize_instruments
@@ -229,6 +231,10 @@ class PaperJournal:
                  candidate.estimated_slippage + candidate.extra_cost_price_units, int(candidate.costs_verified)))
             opened = cursor.rowcount == 1
             if opened:
+                from . import position_coach
+                position_coach.update(db, dict(id=cursor.lastrowid, symbol=candidate.symbol,
+                                      side=candidate.side, review_json=json.dumps(review)),
+                                      'OPEN', now.isoformat(), None, None, None, 0, None, False)
                 from ..exit_trials import admit
                 admit(db,cursor.lastrowid,candidate,review,now)
                 db.execute('INSERT INTO v3_paper_events(trade_id,at,event,detail) VALUES (?,?,?,?)',
@@ -364,6 +370,11 @@ class PaperJournal:
                         event = 'TP1_YARIM_KAPANIS_STOP_GIRISE' if partial != was_partial else status
                         db.execute('INSERT INTO v3_paper_events(trade_id,at,event,detail) VALUES (?,?,?,?)',
                                    (row['id'], (bar.timestamp+timedelta(seconds=bar_seconds)).isoformat(), event, detail))
+                    from . import position_coach
+                    close_r = ((direction * (bar.close - row['entry']) - friction) / risk
+                               if status == active_status and risk > 0 else None)
+                    position_coach.update(db, row, status, (bar.timestamp + timedelta(seconds=bar_seconds)).isoformat(),
+                                          result, mfe, mae, measured, close_r, partial)
                     if status != active_status:
                         break
 
@@ -520,6 +531,8 @@ class PaperJournal:
         from ..exit_trials import report as exit_report
         with closing(sqlite3.connect(self.path)) as db:
             metrics['exit_trials']=exit_report(db)
+            from .position_coach import context
+            metrics['position_coach'] = context(db, symbol, side=side, strategy=strategy_id)
         metrics['cohort'] = dict(symbol=symbol, side=side, regime=regime, strategy_id=strategy_id, fill_model=fill_model, sample=len(values),
                                 mean_r=sum(values)/len(values) if values else None,
                                 total_r=sum(values), sufficient=len(values)>=30)
@@ -561,6 +574,8 @@ class PaperJournal:
             research_lines=notes_report(db)
             from ..agent_research import report as research_report
             research_lines+=research_report(db)
+            from .position_coach import notebook
+            research_lines+=notebook(db)
         def clean(value):
             return str(value).replace('\r', ' ').replace('\n', ' ')
         def position(row):
