@@ -347,7 +347,7 @@ def build_trade_plan(
                             _raw_target_count(direction, reference_price, target_zones),
                             len(candidates), minimum_rr, None, None, "NO_SCALP_TARGET", reason,
                             selected_rr=None)
-        watch = _target_breakout_watch_plan(direction=direction, candidates=candidates[selected_index:],
+        watch = _target_breakout_watch_plan(candidates=candidates[selected_index:],
             reference_price=reference_price, setup_atr=setup_atr, stop_distance=stop_distance,
             minimum_rr=minimum_rr, scalp_only=True)
         return None, _invalid(reference_price, reference_price_source, setup_atr, minimum_rr,

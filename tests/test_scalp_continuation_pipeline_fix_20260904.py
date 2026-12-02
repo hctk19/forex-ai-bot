@@ -61,3 +61,16 @@ def test_continuation_target_is_opt_in_and_old_default_stays_structure_only():
     assert idea is None
     assert not validation.is_valid
     assert validation.problems == (LOW_RR_REASON,)
+
+
+def test_higher_timeframe_only_target_completes_scan_without_publishing_trade():
+    idea, validation = build_trade_plan(
+        direction=TrendDirection.BULLISH, reference_price=100.0,
+        reference_price_source="M5 close",
+        entry_zones=(z("support", 99, 99.3, Timeframe.M5, "support", 75),),
+        target_zones=(z("resistance", 104, 105, Timeframe.H4, "resistance", 85),),
+        setup_atr=1., minimum_rr=1.6, scalp_target_mode=True,
+        allow_scalp_continuation_target=False,
+    )
+    assert idea is None and not validation.is_valid
+    assert not validation.tp_rr_values
