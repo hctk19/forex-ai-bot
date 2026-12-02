@@ -14,6 +14,7 @@ class EntryPolicy:
     structural_stop: bool = False
 
 POLICIES = {
+    "pullback_followthrough": EntryPolicy(),
     "baseline": EntryPolicy(),
     "candle_confirmation": EntryPolicy(candle_confirmation=True),
     "early_trigger": EntryPolicy(early_trigger=True),
@@ -21,12 +22,14 @@ POLICIES = {
     "structural_stop": EntryPolicy(structural_stop=True),
     "combined": EntryPolicy(True, True, True, True),
 }
-LABELS = dict(baseline="Mevcut kurallar",candle_confirmation="Fitil / mum teyidi",
+LABELS = dict(pullback_followthrough="Geri cekilmede iki kapanis teyidi",baseline="Mevcut kurallar",candle_confirmation="Fitil / mum teyidi",
               early_trigger="Erken tetikleyici",neutral_m15="Notr M15 toparlanmasi",
               structural_stop="Yapiya gore stop",combined="Dort degisiklik birlikte")
 
 def experiment_evidence(policy):
     config = dict(asdict(POLICIES[policy]),parameters=dict(PARAMETERS))
+    if policy == "pullback_followthrough":
+        config["two_close_pullback_version"] = 1
     raw = json.dumps(dict(version=VERSION,policy=policy,config=config),sort_keys=True)
     return dict(version=VERSION,policy=policy,config=config,
                 fingerprint=sha256(raw.encode()).hexdigest(),paper_only=True)
@@ -55,6 +58,17 @@ def apply_pattern(pattern, name, profile, histories, side, vol, policy):
     def close_position(bar):
         span=bar.high-bar.low
         return ((bar.close-bar.low) if side==1 else (bar.high-bar.close))/span if span>0 else 0.
+    if (policy == "pullback_followthrough" and name == "trend_pullback"
+            and [key for key, passed in checks.items() if not passed] == ["candle_body"]):
+        # Two directional completed candles, each closing toward its own extreme.
+        # All other baseline checks, including trigger, must already pass.
+        confirmed = (side * (last.close - previous.close) > 0
+                     and all(side * (b.close - b.open) > 0
+                             and close_position(b) >= PARAMETERS["close_position_min"]
+                             for b in (previous, last)))
+        if confirmed:
+            checks["candle_body"] = True
+            proof["changes"]["candle_body"] = "TWO_DIRECTIONAL_PULLBACK_CLOSES"
     if rules.candle_confirmation and name in {"range_reversal","countertrend_reclaim"}:
         zone=pattern.get("zone")
         rejection=False

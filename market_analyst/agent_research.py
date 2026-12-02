@@ -44,6 +44,9 @@ def record(db, review, now):
     if not strategy.startswith('instrument_v1_'): return
     initialize(db)
     evidence=review.get('strategy_evidence') or {}
+    if evidence.get("watch_bar") and not evidence.get("entry_experiment"):
+        from .candidate_watch import observe
+        observe(db, review, evidence, now)
     blockers=list(review.get('blockers') or [])
     checks=evidence.get('checks') or {}
     failed=[k for k,v in checks.items() if v is False]
@@ -136,6 +139,11 @@ def record(db, review, now):
               dict(sender=owner,recipient='supervisor',issue='RESEARCH_ACCEPTANCE_CRITERION',request=acceptance),
               dict(sender='supervisor',recipient='all',issue='FINAL_RESOLUTION',
                    decision=review.get('decision','WAIT'),blockers=blockers)]
+    LOG.info("V3_AGENT_REVIEW_COVERAGE | symbol=%s | planner_blocker=%s | "
+             "reviewers_reported=%d/7 | deferred=%s | role_results=%s",
+             review['symbol'], primary, sum(role in findings for role in ROLES[:-1]),
+             ",".join(role for role in ROLES[:-1] if role not in findings) or "none",
+             ",".join(f"{role}={finding.get('reason')}" for role, finding in findings.items()))
     payload=dict(mode='RESEARCH_REVIEW_NOT_TRADE_APPROVAL',agents=reports,messages=messages,
         task=task,unique_candle_observations=unique,automatic_code_changes=False,
         automatic_policy_promotion=False,profitability_verified=False)
@@ -151,6 +159,8 @@ def report(db, *, limit=8):
         rows=db.execute('SELECT symbol,strategy_id,at,payload FROM v3_research_meetings ORDER BY at DESC LIMIT ?',
                         (min(48,max(1,limit)),)).fetchall()
     except sqlite3.OperationalError: rows=[]
+    from .candidate_watch import summary
+    lines.extend(summary(db))
     if not rows:return lines+['Toplanti kaydi henuz yok.']
     for symbol,strategy,at,raw in rows:
         p=json.loads(raw);task=p['task']

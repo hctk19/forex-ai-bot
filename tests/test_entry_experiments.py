@@ -53,6 +53,18 @@ def run_lab(lab,data,*,now=NOW,p=None,news=None,batch=None):
 
 
 class EntryHypotheses(unittest.TestCase):
+    def test_two_close_pullback_requires_all_other_checks(self):
+        for side in (1, -1):
+            bars = [NS(open=100 + side*i, close=100 + side*(i+.8),
+                       low=min(100 + side*i, 100 + side*(i+1)),
+                       high=max(100 + side*i, 100 + side*(i+1))) for i in range(2)]
+            history = {Timeframe.M5: bars, Timeframe.M15: [], Timeframe.H1: []}
+            for trigger in (True, False):
+                pattern = {"checks": {"candle_body": False, "trigger_structure": trigger}}
+                result = apply_pattern(pattern, "trend_pullback", None, history, side, 1,
+                                       "pullback_followthrough")
+                self.assertEqual(result["checks"]["candle_body"], trigger)
+
     def test_wick_reversal_changes_only_experiment_and_preserves_reclaim(self):
         data=wick_data()
         baseline=propose(data,now=NOW)
@@ -287,7 +299,7 @@ class ForwardEntryLab(unittest.TestCase):
                 run_lab(lab,data)
             report=lab.report(NOW)
             self.assertEqual(report["scan"]["symbols"],48)
-            self.assertEqual(report["scan"]["lanes"],6)
+            self.assertEqual(report["scan"]["lanes"],len(POLICIES))
             for stats in report["lanes"].values():
                 self.assertEqual(stats["observations"],48)
                 self.assertEqual(stats["errors"],0)

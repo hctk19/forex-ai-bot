@@ -632,12 +632,21 @@ class IGMarketDataProvider:
             if latest is None or not 1 <= gap <= 6:
                 return ()
             points = gap
+        start=boundary-timedelta(minutes=5*(points-1))
+        if os.getenv("IG_COLLECTOR_ARCHIVE_ENABLED", "false").lower() == "true":
+            restored = self.candle_store.restore_stream_window(symbol, start, boundary)
+            if restored:
+                cached = self.candle_store.completed_candles(
+                    symbol, Timeframe.M5, limit, sources=IG_CANONICAL_SOURCES)
+                stamps = {candle.timestamp for candle in cached}
+                LOG.info("IG_ARCHIVE_REPAIR | symbol=%s | restored=%s", symbol, restored)
+                if all(start + timedelta(minutes=5 * n) in stamps for n in range(points)):
+                    return cached
         if (not self._historical_network_permitted(symbol,Timeframe.M5)
                 or not self._bootstrap_network_permitted(points,gap_repair=True)):
             return ()
         market=self.discover_market(symbol)
         if market is None:return ()
-        start=boundary-timedelta(minutes=5*(points-1))
         offset=getattr(self,"_history_offset_minutes",None)
         request_shift=timedelta(minutes=offset if offset is not None else 0)
         params=dict(resolution="MINUTE_5",pageSize=points,pageNumber=1,
