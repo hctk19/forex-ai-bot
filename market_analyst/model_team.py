@@ -48,19 +48,36 @@ def read_evidence(db, tool, symbol):
     return rows
 
 
-def select_case(db):
-    row = db.execute("""SELECT id,symbol,side,status,entry,original_stop,stop,tp1,tp2,
+def queue_cases(db, now):
+    # Capture each trade independently. A second open symbol or a new close
+    # must not be hidden by another symbol's discussion.
+    rows = db.execute("""SELECT id,symbol,side,status,entry,original_stop,stop,tp1,tp2,
         partial,net_r,mfe_r,mae_r,excursion_bars,opened_at,closed_at,last_bar,review_json
-        FROM v3_paper_trades ORDER BY (status IN ('OPEN','TRACKING')) DESC,id DESC LIMIT 1""").fetchone()
-    if row is None or row["status"] not in ("OPEN","TRACKING"):
-        # One near-entry case per symbol/day, with older completed cases retained as memory.
-        has_watch = db.execute("SELECT 1 FROM sqlite_master WHERE name='v3_candidate_watch'").fetchone()
-        watch = db.execute("""SELECT symbol,side,model,missing,price,bar FROM v3_candidate_watch
-            ORDER BY bar DESC LIMIT 1""").fetchone() if has_watch else None
-        if watch and (not row or watch["bar"] > (row["closed_at"] or row["opened_at"])):
-            return ("watch/"+watch["symbol"]+"/"+watch["bar"][:10], watch["symbol"], dict(watch))
-    if row is None:
-        return None
+        FROM v3_paper_trades WHERE status IN ('OPEN','TRACKING','CLOSED','AMBIGUOUS')
+        ORDER BY id DESC""")
+    for row in rows.fetchall():
+        key = f"trade/{row['id']}/{row['status']}/{row['partial']}"
+        if row['status'] in ('OPEN','TRACKING'):
+            key += '/' + (row['last_bar'] or row['opened_at'])[:13]
+        if db.execute("SELECT 1 FROM v3_model_cases WHERE case_key=?", (key,)).fetchone():
+            continue
+        evidence = trade_evidence(db, row)
+        db.execute("INSERT INTO v3_model_cases(case_key,symbol,evidence) VALUES(?,?,?)",
+                   (key,row["symbol"],json.dumps(evidence,allow_nan=False)))
+        if row['status'] in ('CLOSED','AMBIGUOUS'):
+            for state in ('OPEN','TRACKING'):
+                db.execute("UPDATE v3_model_cases SET done=2,lease=NULL,lease_until=NULL "
+                           "WHERE case_key LIKE ? AND done=0",
+                           (f"trade/{row['id']}/{state}/%",))
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='v3_candidate_watch'").fetchone():
+        for row in db.execute("""SELECT symbol,side,model,missing,price,bar FROM v3_candidate_watch
+                WHERE bar>=? ORDER BY bar DESC""",((now-timedelta(minutes=20)).isoformat(),)).fetchall():
+            key = '/'.join(('watch',row['symbol'],row['side'],row['model'],row['bar'][:10]))
+            db.execute("INSERT OR IGNORE INTO v3_model_cases(case_key,symbol,evidence) VALUES(?,?,?)",
+                       (key,row['symbol'],json.dumps(dict(row),allow_nan=False)))
+
+
+def trade_evidence(db, row):
     data = dict(row)
     review = json.loads(data.pop("review_json") or "{}")
     data["strategy"] = review.get("strategy_id")
@@ -71,10 +88,7 @@ def select_case(db):
     data["matched_history"] = [dict(r) for r in db.execute("""SELECT id,side,net_r,mfe_r,mae_r,
         excursion_bars,closed_at FROM v3_paper_trades WHERE symbol=? AND status='CLOSED'
         AND id<? ORDER BY id DESC LIMIT 5""", (data["symbol"],data["id"]))]
-    key = f"trade/{data['id']}/{data['status']}/{data['partial']}"
-    if data["status"] in ("OPEN","TRACKING"):
-        key += "/" + (data["last_bar"] or data["opened_at"])[:13]
-    return key, data["symbol"], data
+    return data
 
 
 def advance(path, ask, model, now):
@@ -85,12 +99,11 @@ def advance(path, ask, model, now):
             initialize(db)
             db.execute("""CREATE TABLE IF NOT EXISTS v3_model_lookups(
                 case_id INTEGER, role TEXT, tool TEXT, evidence TEXT, PRIMARY KEY(case_id,role))""")
-            candidate = select_case(db)
-            if candidate:
-                key, symbol, evidence = candidate
-                db.execute("INSERT OR IGNORE INTO v3_model_cases(case_key,symbol,evidence) VALUES(?,?,?)",
-                           (key, symbol, json.dumps(evidence, allow_nan=False)))
-            case = db.execute("SELECT * FROM v3_model_cases WHERE done=0 ORDER BY id LIMIT 1").fetchone()
+            queue_cases(db,now)
+            case = db.execute("""SELECT * FROM v3_model_cases WHERE done=0
+                ORDER BY CASE WHEN case_key LIKE '%/OPEN/%' OR case_key LIKE '%/TRACKING/%' THEN 0
+                              WHEN EXISTS(SELECT 1 FROM v3_model_turns WHERE case_id=v3_model_cases.id) THEN 1
+                              WHEN case_key LIKE 'watch/%' THEN 2 ELSE 3 END,id LIMIT 1""").fetchone()
             if not case or (case["lease_until"] and case["lease_until"] > now.isoformat()):
                 return
             messages = [dict(r) for r in db.execute("""SELECT role,recipient,message FROM v3_model_turns
