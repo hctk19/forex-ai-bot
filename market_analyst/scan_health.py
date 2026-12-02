@@ -55,7 +55,10 @@ def _state(provider,symbol,now):
         return dict(status='UNKNOWN')
 
 def enrich(payload,provider,now):
+    from .scan_availability import cached_status, record
+    import sqlite3
     counts=Counter()
+    samples=[]
     for symbol,row in payload.get('assets',{}).items():
         health=row.get('health') or {}
         ready=(not row.get('integrity_error') and all(health.get(tf,{}).get('available') is True
@@ -69,15 +72,29 @@ def enrich(payload,provider,now):
         row['data_state']=state
         row['broker_state']=broker
         row['data_ready']=ready
+        status = broker.get("status") or cached_status(provider,symbol,now)
+        sample = "UNKNOWN"
+        if status in {"TRADEABLE","DEAL_NO_EDIT"}:
+            sample = "READY" if ready else "MISSED"
+        elif status in {"CLOSED","EDITS_ONLY","ON_AUCTION","ON_AUCTION_NO_EDITS"}:
+            sample = "CLOSED"
+        samples.append((symbol,sample))
         counts[state]+=1
         LOG.info('V3_ASSET_DATA_HEALTH | %s',json.dumps(dict(symbol=symbol,state=state,
-                 timeframes=health,broker=broker),allow_nan=False))
+                 timeframes=health,broker=broker,integrity_error=row.get('integrity_error'),blockers=row.get('blockers',[])),allow_nan=False))
     summary=dict(scanned=len(payload.get('assets',{})),current_data=counts['CURRENT_DATA'],
         broker_closed=counts['BROKER_CLOSED'],unresolved_data=counts['UNRESOLVED_DATA'],
         resolved=counts['CURRENT_DATA']+counts['BROKER_CLOSED'],
         all_resolved=bool(counts) and not counts['UNRESOLVED_DATA'],
         all_current=bool(counts) and counts['CURRENT_DATA']==len(payload.get('assets',{})),
         closed_is_fresh_data=False)
+    path = getattr(getattr(provider, 'analysis_split', None), 'path', None)
+    if path:
+        try:
+            payload['availability_24h'] = record(path, samples, now)
+            LOG.info('V3_OPEN_SCAN_AVAILABILITY | %s',json.dumps(payload['availability_24h']))
+        except sqlite3.Error as exc:
+            LOG.warning('V3_AVAILABILITY_STORAGE_FAILED | reason=%s',type(exc).__name__)
     payload['data_coverage']=summary
     LOG.info('V3_SCAN_HEALTH | %s',json.dumps(summary,allow_nan=False))
     return payload
@@ -91,6 +108,10 @@ def report(payload,now):
         h=row.get('health',{}).get('5m',{});b=row.get('broker_state',{})
         lines.append(f"{symbol}: {row.get('data_state','UNKNOWN')} | M5 UTC={h.get('candle_at','yok')} | kaynak={h.get('provider','-')}")
         failures=[tf+': '+str(info.get('reason','DOGRULANMADI')) for tf,info in row.get('health',{}).items() if info.get('valid') is not True]
+        a = payload.get('availability_24h', {}).get(symbol)
+        if a and a['open_scans']:
+            pct = 100 * (1 - a['missed']/a['open_scans'])
+            lines.append(f"  Son 24s acik tarama={a['open_scans']} | kayip={a['missed']} | guncel=%{pct:.1f} | en uzun gozlenen kesinti={a['longest_observed_gap_seconds']//60} dk")
         if failures:lines.append('  Veri engeli: '+'; '.join(failures))
         if row.get('integrity_error'):lines.append('  Butunluk: '+row['integrity_error'])
         if b:lines.append(f"  Broker={b.get('status')} | kontrol UTC={b.get('checked_at','dogrulanmadi')}")

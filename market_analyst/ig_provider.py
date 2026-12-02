@@ -617,7 +617,7 @@ class IGMarketDataProvider:
         )
         return tuple(candles[-limit:])
 
-    def repair_intraday_gap(self,symbol,limit=260,*,minimum_points=6):
+    def repair_intraday_gap(self,symbol,limit=260,*,minimum_points=6,missing_tail_only=False):
         """Fetch one explicit UTC window per M5 boundary after a stale store read."""
         now=datetime.now(UTC);boundary=_latest_completed_boundary(now,300)
         attempts=getattr(self,"_intraday_gap_attempts",None)
@@ -628,6 +628,10 @@ class IGMarketDataProvider:
         latest=self.candle_store.latest(symbol,Timeframe.M5)
         gap=int((boundary-latest.timestamp).total_seconds()//300) if latest else min(limit,60)
         points=min(60,max(6,gap+2,min(60,int(minimum_points))))
+        if missing_tail_only:
+            if latest is None or not 1 <= gap <= 6:
+                return ()
+            points = gap
         if (not self._historical_network_permitted(symbol,Timeframe.M5)
                 or not self._bootstrap_network_permitted(points,gap_repair=True)):
             return ()
@@ -638,7 +642,7 @@ class IGMarketDataProvider:
         request_shift=timedelta(minutes=offset if offset is not None else 0)
         params=dict(resolution="MINUTE_5",pageSize=points,pageNumber=1,
                     **{"from":(start+request_shift).strftime("%Y-%m-%dT%H:%M:%S"),
-                       "to":(now+request_shift).strftime("%Y-%m-%dT%H:%M:%S")})
+                       "to":((boundary+timedelta(seconds=299) if missing_tail_only else now)+request_shift).strftime("%Y-%m-%dT%H:%M:%S")})
         path="/prices/"+quote(market.ig_epic,safe="")+"?"+urlencode(params)
         self._metrics["historical_requests"]+=1
         self._metrics["historical_points_requested"]+=points

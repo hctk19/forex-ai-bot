@@ -126,6 +126,41 @@ class QuotaAnalysisSplit:
         LOG.info("V3_FX_H1_PREWARM | extra_downloads=0 | repair_budget_max=8 | repairs_used=%s | ready=%s",
                  getattr(self.parent,"_forex_repairs_this_scan",0)-before,",".join(ready))
 
+    def recover_startup_m5(self, policies, quotes):
+        """Use at most two bounded broker repairs for recently active, open products."""
+        if getattr(self, "_startup_m5_checked", False) or not quotes:
+            return
+        self._startup_m5_checked = True
+        now = self.clock()
+        expected = datetime.fromtimestamp(int(now.timestamp()) // 300 * 300 - 300, UTC)
+        ig = self.parent.ig
+        repair = getattr(ig, "repair_intraday_gap", None)
+        store = getattr(ig, "candle_store", None)
+        if not callable(repair) or store is None:
+            return
+        attempts = 0
+        for symbol in sorted(policies):
+            quote = quotes.get(symbol, {})
+            if not self.uses_ig(symbol) or quote.get("market_status") not in {"TRADEABLE", "DEAL_NO_EDIT"}:
+                continue
+            try:
+                age = (now - datetime.fromisoformat(quote["received_at"])).total_seconds()
+                if not 0 <= age <= 120:
+                    continue
+                last = store.latest(symbol, Timeframe.M5)
+                if last is None or not 300 <= (expected-last.timestamp).total_seconds() <= 1800:
+                    continue
+                attempts += 1
+                repaired = repair(symbol, missing_tail_only=True)
+                latest = repaired[-1].timestamp if repaired else last.timestamp
+                LOG.info("V3_STARTUP_M5_GAP | symbol=%s | source=IG | first_missing=%s | expected=%s | latest=%s | complete=%s",
+                         symbol, (last.timestamp+timedelta(minutes=5)).isoformat(), expected.isoformat(),
+                         latest.isoformat(), latest >= expected)
+            except (ValueError, KeyError, TypeError, OSError) as exc:
+                LOG.warning("V3_STARTUP_M5_REPAIR_FAILED | symbol=%s | reason=%s",symbol,type(exc).__name__)
+            if attempts >= 2:
+                break
+
     def prepare(self,policies):
         now=self.clock();self.active_td=set();self.series={};self.reasons={};self.yahoo_scan_units=0
         plan=self.audit(now);self._restore_limits(plan)
@@ -146,6 +181,7 @@ class QuotaAnalysisSplit:
         quotes=getattr(self.parent.ig,"_paper_quote_cache",None)
         if isinstance(quotes,PaperQuoteCache) and quotes.symbols:
             quotes.quote(quotes.symbols[0])
+        self.recover_startup_m5(policies, getattr(quotes, "quotes", {}))
         for symbol in self.planned:
             try:
                 status=getattr(quotes,"quotes",{}).get(symbol,{})
