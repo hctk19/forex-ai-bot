@@ -192,7 +192,12 @@ def finalize_snapshot(snapshot, *, now, journal, calendar_batch=None,
                  if f['agent']=='risk_manager' and 'entry_reference' in f['metrics']), None)
     if instrument_mode and risk:
         from ..paper_learning import micro_lot
-        review['entry_audit']['micro_lot_scenario'] = micro_lot(candidate, risk)
+        exposure = micro_lot(candidate, risk)
+        review['entry_audit']['micro_lot_scenario'] = exposure
+        minimum_loss = exposure.get('minimum_stop_usd')
+        if minimum_loss is not None and minimum_loss > risk['risk_budget']:
+            review['decision'] = 'WAIT'
+            review['blockers'].append('MINIMUM_CONTRACT_STOP_EXCEEDS_PAPER_BUDGET')
     history = {tf.value: [dict(at=b.timestamp.isoformat(),open=b.open,high=b.high,
                               low=b.low,close=b.close) for b in snapshot.get(tf).candles[-96:]]
                for tf in (Timeframe.M5,Timeframe.M15,Timeframe.H1)}
