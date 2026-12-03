@@ -80,6 +80,17 @@ def _pattern(name,p,histories,side,vol,now,entry_policy=None):
             h1_efficiency=eff>=p.minimum_efficiency,pullback_touch=touched,
             pullback_opposite_candle=opposite,ema_reclaim=recovered,
             trigger_structure=advance and (side*(last.close-(previous.high if side==1 else previous.low))>0 or structure))
+        # A directional rejection can recover the EMA with a small body.
+        # Require a strong close beyond the prior extreme, and a wick through the EMA.
+        span = last.high - last.low
+        wick = min(last.open,last.close)-last.low if side == 1 else last.high-max(last.open,last.close)
+        edge = last.high-last.close if side == 1 else last.close-last.low
+        rejects = (span > 0 and wick >= .45*span and edge <= .15*span and
+                   last.low <= fast <= last.high and recovered and
+                   side*(last.close-(previous.high if side == 1 else previous.low)) > 0)
+        if entry_policy is None and not common["candle_body"] and rejects:
+            common["candle_body"] = True
+            info["entry_variant"] = "EMA_WICK_RECLAIM"
         info.update(pullback_ema=fast,pullback_lookback=p.pullback_lookback)
     elif name in ("break_retest","opening_range"):
         opening=opening_range(p.symbol,m5,now) if name=="opening_range" else None
@@ -250,7 +261,7 @@ def propose(snapshot,*,now,entry_policy=None):
             score=min(85,66+int(evidence["body_ratio"]*10)+int(efficiency(h1)*8))
             mean_reversion=model in ("range_reversal","countertrend_reclaim")
             from .entry_policies import strategy_id
-            return dict(symbol=symbol,group=p.group,strategy_id=strategy_id(p,model,ev.get("entry_experiment")),
+            return dict(symbol=symbol,group=p.group,strategy_id=strategy_id(p,model,ev.get("entry_experiment")) + ("_wick" if ev.get("entry_variant") == "EMA_WICK_RECLAIM" else ""),
                 accepted=True,side=pattern["side"],reason=model,entry=last.close,stop=stop,
                 target=targets[0],target2=targets[1] if len(targets)>1 else None,
                 atr=vol,confidence=score,regime="mean_reversion" if mean_reversion else "strong_trend",
