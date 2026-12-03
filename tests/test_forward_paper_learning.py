@@ -37,3 +37,24 @@ def test_history_is_point_in_time_and_excludes_ambiguous(tmp_path):
             db.execute('INSERT INTO v3_paper_trades VALUES (?,?,?,?,?,?,?,?,?)',
                        (i,'NAS100','BUY',status,-1,0,5,date,'{"strategy_id":"legacy_v3"}'))
     assert [r[0] for r in prior_closes(path,candidate(),datetime(2026,12,2,tzinfo=UTC),'REFERENCE_ASSUMED')] == [0]
+
+
+def test_wick_reclaim_is_directional_and_has_a_separate_strategy():
+    from dataclasses import replace
+    from test_instrument_v1 import NOW, plan_data
+    from market_analyst.models import Timeframe
+    from market_analyst.instrument_strategies import propose
+    for direction in ('BUY','SELL'):
+        data = plan_data(direction)
+        series = dict(data.series)
+        item = series[Timeframe.M5]
+        bars = list(item.candles)
+        values = dict(open=100.60, high=100.82, low=100.13, close=100.79)
+        if direction == 'SELL':
+            values = dict(open=99.40, high=99.87, low=99.18, close=99.21)
+        bars[-1] = replace(bars[-1], **values)
+        series[Timeframe.M5] = replace(item,candles=bars)
+        plan = propose(replace(data,series=series),now=NOW)
+        assert plan['accepted'] and plan['strategy_id'].endswith('_wick')
+        assert plan['side'] == direction
+        assert plan['evidence']['checks']['ema_wick_rejection_close']
