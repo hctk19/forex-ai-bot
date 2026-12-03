@@ -58,3 +58,13 @@ def test_wick_reclaim_is_directional_and_has_a_separate_strategy():
         assert plan['accepted'] and plan['strategy_id'].endswith('_wick')
         assert plan['side'] == direction
         assert plan['evidence']['checks']['ema_wick_rejection_close']
+
+
+def test_repeated_measured_givebacks_stage_a_distant_first_target():
+    from dataclasses import replace
+    c = replace(candidate(), target=164)
+    rows = [(i,-1,1.4,10) for i in range(5)]
+    updated, wait = apply_lessons(c,rows,SimpleNamespace(close=153),SimpleNamespace(high=152))
+    assert not wait and c.stop == updated.stop
+    assert c.entry < updated.target < c.target and updated.target2 == c.target
+    assert updated.strategy_evidence['paper_learning_v1']['action'] == 'STAGE_FIRST_EXIT'
