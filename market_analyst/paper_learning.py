@@ -43,6 +43,7 @@ def micro_lot(candidate, risk):
     base, _, quote = symbol.partition('/')
     source = 'STANDARD_FX_100000_SCENARIO'
     value = None
+    min_lot = None
     if quote == 'USD' and base not in ('XAU', 'XAG'):
         value = 1000 * move
     elif base == 'USD' and quote and candidate.stop > 0:
@@ -61,9 +62,13 @@ def micro_lot(candidate, risk):
                 raise ValueError()
             value = .01 * move / size * usd
             source = 'CONFIGURED_USD_TICK_SPEC'
+            minimum = spec.get('minimum_lot')
+            if type(minimum) in (int,float) and math.isfinite(minimum) and minimum > 0:
+                min_lot = minimum
     except (ValueError, KeyError, TypeError, AttributeError):
         return dict(lots=.01, stop_usd=None, source='INVALID_CONTRACT_SPEC')
-    return dict(lots=.01, stop_usd=round(value, 2) if value is not None and math.isfinite(value) else None,
+    minimum_stop_usd = (min_lot * value / .01 if min_lot and value is not None else None)
+    return dict(lots=.01, minimum_stop_usd=minimum_stop_usd, stop_usd=round(value, 2) if value is not None and math.isfinite(value) else None,
                 source=source if value is not None else 'CONTRACT_OR_FX_RATE_REQUIRED')
 
 
