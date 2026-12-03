@@ -32,6 +32,25 @@ def apply_lessons(candidate, rows, last, previous):
     lesson = dict(trade_ids=[x[0] for x in rows], sample=len(rows), losses=losses,
                   givebacks=givebacks, requires_break_close=strict, break_close=confirmed,
                   action='WAIT_FOR_BREAK_CLOSE' if strict and not confirmed else 'USE_PLAN')
+    # Preserve the structural level as the runner. Risk and group reviewers
+    # validate the revised first target again at the executable quote.
+    from .market_groups import group_policy
+    from .instrument_profiles import get_profile
+    if (len(rows) >= 5 and givebacks >= 3 and sum(x[1] for x in rows) < 0
+            and (not strict or confirmed)):
+        fill = max(candidate.entry,candidate.ask) if side == 1 else min(candidate.entry,candidate.bid)
+        friction = candidate.estimated_slippage + candidate.extra_cost_price_units
+        risk = side * (fill-candidate.stop) + friction
+        first_r = max(2.0, get_profile(candidate.symbol).minimum_rr + .25,
+                      group_policy(candidate.symbol)['minimum_rr'] + .25)
+        reward = side*(candidate.target-fill)-friction
+        if risk > 0 and reward > 2*first_r*risk:
+            first = fill + side*(first_r*risk+friction)
+            lesson.update(action='STAGE_FIRST_EXIT', initial_target=candidate.target,
+                          first_target=first, first_target_rr=first_r)
+            candidate = replace(candidate,target=first,target2=candidate.target,
+                                strategy_evidence={**candidate.strategy_evidence,
+                                  'net_rr':first_r,'target_source':'MATCHED_PAPER_GIVEBACKS'})
     return replace(candidate, strategy_evidence={**candidate.strategy_evidence,
                    'paper_learning_v1':lesson}), strict and not confirmed
 
