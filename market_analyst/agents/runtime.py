@@ -556,7 +556,8 @@ class PaperJournal:
             success_lines=report(db)
             from ..exit_trials import report_lines
             from ..paper_costs import costs_report
-            validation_lines=report_lines(db)+costs_report(db)
+            from ..paper_learning import position_notes
+            validation_lines=report_lines(db)+costs_report(db)+position_notes(db)
             from ..instrument_journal import notes_report
             research_lines=notes_report(db)
             from ..agent_research import report as research_report
