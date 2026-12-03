@@ -89,7 +89,8 @@ def _pattern(name,p,histories,side,vol,now,entry_policy=None):
                    last.low <= fast <= last.high and recovered and
                    side*(last.close-(previous.high if side == 1 else previous.low)) > 0)
         if entry_policy is None and not common["candle_body"] and rejects:
-            common["candle_body"] = True
+            del common["candle_body"]
+            common["ema_wick_rejection_close"] = True
             info["entry_variant"] = "EMA_WICK_RECLAIM"
         info.update(pullback_ema=fast,pullback_lookback=p.pullback_lookback)
     elif name in ("break_retest","opening_range"):
