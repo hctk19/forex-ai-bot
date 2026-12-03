@@ -47,6 +47,17 @@ def paper_notification_text(candidate, review, *, trade_id, created_at=None):
         lines.extend([f"Profil: {e.get('profile_id')} | {str(e.get('profile_fingerprint',''))[:12]}",
             f"H1 gercek trend: {candidate.trend} | ters yon teyit: {bool(e.get('countertrend'))}",
             f"Haber: {candidate.news_context.get('state')} | kapsam: {candidate.news_context.get('source_coverage',{}).get('available',0)} kaynak"])
+        audit = review.get('entry_audit', {})
+        micro = audit.get('micro_lot_scenario', {})
+        if micro:
+            lines.append(f"Paper modelinde stop riski: {risk.get('rounded_risk', '-')} | birim: {risk.get('quantity_unit', '-')}")
+            estimate = micro.get('stop_usd')
+            lines.append(f"0,01 lot stop mesafesi (USD, masraf hariç): {estimate if estimate is not None else 'sözleşme/kur gerekli'} | {micro['source']}")
+        lesson = e.get('paper_learning_v1')
+        if lesson:
+            lines.append(f"Benzer kapanış: {lesson['sample']} | zarar: {lesson['losses']} | +1R sonrası zarar: {lesson['givebacks']} | ek kırılım teyidi: {lesson['requires_break_close']}")
+            lines.append(f"Giriş teyidi: {e.get('entry_variant') or e.get('setup')} | önceki mum sınırı aşıldı: {lesson['break_close']}")
+            lines.append(f"Takip: ilk hedef {candidate.target}, geçersizlik {candidate.stop}. Kapanışta önceki mum sınırı ve ilk hedefe ilerlemeyi izle.")
         for item in candidate.news_context.get('articles',[])[:2]:
             lines.append(f"Haber [{item['role']}]: {item['title']} | {item['url']}")
         lines.append("Enstruman modeli ileri demo hipotezidir; skor kazanma olasiligi degildir.")

@@ -65,6 +65,20 @@ def _pattern(name,p,histories,side,vol,now,entry_policy=None):
     common=dict(candle_direction=side*(last.close-last.open)>0,
                 candle_body=abs(last.close-last.open)/(last.high-last.low or 1)>=p.minimum_body)
     info=dict(model=name,side="BUY" if side==1 else "SELL",checks=common)
+    if (entry_policy is None and name in ("trend_pullback","break_retest","opening_range")
+            and not common["candle_body"] and hdir == mdir == side):
+        # Two closed directional bars can confirm the same move in stages.
+        span = max(last.high,previous.high) - min(last.low,previous.low)
+        bodies = side * ((last.close-last.open) + (previous.close-previous.open))
+        edge = last.high-last.close if side == 1 else last.close-last.low
+        if (span > 0 and side*(previous.close-previous.open) > 0 and
+                side*(last.close-last.open) > 0 and bodies >= p.minimum_body*span
+                and edge <= .25*span and side*(last.close-previous.close) > 0
+                and side*(last.close-(previous.high if side == 1 else previous.low)) > 0
+                and abs(last.open-previous.close) <= .15*vol):
+            del common["candle_body"]
+            common["two_bar_follow_through"] = True
+            info["entry_variant"] = "TWO_BAR_FOLLOW_THROUGH"
     if name=="trend_pullback":
         fast=ema([b.close for b in m5[:-1]],8)
         touched=False;opposite=False
@@ -80,6 +94,18 @@ def _pattern(name,p,histories,side,vol,now,entry_policy=None):
             h1_efficiency=eff>=p.minimum_efficiency,pullback_touch=touched,
             pullback_opposite_candle=opposite,ema_reclaim=recovered,
             trigger_structure=advance and (side*(last.close-(previous.high if side==1 else previous.low))>0 or structure))
+        # A directional rejection can recover the EMA with a small body.
+        # Require a strong close beyond the prior extreme, and a wick through the EMA.
+        span = last.high - last.low
+        wick = min(last.open,last.close)-last.low if side == 1 else last.high-max(last.open,last.close)
+        edge = last.high-last.close if side == 1 else last.close-last.low
+        rejects = (span > 0 and wick >= .45*span and edge <= .15*span and
+                   last.low <= fast <= last.high and recovered and
+                   side*(last.close-(previous.high if side == 1 else previous.low)) > 0)
+        if entry_policy is None and common.get("candle_body") is False and rejects:
+            del common["candle_body"]
+            common["ema_wick_rejection_close"] = True
+            info["entry_variant"] = "EMA_WICK_RECLAIM"
         info.update(pullback_ema=fast,pullback_lookback=p.pullback_lookback)
     elif name in ("break_retest","opening_range"):
         opening=opening_range(p.symbol,m5,now) if name=="opening_range" else None
@@ -235,11 +261,13 @@ def propose(snapshot,*,now,entry_policy=None):
             # Take a first exit inside distant energy targets. Keep the original
             # opposing level for the runner and revalidate TP1 at the quote gate.
             first_exit_rr = max(2.0, minimum + 0.25)
-            if p.group == "energy" and model == "break_retest" and rr > 2 * first_exit_rr:
+            stage_energy = p.group == "energy" and model == "break_retest"
+            stage_variant = pattern.get("entry_variant") in ("EMA_WICK_RECLAIM", "TWO_BAR_FOLLOW_THROUGH")
+            if (stage_energy or stage_variant) and rr > 2 * first_exit_rr:
                 first_exit = executable + side * (first_exit_rr * risk + .02 * vol)
                 targets = [first_exit, structural_target]
                 rr = first_exit_rr
-                target_source = "ENERGY_BREAK_RETEST_STAGED_EXIT"
+                target_source = "ENERGY_BREAK_RETEST_STAGED_EXIT" if stage_energy else "CONFIRMED_ENTRY_STAGED_EXIT"
             ev=dict(evidence)
             ev.update(pattern)
             ev.update(setup=model,checks=dict(base_checks,**pattern["checks"]),
@@ -250,7 +278,7 @@ def propose(snapshot,*,now,entry_policy=None):
             score=min(85,66+int(evidence["body_ratio"]*10)+int(efficiency(h1)*8))
             mean_reversion=model in ("range_reversal","countertrend_reclaim")
             from .entry_policies import strategy_id
-            return dict(symbol=symbol,group=p.group,strategy_id=strategy_id(p,model,ev.get("entry_experiment")),
+            return dict(symbol=symbol,group=p.group,strategy_id=strategy_id(p,model,ev.get("entry_experiment")) + {"EMA_WICK_RECLAIM":"_wick", "TWO_BAR_FOLLOW_THROUGH":"_two_bar"}.get(ev.get("entry_variant"), ""),
                 accepted=True,side=pattern["side"],reason=model,entry=last.close,stop=stop,
                 target=targets[0],target2=targets[1] if len(targets)>1 else None,
                 atr=vol,confidence=score,regime="mean_reversion" if mean_reversion else "strong_trend",

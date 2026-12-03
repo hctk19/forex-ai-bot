@@ -154,6 +154,14 @@ def finalize_snapshot(snapshot, *, now, journal, calendar_batch=None,
     if instrument_mode:
         from dataclasses import replace
         candidate=replace(candidate,portfolio_context=journal.instrument_portfolio_context(candidate.symbol))
+    if instrument_mode and entry_policy is None:
+        from ..paper_learning import prior_closes, apply_lessons
+        previous = snapshot.get(Timeframe.M5).candles[-2]
+        history = prior_closes(journal.path, candidate, now, cost_evidence['fill_model'])
+        candidate, needs_confirmation = apply_lessons(candidate, history, bar, previous)
+        if needs_confirmation:
+            proposal = dict(proposal, evidence=candidate.strategy_evidence)
+            return wait('PAPER_HISTORY_REQUIRES_BREAK_CLOSE')
     review = review_candidate(candidate)
     stamp=getattr(calendar_batch,'fetched_at',None)
     provider_verified=getattr(calendar_batch,'verified',False) is True
@@ -180,6 +188,16 @@ def finalize_snapshot(snapshot, *, now, journal, calendar_batch=None,
         instrument_news=candidate.news_context,portfolio_context=candidate.portfolio_context,
         strategy_evidence=candidate.strategy_evidence,cost_evidence=cost_evidence,
         exit_spread_assumption='ENTRY_HALF_SPREAD_HELD_CONSTANT' if cost_evidence.get('applied') else 'LEGACY_REFERENCE_LEVELS')
+    risk = next((f['metrics'] for f in review.get('findings', [])
+                 if f['agent']=='risk_manager' and 'entry_reference' in f['metrics']), None)
+    if instrument_mode and risk:
+        from ..paper_learning import micro_lot
+        exposure = micro_lot(candidate, risk)
+        review['entry_audit']['micro_lot_scenario'] = exposure
+        minimum_loss = exposure.get('minimum_stop_usd')
+        if minimum_loss is not None and minimum_loss > risk['risk_budget']:
+            review['decision'] = 'WAIT'
+            review['blockers'].append('MINIMUM_CONTRACT_STOP_EXCEEDS_PAPER_BUDGET')
     history = {tf.value: [dict(at=b.timestamp.isoformat(),open=b.open,high=b.high,
                               low=b.low,close=b.close) for b in snapshot.get(tf).candles[-96:]]
                for tf in (Timeframe.M5,Timeframe.M15,Timeframe.H1)}
