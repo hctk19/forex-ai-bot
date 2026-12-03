@@ -1,0 +1,87 @@
+"""Paper entry feedback and contract-specific exposure scenarios."""
+from contextlib import closing
+from dataclasses import replace
+import json
+import math
+import os
+import sqlite3
+
+
+def prior_closes(path, candidate, at, fill_model):
+    # Use only outcomes already known at decision time, from comparable fills.
+    with closing(sqlite3.connect(path)) as db:
+        rows = db.execute("""
+            SELECT id, net_r, mfe_r, excursion_bars FROM v3_paper_trades
+            WHERE symbol=? AND side=? AND status='CLOSED' AND net_r IS NOT NULL
+              AND julianday(closed_at)<=julianday(?)
+              AND CASE WHEN json_valid(review_json) THEN json_extract(review_json,'$.strategy_id') END=?
+              AND coalesce(CASE WHEN json_valid(review_json) THEN json_extract(review_json,'$.entry_audit.cost_evidence.fill_model') END,
+                           'REFERENCE_ASSUMED')=?
+            ORDER BY julianday(closed_at) DESC, id DESC LIMIT 12
+        """, (candidate.symbol, candidate.side, at.isoformat(), candidate.strategy_id, fill_model))
+        return rows.fetchall()
+
+
+def apply_lessons(candidate, rows, last, previous):
+    side = 1 if candidate.side == 'BUY' else -1
+    confirmed = side * (last.close - (previous.high if side == 1 else previous.low)) > 0
+    losses = sum(r < 0 for _, r, _, _ in rows)
+    givebacks = sum(r < 0 and bool(n) and mfe is not None and mfe >= 1
+                    for _, r, mfe, n in rows)
+    strict = len(rows) >= 5 and sum(x[1] for x in rows) < 0 and losses * 3 >= len(rows) * 2
+    lesson = dict(trade_ids=[x[0] for x in rows], sample=len(rows), losses=losses,
+                  givebacks=givebacks, requires_break_close=strict, break_close=confirmed,
+                  action='WAIT_FOR_BREAK_CLOSE' if strict and not confirmed else 'USE_PLAN')
+    return replace(candidate, strategy_evidence={**candidate.strategy_evidence,
+                   'paper_learning_v1':lesson}), strict and not confirmed
+
+
+def micro_lot(candidate, risk):
+    """USD stop-distance scenario for 0.01 lot; never infer contracts from margin."""
+    symbol = candidate.symbol
+    move = abs(risk['entry_reference'] - candidate.stop)
+    base, _, quote = symbol.partition('/')
+    source = 'STANDARD_FX_100000_SCENARIO'
+    value = None
+    if quote == 'USD' and base not in ('XAU', 'XAG'):
+        value = 1000 * move
+    elif base == 'USD' and quote and candidate.stop > 0:
+        value = 1000 * move / candidate.stop
+    elif symbol == 'NAS100':
+        # Published IG US Tech 100 USD100-per-point contract; MT5 mapping unconfirmed.
+        value = move
+        source = 'IG_US_TECH_100_USD100_PER_POINT_SCENARIO'
+    # Account-specific USD tick value per one lot, in normalized price units.
+    try:
+        specs = json.loads(os.getenv('V3_PAPER_USD_TICK_SPECS', '{}'))
+        spec = specs.get(symbol) if isinstance(specs, dict) else None
+        if spec is not None:
+            size, usd = spec['tick_size'], spec['usd_loss_per_tick_one_lot']
+            if not all(type(x) in (int,float) and math.isfinite(x) and x > 0 for x in (size,usd)):
+                raise ValueError()
+            value = .01 * move / size * usd
+            source = 'CONFIGURED_USD_TICK_SPEC'
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return dict(lots=.01, stop_usd=None, source='INVALID_CONTRACT_SPEC')
+    return dict(lots=.01, stop_usd=round(value, 2) if value is not None and math.isfinite(value) else None,
+                source=source if value is not None else 'CONTRACT_OR_FX_RATE_REQUIRED')
+
+
+def position_notes(db):
+    rows = db.execute("""SELECT id,symbol,side,status,partial,net_r,mfe_r,mae_r
+        FROM v3_paper_trades ORDER BY (status IN ('OPEN','TRACKING')) DESC,id DESC LIMIT 20""")
+    lines = ['POZISYON TAKIBI VE KAPANIS DERSLERI']
+    for tid,symbol,side,status,partial,result,mfe,mae in rows:
+        if status == 'AMBIGUOUS':
+            note = 'Cikis sirasi belirsiz. Ogrenme orneginden haric.'
+        elif status == 'CLOSED':
+            note = ('1R veya ustu kari geri verdi.' if result is not None and result < 0 and (mfe or 0) >= 1
+                    else 'Kapanis kaydedildi.')
+        elif partial:
+            note = 'Kismi cikis yapildi. Kalan miktarin stopunu ve TP2 seviyesini izle.'
+        elif (mfe or 0) >= 1:
+            note = 'En az 1R lehe hareket goruldu. Ilk hedefe ve stopa kalan mesafeyi izle.'
+        else:
+            note = 'Bir sonraki kapanmis mumda ilk stop ve hedefi kontrol et.'
+        lines.append(f'#{tid} {symbol} {side} {status} | {note} | sonuc={result}R MFE={mfe}R MAE={mae}R')
+    return lines
