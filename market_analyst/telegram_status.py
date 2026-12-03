@@ -55,6 +55,8 @@ def status_text(path, command, *, now=None):
             lines=[header,freshness]
             if command in {'/ajantoplanti','/arastirma'}:
                 from .agent_research import report
+                from .model_team import report as model_report
+                lines.extend(model_report(db))
                 lines.extend(report(db,limit=8))
             elif command=='/saglik':
                 from .scan_health import report
@@ -94,14 +96,23 @@ def status_text(path, command, *, now=None):
                 from .exit_trials import report_lines
                 lines.extend(report_lines(db))
             elif command=='/pozisyonlar':
+                from .model_team import report as model_report
+                lines.extend(model_report(db))
                 rows=db.execute("SELECT id,symbol,side,entry,stop,tp1,tp2,opened_at FROM v3_paper_trades WHERE status IN ('OPEN','TRACKING') ORDER BY id DESC LIMIT 10").fetchall()
-                lines.extend(f"#{r['id']} {r['symbol']} {r['side']}\nGiris {r['entry']} | SL {r['stop']} | TP1 {r['tp1']} | TP2 {r['tp2']}\nAcilis UTC: {r['opened_at']}" for r in rows)
+                has_coach = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='v3_position_coach'").fetchone()
+                def coach_note(trade_id):
+                    note = db.execute("SELECT note,at FROM v3_position_coach WHERE trade_id=?", (trade_id,)).fetchone() if has_coach else None
+                    return [f"Kural tabanli gozlem | {note[0]} | UTC {note[1]}"] if note else []
+                for r in rows:
+                    lines.append(f"#{r['id']} {r['symbol']} {r['side']}\nGiris {r['entry']} | SL {r['stop']} | TP1 {r['tp1']} | TP2 {r['tp2']}\nAcilis UTC: {r['opened_at']}")
+                    lines.extend(coach_note(r['id']))
                 if not rows: lines.append('Acik demo pozisyon yok.')
                 lines.append('SON KAPANAN / BELIRSIZ DEMO SONUCLAR')
                 closed=db.execute("SELECT id,symbol,side,status,net_r,closed_at FROM v3_paper_trades WHERE status IN ('CLOSED','AMBIGUOUS') ORDER BY id DESC LIMIT 5").fetchall()
                 for row in closed:
                     event=db.execute("SELECT detail FROM v3_paper_events WHERE trade_id=? AND event='CLOSED' ORDER BY id DESC LIMIT 1",(row['id'],)).fetchone()
                     lines.append(f"#{row['id']} {row['symbol']} {row['side']} | {row['status']} | {row['net_r']}R | UTC {row['closed_at']} | {str(event[0])[:100] if event else 'Cikis ayrintisi yok'}")
+                    lines.extend(coach_note(row['id']))
             elif command=='/piyasalar':
                 rows=db.execute('SELECT at,payload FROM v3_market_group_scans WHERE at>=? ORDER BY id DESC LIMIT 288',
                     ((now-timedelta(hours=24)).isoformat(),)).fetchall()

@@ -49,6 +49,11 @@ def feedback_round(candidate, findings):
         send('performance','all','RESEARCH_NOTE_REQUIRED',
              dict(test='MATCHED_VERSION_SYMBOL_SIDE_REGIME_COST_MODEL',
                   tune_automatically=False,required_closed=30))
+    coaching = metrics.get('position_coach')
+    if coaching:
+        send('performance','position_coach','MATCHED_POSITION_LESSONS',{'symbol':candidate.symbol})
+        send('position_coach','strategy','REVIEW_MATCHED_POSITION_PATHS',coaching)
+        send('position_coach','trade_manager','COMPARE_EXIT_BEHAVIOR',coaching)
     trials=metrics.get('exit_trials')
     if isinstance(trials,dict):
         send('performance','strategy','MATCHED_EXIT_COMPARISON',
@@ -63,7 +68,7 @@ def feedback_round(candidate, findings):
     send('supervisor', 'all', 'PEER_REVIEW_RESOLUTION',
          'WAIT' if any(not f.passed for f in findings) else 'PAPER_ONLY_WITH_FROZEN_POLICY')
     return dict(mode='DETERMINISTIC_PEER_FEEDBACK', llm_calls=0,
-                agents=[f.agent for f in findings]+['supervisor'],
+                agents=[f.agent for f in findings]+['supervisor']+(['position_coach'] if coaching else []),
                 rounds=[{'stage': 'independent_review', 'reports': len(findings)},
                         {'stage': 'peer_feedback', 'messages': messages}],
                 automatic_code_changes=False, automatic_policy_promotion=False)
