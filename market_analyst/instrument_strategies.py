@@ -261,11 +261,13 @@ def propose(snapshot,*,now,entry_policy=None):
             # Take a first exit inside distant energy targets. Keep the original
             # opposing level for the runner and revalidate TP1 at the quote gate.
             first_exit_rr = max(2.0, minimum + 0.25)
-            if p.group == "energy" and model == "break_retest" and rr > 2 * first_exit_rr:
+            stage_energy = p.group == "energy" and model == "break_retest"
+            stage_variant = pattern.get("entry_variant") in ("EMA_WICK_RECLAIM", "TWO_BAR_FOLLOW_THROUGH")
+            if (stage_energy or stage_variant) and rr > 2 * first_exit_rr:
                 first_exit = executable + side * (first_exit_rr * risk + .02 * vol)
                 targets = [first_exit, structural_target]
                 rr = first_exit_rr
-                target_source = "ENERGY_BREAK_RETEST_STAGED_EXIT"
+                target_source = "ENERGY_BREAK_RETEST_STAGED_EXIT" if stage_energy else "CONFIRMED_ENTRY_STAGED_EXIT"
             ev=dict(evidence)
             ev.update(pattern)
             ev.update(setup=model,checks=dict(base_checks,**pattern["checks"]),
