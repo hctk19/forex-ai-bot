@@ -1,0 +1,39 @@
+import sqlite3
+from types import SimpleNamespace
+from datetime import UTC, datetime
+from market_analyst.agents.core import Candidate
+from market_analyst.paper_learning import micro_lot, apply_lessons, prior_closes
+
+
+def candidate(symbol='NAS100'):
+    return Candidate(symbol,'BUY',150,149,153,149.99,150)
+
+
+def test_exposure_scenarios(monkeypatch):
+    risk = {'entry_reference':150}
+    assert micro_lot(candidate(),risk)['stop_usd'] == 1
+    assert micro_lot(candidate('USD/JPY'),risk)['stop_usd'] == round(1000/149,2)
+    assert micro_lot(candidate('EUR/JPY'),risk)['stop_usd'] is None
+    monkeypatch.setenv('V3_PAPER_USD_TICK_SPECS','{"NAS100":{"tick_size":0.1,"usd_loss_per_tick_one_lot":1}}')
+    assert micro_lot(candidate(),risk)['stop_usd'] == .1
+
+
+def test_feedback_requires_a_confirmed_close_after_repeated_losses():
+    last = SimpleNamespace(close=151)
+    prior = SimpleNamespace(high=152)
+    rows = [(i,-1,1.4,10) for i in range(5)]
+    adjusted, wait = apply_lessons(candidate(),rows,last,prior)
+    assert wait and adjusted.strategy_evidence['paper_learning_v1']['givebacks'] == 5
+    assert not apply_lessons(candidate(),rows[:4],last,prior)[1]
+    last.close=153
+    assert not apply_lessons(candidate(),rows,last,prior)[1]
+
+
+def test_history_is_point_in_time_and_excludes_ambiguous(tmp_path):
+    path = tmp_path/'paper.db'
+    with sqlite3.connect(path) as db:
+        db.execute('CREATE TABLE v3_paper_trades(id,symbol,side,status,net_r,mfe_r,excursion_bars,closed_at,review_json)')
+        for i,(status,date) in enumerate([('CLOSED','2026-12-01'),('AMBIGUOUS','2026-12-01'),('CLOSED','2026-12-03')]):
+            db.execute('INSERT INTO v3_paper_trades VALUES (?,?,?,?,?,?,?,?,?)',
+                       (i,'NAS100','BUY',status,-1,0,5,date,'{"strategy_id":"legacy_v3"}'))
+    assert [r[0] for r in prior_closes(path,candidate(),datetime(2026,12,2,tzinfo=UTC),'REFERENCE_ASSUMED')] == [0]
