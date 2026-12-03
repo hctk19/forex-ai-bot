@@ -95,7 +95,9 @@ def _pattern(name,p,histories,side,vol,now,entry_policy=None):
         candidates=[]
         # A real break may need several closed bars to retest. Never demand an
         # arbitrary exactly-three-bar choreography, or accept a failed hold.
-        for break_index in range(len(m5)-3,max(p.breakout_lookback,len(m5)-p.pullback_lookback-3)-1,-1):
+        # A closed retest bar can also confirm beyond the preceding bar's extreme.
+        latest_break = len(m5) - (2 if name == "break_retest" else 3)
+        for break_index in range(latest_break,max(p.breakout_lookback,len(m5)-p.pullback_lookback-3)-1,-1):
             old=m5[break_index-p.breakout_lookback:break_index]
             if len(old)<p.breakout_lookback:continue
             level=(opening["high"] if side==1 else opening["low"]) if opening else (
@@ -103,7 +105,8 @@ def _pattern(name,p,histories,side,vol,now,entry_policy=None):
             broke=m5[break_index]
             breakout=(side*(broke.close-level)>0 and side*(m5[break_index-1].close-level)<=0)
             retests=[]
-            for i in range(break_index+1,len(m5)-1):
+            retest_end = len(m5) if name == "break_retest" else len(m5)-1
+            for i in range(break_index+1,retest_end):
                 b=m5[i]
                 touched=(level-.6*vol<=b.low<=level+.2*vol if side==1 else
                          level-.2*vol<=b.high<=level+.6*vol)
@@ -226,11 +229,22 @@ def propose(snapshot,*,now,entry_policy=None):
                 attempts[-1]["checks"]["net_rr"]=False
                 attempts[-1].update(net_rr=rr,minimum_rr=minimum)
                 continue
+            target_source = "NEAREST_CONFIRMED_M15_H1_PIVOT_OR_EXTREME"
+            structural_target = targets[0]
+            structural_rr = rr
+            # Take a first exit inside distant energy targets. Keep the original
+            # opposing level for the runner and revalidate TP1 at the quote gate.
+            first_exit_rr = max(2.0, minimum + 0.25)
+            if p.group == "energy" and model == "break_retest" and rr > 2 * first_exit_rr:
+                first_exit = executable + side * (first_exit_rr * risk + .02 * vol)
+                targets = [first_exit, structural_target]
+                rr = first_exit_rr
+                target_source = "ENERGY_BREAK_RETEST_STAGED_EXIT"
             ev=dict(evidence)
             ev.update(pattern)
             ev.update(setup=model,checks=dict(base_checks,**pattern["checks"]),
                 attempts=attempts,net_rr=rr,minimum_rr=minimum,stop_atr=distance/vol,
-                target_source="NEAREST_CONFIRMED_M15_H1_PIVOT_OR_EXTREME",
+                target_source=target_source,structural_target=structural_target,structural_rr=structural_rr,
                 countertrend=model=="countertrend_reclaim")
             if entry_policy is not None:ev["stop_policy_evidence"]=stop_evidence
             score=min(85,66+int(evidence["body_ratio"]*10)+int(efficiency(h1)*8))
