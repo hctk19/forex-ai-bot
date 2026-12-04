@@ -75,6 +75,6 @@ def notebook(db):
     cur = db.execute("""SELECT trade_id,symbol,side,status,note,result_r,close_r FROM v3_position_coach
         ORDER BY (status IN ('OPEN','TRACKING')) DESC,trade_id DESC LIMIT 20""")
     return ["9. AJAN | POZISYON DANISMANI"] + [
-        f"#{trade_id} {symbol} {side} | {status} | {note} | "
+        f"#{trade_id} {symbol} {side} | durum={status} | {note} | "
         f"sonuc R={result if result is not None else '-'} | kalan birim kapanis R={round(close_r,2) if close_r is not None else '-'}"
         for trade_id,symbol,side,status,note,result,close_r in cur]
