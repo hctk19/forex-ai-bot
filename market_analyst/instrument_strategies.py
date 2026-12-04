@@ -151,6 +151,8 @@ def _pattern(name,p,histories,side,vol,now,entry_policy=None):
                 touched=(level-.6*vol<=b.low<=level+.2*vol if side==1 else
                          level-.2*vol<=b.high<=level+.6*vol)
                 held=all(side*(x.close-level)>0 for x in m5[i:-1])
+                if name == "opening_range" and i == len(m5)-1 and retests:
+                    continue
                 if name == "opening_range" and i == len(m5)-1:
                     # Require the final bar to open on the broken side and
                     # actually touch the level before closing beyond the prior extreme.
