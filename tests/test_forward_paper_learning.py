@@ -68,3 +68,47 @@ def test_repeated_measured_givebacks_stage_a_distant_first_target():
     assert not wait and c.stop == updated.stop
     assert c.entry < updated.target < c.target and updated.target2 == c.target
     assert updated.strategy_evidence['paper_learning_v1']['action'] == 'STAGE_FIRST_EXIT'
+
+
+def test_stalled_entries_need_a_close_near_the_directional_extreme():
+    from dataclasses import replace
+    rows = [(i, -1, .2, 5) for i in range(5)]
+    for side in ('BUY', 'SELL'):
+        c = replace(candidate(), side=side)
+        prior = SimpleNamespace(high=150.5, low=149.5)
+        bar = SimpleNamespace(high=152, low=148, close=151 if side == 'BUY' else 149)
+        bar.close += -.1 if side == 'BUY' else .1
+        adjusted, wait = apply_lessons(c, rows, bar, prior)
+        assert wait and adjusted.strategy_evidence['paper_learning_v1']['stalled_losses'] == 5
+        bar.close = bar.high if side == 'BUY' else bar.low
+        assert not apply_lessons(c, rows, bar, prior)[1]
+
+
+def test_dollar_target_scenarios_use_the_exit_exchange_rate():
+    from dataclasses import replace
+    c = replace(candidate('USD/JPY'), target2=156)
+    exposure = micro_lot(c, {'entry_reference':150})
+    assert exposure['gross_tp1_usd'] == round(3000 / 153, 2)
+    assert exposure['gross_tp2_usd'] == round(6000 / 156, 2)
+    assert micro_lot(candidate('EUR/JPY'), {'entry_reference':150})['gross_tp1_usd'] is None
+
+
+def test_inside_bar_entry_requires_a_closed_break_of_the_mother_bar():
+    from dataclasses import replace
+    from test_instrument_v1 import NOW, plan_data
+    from market_analyst.models import Timeframe
+    from market_analyst.instrument_strategies import propose
+    for side in ('BUY', 'SELL'):
+        data = plan_data(side)
+        item = data.series[Timeframe.M5]
+        bars = list(item.candles)
+        values = ((100.2,100.55,100.05,100.4), (100.3,100.48,100.2,100.39))
+        for i, (o,h,l,c) in zip((-3,-2), values):
+            if side == 'SELL':
+                o,h,l,c = 200-o,200-l,200-h,200-c
+            bars[i] = replace(bars[i],open=o,high=h,low=l,close=c)
+        def result():
+            return propose(replace(data,series={**data.series,Timeframe.M5:replace(item,candles=list(bars))}),now=NOW)
+        assert result()['strategy_id'].endswith('_inside_break')
+        bars[-1] = replace(bars[-1],close=100.53 if side=='BUY' else 99.47)
+        assert not result()['strategy_id'].endswith('_inside_break')
