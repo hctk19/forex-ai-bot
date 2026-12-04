@@ -134,7 +134,9 @@ def _pattern(name,p,histories,side,vol,now,entry_policy=None):
         # A real break may need several closed bars to retest. Never demand an
         # arbitrary exactly-three-bar choreography, or accept a failed hold.
         # A closed retest bar can also confirm beyond the preceding bar's extreme.
-        latest_break = len(m5) - (2 if name == "break_retest" else 3)
+        # A closed opening-range retest may itself confirm the break.
+        same_bar_retest = name == "break_retest" or entry_policy is None
+        latest_break = len(m5) - (2 if same_bar_retest else 3)
         for break_index in range(latest_break,max(p.breakout_lookback,len(m5)-p.pullback_lookback-3)-1,-1):
             old=m5[break_index-p.breakout_lookback:break_index]
             if len(old)<p.breakout_lookback:continue
@@ -143,12 +145,18 @@ def _pattern(name,p,histories,side,vol,now,entry_policy=None):
             broke=m5[break_index]
             breakout=(side*(broke.close-level)>0 and side*(m5[break_index-1].close-level)<=0)
             retests=[]
-            retest_end = len(m5) if name == "break_retest" else len(m5)-1
+            retest_end = len(m5) if same_bar_retest else len(m5)-1
             for i in range(break_index+1,retest_end):
                 b=m5[i]
                 touched=(level-.6*vol<=b.low<=level+.2*vol if side==1 else
                          level-.2*vol<=b.high<=level+.6*vol)
                 held=all(side*(x.close-level)>0 for x in m5[i:-1])
+                if name == "opening_range" and i == len(m5)-1 and retests:
+                    continue
+                if name == "opening_range" and i == len(m5)-1:
+                    # Require the final bar to open on the broken side and
+                    # actually touch the level before closing beyond the prior extreme.
+                    touched = touched and side*(b.open-level) >= 0 and b.low <= level <= b.high
                 if touched and held:retests.append(i)
             held=all(side*(b.close-level)>0 for b in m5[break_index+1:])
             pattern_checks=dict(breakout_close=breakout,retest=bool(retests),
@@ -165,7 +173,10 @@ def _pattern(name,p,histories,side,vol,now,entry_policy=None):
         info.update(breakout_level=level,breakout_candle_at=m5[bi].timestamp.isoformat(),
             retest_candle_at=m5[ri].timestamp.isoformat() if ri is not None else None,
             breakout_age_bars=len(m5)-1-bi)
-        if opening:info["opening_range"]=opening
+        if opening:
+            info["opening_range"]=opening
+            if ri == len(m5)-1:
+                info["entry_variant"]="OPENING_RETEST_CLOSE"
     else:
         zone=_zone(histories,side,last.close,vol)
         swept=(min(b.low for b in m5[-5:-2])<zone-.05*vol if side==1 and zone is not None else
@@ -290,7 +301,7 @@ def propose(snapshot,*,now,entry_policy=None):
             score=min(85,66+int(evidence["body_ratio"]*10)+int(efficiency(h1)*8))
             mean_reversion=model in ("range_reversal","countertrend_reclaim")
             from .entry_policies import strategy_id
-            return dict(symbol=symbol,group=p.group,strategy_id=strategy_id(p,model,ev.get("entry_experiment")) + {"EMA_WICK_RECLAIM":"_wick", "TWO_BAR_FOLLOW_THROUGH":"_two_bar", "INSIDE_BAR_BREAK":"_inside_break"}.get(ev.get("entry_variant"), ""),
+            return dict(symbol=symbol,group=p.group,strategy_id=strategy_id(p,model,ev.get("entry_experiment")) + {"EMA_WICK_RECLAIM":"_wick", "TWO_BAR_FOLLOW_THROUGH":"_two_bar", "INSIDE_BAR_BREAK":"_inside_break", "OPENING_RETEST_CLOSE":"_or_retest_close"}.get(ev.get("entry_variant"), ""),
                 accepted=True,side=pattern["side"],reason=model,entry=last.close,stop=stop,
                 target=targets[0],target2=targets[1] if len(targets)>1 else None,
                 atr=vol,confidence=score,regime="mean_reversion" if mean_reversion else "strong_trend",
