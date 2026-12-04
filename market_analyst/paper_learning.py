@@ -32,6 +32,17 @@ def apply_lessons(candidate, rows, last, previous):
     lesson = dict(trade_ids=[x[0] for x in rows], sample=len(rows), losses=losses,
                   givebacks=givebacks, requires_break_close=strict, break_close=confirmed,
                   action='WAIT_FOR_BREAK_CLOSE' if strict and not confirmed else 'USE_PLAN')
+    # Distinguish failed entries from trades that advanced before giving back gains.
+    stalled = sum(r < 0 and bool(n) and mfe is not None and 0 <= mfe < .25
+                  for _, r, mfe, n in rows)
+    lesson.update(stalled_losses=stalled, net_sample_r=round(sum(x[1] for x in rows), 4))
+    if strict and stalled * 2 >= len(rows) and confirmed:
+        span = last.high - last.low
+        edge = last.high - last.close if side == 1 else last.close - last.low
+        if span <= 0 or edge > .25 * span:
+            lesson['action'] = 'WAIT_FOR_STRONG_BREAK_CLOSE'
+            return replace(candidate, strategy_evidence={**candidate.strategy_evidence,
+                           'paper_learning_v1':lesson}), True
     # Preserve the structural level as the runner. Risk and group reviewers
     # validate the revised first target again at the executable quote.
     from .market_groups import group_policy
@@ -87,7 +98,18 @@ def micro_lot(candidate, risk):
     except (ValueError, KeyError, TypeError, AttributeError):
         return dict(lots=.01, stop_usd=None, source='INVALID_CONTRACT_SPEC')
     minimum_stop_usd = (min_lot * value / .01 if min_lot and value is not None else None)
-    return dict(lots=.01, minimum_stop_usd=minimum_stop_usd, stop_usd=round(value, 2) if value is not None and math.isfinite(value) else None,
+    # Gross price-distance scenarios for the full 0.01 lot at each level separately.
+    def target_usd(level):
+        if value is None or not move or level is None or level <= 0:
+            return None
+        direction = 1 if candidate.side == 'BUY' else -1
+        outcome = value * direction * (level - risk['entry_reference']) / move
+        if source == 'STANDARD_FX_100000_SCENARIO' and base == 'USD':
+            outcome *= candidate.stop / level
+        return round(outcome, 2) if math.isfinite(outcome) else None
+
+    return dict(lots=.01, gross_tp1_usd=target_usd(candidate.target),
+                gross_tp2_usd=target_usd(candidate.target2), minimum_stop_usd=minimum_stop_usd, stop_usd=round(value, 2) if value is not None and math.isfinite(value) else None,
                 source=source if value is not None else 'CONTRACT_OR_FX_RATE_REQUIRED')
 
 

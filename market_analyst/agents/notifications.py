@@ -53,8 +53,15 @@ def paper_notification_text(candidate, review, *, trade_id, created_at=None):
             lines.append(f"Paper modelinde stop riski: {risk.get('rounded_risk', '-')} | birim: {risk.get('quantity_unit', '-')}")
             estimate = micro.get('stop_usd')
             lines.append(f"0,01 lot stop mesafesi (USD, masraf hariç): {estimate if estimate is not None else 'sözleşme/kur gerekli'} | {micro['source']}")
+            if micro.get('gross_tp1_usd') is not None:
+                targets = f"TP1 {micro['gross_tp1_usd']} USD"
+                if micro.get('gross_tp2_usd') is not None:
+                    targets += f" | TP2 {micro['gross_tp2_usd']} USD"
+                lines.append(f"0,01 lot brüt hedef senaryoları (her hedef ayrı): {targets}")
         lesson = e.get('paper_learning_v1')
         if lesson:
+            if lesson.get('stalled_losses'):
+                lines.append(f"0,25R ilerlemeden zararla kapanan: {lesson['stalled_losses']} | örneklem neti: {lesson['net_sample_r']}R")
             lines.append(f"Benzer kapanış: {lesson['sample']} | zarar: {lesson['losses']} | +1R sonrası zarar: {lesson['givebacks']} | ek kırılım teyidi: {lesson['requires_break_close']}")
             lines.append(f"Giriş teyidi: {e.get('entry_variant') or e.get('setup')} | önceki mum sınırı aşıldı: {lesson['break_close']}")
             lines.append(f"Takip: ilk hedef {candidate.target}, geçersizlik {candidate.stop}. Kapanışta önceki mum sınırı ve ilk hedefe ilerlemeyi izle.")

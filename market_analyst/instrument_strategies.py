@@ -94,6 +94,18 @@ def _pattern(name,p,histories,side,vol,now,entry_policy=None):
             h1_efficiency=eff>=p.minimum_efficiency,pullback_touch=touched,
             pullback_opposite_candle=opposite,ema_reclaim=recovered,
             trigger_structure=advance and (side*(last.close-(previous.high if side==1 else previous.low))>0 or structure))
+        # A completed inside bar can pause the trend without closing against it.
+        mother = m5[-3]
+        inside = previous.low >= mother.low and previous.high <= mother.high
+        boundary = mother.high if side == 1 else mother.low
+        if (entry_policy is None and not opposite and touched and inside
+                and previous.high - previous.low < mother.high - mother.low
+                and hdir == mdir == side and common.get("candle_body")
+                and side * (last.close - boundary) > 0
+                and side * (last.open - boundary) <= 0):
+            del common["pullback_opposite_candle"]
+            common["inside_bar_break_close"] = True
+            info.update(entry_variant="INSIDE_BAR_BREAK", trigger_level=boundary)
         # A directional rejection can recover the EMA with a small body.
         # Require a strong close beyond the prior extreme, and a wick through the EMA.
         span = last.high - last.low
@@ -278,7 +290,7 @@ def propose(snapshot,*,now,entry_policy=None):
             score=min(85,66+int(evidence["body_ratio"]*10)+int(efficiency(h1)*8))
             mean_reversion=model in ("range_reversal","countertrend_reclaim")
             from .entry_policies import strategy_id
-            return dict(symbol=symbol,group=p.group,strategy_id=strategy_id(p,model,ev.get("entry_experiment")) + {"EMA_WICK_RECLAIM":"_wick", "TWO_BAR_FOLLOW_THROUGH":"_two_bar"}.get(ev.get("entry_variant"), ""),
+            return dict(symbol=symbol,group=p.group,strategy_id=strategy_id(p,model,ev.get("entry_experiment")) + {"EMA_WICK_RECLAIM":"_wick", "TWO_BAR_FOLLOW_THROUGH":"_two_bar", "INSIDE_BAR_BREAK":"_inside_break"}.get(ev.get("entry_variant"), ""),
                 accepted=True,side=pattern["side"],reason=model,entry=last.close,stop=stop,
                 target=targets[0],target2=targets[1] if len(targets)>1 else None,
                 atr=vol,confidence=score,regime="mean_reversion" if mean_reversion else "strong_trend",

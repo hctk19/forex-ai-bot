@@ -123,6 +123,9 @@ def rounded_quantity(units, step, minimum, maximum):
     return float(value) if value >= Decimal(str(minimum)) else 0.0
 
 
+from . import position_coach
+
+
 class PaperJournal:
     """Simulated fills only; no claim that a human or broker opened a trade."""
     def __init__(self, path, *, team_lab=True):
@@ -150,6 +153,7 @@ class PaperJournal:
             initialize_family_diagnostics(db)
             from ..instrument_journal import initialize as initialize_instruments
             initialize_instruments(db)
+            position_coach.initialize(db)
             db.execute('''CREATE TABLE IF NOT EXISTS v3_paper_reviews (
                 id INTEGER PRIMARY KEY, at TEXT, symbol TEXT, decision TEXT, blockers TEXT)''')
 
@@ -359,6 +363,11 @@ class PaperJournal:
                     db.execute('''UPDATE v3_paper_trades SET stop=?,partial=?,status=?,net_r=?,last_bar=?,closed_at=? WHERE id=?''',
                                (stop, int(partial), status, result, bar.timestamp.isoformat(),
                                 (bar.timestamp + timedelta(seconds=bar_seconds)).isoformat() if status != active_status else None, row['id']))
+                    closed_bar_at = (bar.timestamp + timedelta(seconds=bar_seconds)).isoformat()
+                    close_r = ((direction * (bar.close - row['entry']) - friction) / risk
+                               if status == active_status and risk > 0 else None)
+                    position_coach.update(db, row, status, closed_bar_at, result, mfe, mae,
+                                          measured, close_r, partial)
                     if partial != was_partial or status != active_status:
                         detail = f'stop={stop}; R={result}; exit={exit_reason or "TP1_PARTIAL"}'
                         event = 'TP1_YARIM_KAPANIS_STOP_GIRISE' if partial != was_partial else status
@@ -557,7 +566,7 @@ class PaperJournal:
             from ..exit_trials import report_lines
             from ..paper_costs import costs_report
             from ..paper_learning import position_notes
-            validation_lines=report_lines(db)+costs_report(db)+position_notes(db)
+            validation_lines=report_lines(db)+costs_report(db)+position_notes(db)+position_coach.notebook(db)
             from ..instrument_journal import notes_report
             research_lines=notes_report(db)
             from ..agent_research import report as research_report
