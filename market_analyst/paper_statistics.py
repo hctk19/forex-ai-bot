@@ -6,8 +6,8 @@ from .market_groups import group_for, LABELS
 
 def summarize(values):
     valid = [float(v) for v in values if type(v) in (int,float) and isfinite(v)]
-    wins = sum(v > 0 for v in valid)
-    losses = sum(v < 0 for v in valid)
+    wins = sum(v > .01 for v in valid)
+    losses = sum(v < -.01 for v in valid)
     even = len(valid)-wins-losses
     gain = sum(v for v in valid if v > 0)
     loss = -sum(v for v in valid if v < 0)
@@ -17,6 +17,8 @@ def summarize(values):
         peak = max(peak,equity)
         drawdown = max(drawdown,peak-equity)
     return dict(closed=len(valid), wins=wins, losses=losses, breakeven=even,
+                breakeven_band_r=.01, average_win_r=sum(v for v in valid if v>.01)/wins if wins else None,
+                average_loss_r=sum(v for v in valid if v<-.01)/losses if losses else None,
                 win_rate_pct=100*wins/(wins+losses) if wins+losses else None,
                 total_r=sum(valid), mean_r=sum(valid)/len(valid) if valid else None,
                 profit_factor=gain/loss if loss else None,
@@ -26,8 +28,12 @@ def statistics(db):
     buckets = {}
     def bucket(key):
         return buckets.setdefault(key,dict(values=[],open=0,ambiguous=0,expired=0,unknown=0))
-    for symbol,status,result,raw in db.execute(
-            "SELECT symbol,status,net_r,review_json FROM v3_paper_trades ORDER BY COALESCE(closed_at,opened_at),id"):
+    cursor=db.execute("SELECT * FROM v3_paper_trades ORDER BY COALESCE(closed_at,opened_at),id")
+    columns=[c[0] for c in cursor.description]
+    for values in cursor:
+        row=dict(zip(columns,values))
+        symbol,status,result,raw=(row[k] for k in ('symbol','status','net_r','review_json'))
+        review={}
         try:
             review = stored_json_loads(raw)
             version = review.get('strategy_id','legacy_v3')
@@ -35,9 +41,16 @@ def statistics(db):
         except (ValueError,TypeError,AttributeError):
             version = 'VERSION_UNKNOWN'
             fill_model='UNKNOWN'
-        for key in ('ALL', 'group:'+group_for(symbol), 'version:'+version, 'symbol:'+symbol, 'fill:'+fill_model):
+        ev=(review or {}).get('strategy_evidence',{}) if isinstance(review,dict) else {}
+        setup=ev.get('setup') or 'UNKNOWN'
+        sessions=(ev.get('session') or {}).get('sessions') or []
+        session=','.join(sessions) or ('OFF_PROFILE' if ev.get('session') else 'UNKNOWN')
+        cohort=json.dumps([version,symbol,setup,row.get('side'),session,fill_model])
+        for key in ('cohort:'+cohort,'ALL', 'group:'+group_for(symbol), 'version:'+version, 'symbol:'+symbol, 'fill:'+fill_model):
             item = bucket(key)
             if status=='CLOSED':
+                item['missing_excursion']=item.get('missing_excursion',0)+int(not row.get('excursion_bars'))
+                item['verified_costs']=item.get('verified_costs',0)+int(bool(row.get('costs_verified')))
                 item['values'].append(result)
             elif status in {'OPEN','TRACKING'}:
                 item['open'] += 1
@@ -62,7 +75,7 @@ def report(db, *, compact=False):
     lines = ['TUM KAYITLI PAPER GECMISI - GERCEKLESMIS SONUC',
              _line('TOPLAM', result['ALL'])]
     if not compact:
-        for prefix,label in (('group:','GRUPLAR'),('version:','STRATEJI SURUMLERI'),('symbol:','ENSTRUMANLAR'),('fill:','FIYAT/MALIYET MODELI')):
+        for prefix,label in (('group:','GRUPLAR'),('version:','STRATEJI SURUMLERI'),('symbol:','ENSTRUMANLAR'),('fill:','FIYAT/MALIYET MODELI'),('cohort:','SURUM / SEMBOL / SETUP / YON / SEANS / FIYAT')):
             lines.append(label)
             for key,item in sorted(result.items()):
                 if key.startswith(prefix):
@@ -70,7 +83,7 @@ def report(db, *, compact=False):
                     lines.append(_line(LABELS.get(name,name),item))
         overall = result['ALL']
         lines.append(f"Kapanan={overall['closed']} | ortalama_R={overall['mean_r']} | kar_faktoru={overall['profit_factor']} | azami_dusus={overall['max_drawdown_r']:.2f}R")
-    lines.append('Basari = net R>0 / (net R>0 + net R<0). Basa bas, acik, belirsiz ve sure dolanlar paydaya girmez.')
+    lines.append('Basari = kazanc / (kazanc + zarar). |R| <= 0.01 basa bas; toplam R gercek degerleri korur. Basa bas, acik, belirsiz ve sure dolanlar paydaya girmez.')
     lines.append('Ayni islem deney kollarindan tekrar eklenmez. Tum gecmis, bu veritabaninda korunan kayitlarla sinirlidir. Maliyetler varsayim olabilir.')
     return lines
 
