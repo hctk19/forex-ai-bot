@@ -662,15 +662,12 @@ class PaperJournal:
             statuses = dict(db.execute('SELECT status,COUNT(*) FROM v3_paper_trades GROUP BY status'))
             results = [r[0] for r in db.execute("SELECT net_r FROM v3_paper_trades WHERE status='CLOSED' ORDER BY closed_at,id")]
             costs_verified = bool(results) and db.execute("SELECT COUNT(*) FROM v3_paper_trades WHERE status='CLOSED' AND costs_verified=0").fetchone()[0] == 0
-        equity = peak = drawdown = 0.0
-        for result in results:
-            equity += result
-            peak = max(peak, equity)
-            drawdown = max(drawdown, peak-equity)
-        return dict(mode='PAPER_SIMULATION', sample=len(results), open=statuses.get('OPEN', 0)+statuses.get('TRACKING', 0),
-                    ambiguous=statuses.get('AMBIGUOUS', 0), expired=statuses.get('EXPIRED', 0),
-                    win_rate=(sum(v > 0 for v in results)/len(results) if results else None),
-                    mean_r=(sum(results)/len(results) if results else None), total_r=sum(results),
-                    max_drawdown_r=drawdown, costs_included=costs_verified, profitability_verified=False)
-
-
+        from ..paper_statistics import summarize
+        stats = summarize(results)
+        rate = stats['win_rate_pct']
+        return dict(mode='PAPER_SIMULATION', sample=stats['closed'], open=statuses.get('OPEN',0)+statuses.get('TRACKING',0),
+                    ambiguous=statuses.get('AMBIGUOUS',0),expired=statuses.get('EXPIRED',0),
+                    win_rate=rate/100 if rate is not None else None,breakeven=stats['breakeven'],
+                    profit_factor=stats['profit_factor'], invalid_results=stats['invalid_results'],
+                    mean_r=stats['mean_r'],total_r=stats['total_r'],max_drawdown_r=stats['max_drawdown_r'],
+                    costs_included=costs_verified,profitability_verified=False)
