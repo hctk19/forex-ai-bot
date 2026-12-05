@@ -120,6 +120,8 @@ def record(db, review, now):
             status='RESOLVED';reason=review.get('decision','WAIT')
             data=dict(final_blockers=blockers,research_owner=owner,live_allowed=False)
         reports.append(dict(agent=role,review_executed=actual is not None,review_reason=actual.get('reason') if actual else None,status=status,reason=reason,evidence=data))
+    from .agents.position_coach import context as coach_context
+    coach_notes=coach_context(db, review['symbol'], side=review.get('side') if review.get('side') in ('BUY','SELL') else None)
     task=dict(owner=owner,action=action,acceptance=acceptance, experiment=strategy,
         evidence=dict(blocker=primary,reference_candle=bar), result=dict(closed=len(outcomes),total_r=sum(outcomes) if outcomes else None),
         status='TRACK_ADMITTED_OUTCOME' if review.get('paper_opened') else 'OPEN',
@@ -147,11 +149,11 @@ def record(db, review, now):
              ",".join(f"{role}={finding.get('reason')}" for role, finding in findings.items()))
     payload=dict(mode='RESEARCH_REVIEW_NOT_TRADE_APPROVAL',agents=reports,messages=messages,
         reviewed_roles=list(findings), skipped_reviewers=[role for role in ROLES[:-1] if role not in findings],
-        position_coach_scope='POSITION_OBSERVATION_ONLY', task=task,unique_candle_observations=unique,automatic_code_changes=False,
+        position_coach_notes=coach_notes, position_coach_scope='POSITION_OBSERVATION_ONLY', task=task,unique_candle_observations=unique,automatic_code_changes=False,
         automatic_policy_promotion=False,profitability_verified=False)
     db.execute('INSERT OR REPLACE INTO v3_research_meetings VALUES(?,?,?,?)',
         (review['symbol'],strategy,now.isoformat(),json.dumps(payload,allow_nan=False)))
-    LOG.info('V3_RESEARCH_MEETING | symbol=%s | agents=8 | strategy=%s | blocker=%s | owner=%s | action=%s | unique_candles=%s | matched_closed=%s',
+    LOG.info('V3_RESEARCH_MEETING | symbol=%s | research_roles=8 | strategy=%s | blocker=%s | owner=%s | action=%s | unique_candles=%s | matched_closed=%s',
              review['symbol'],strategy,primary,owner,action,unique,len(outcomes))
     return payload
 
