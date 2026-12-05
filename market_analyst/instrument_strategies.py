@@ -1,11 +1,18 @@
 """Instrument-specific closed-candle planner. Every result is a PAPER hypothesis."""
 from datetime import UTC,timedelta
 from math import isfinite
+from functools import lru_cache
 from zoneinfo import ZoneInfo
 from .family_strategies import (_validated,atr,ema,efficiency,trend,
     opposing_targets,opening_range,opening_range_window,weekly_pause,INDEX_CLOCKS)
 from .instrument_profiles import get_profile,VERSION
 from .market_groups import group_policy
+
+@lru_cache(maxsize=256)
+def _closed_trend_context(h1, m15):
+    # Keys contain the complete closed bars so corrections invalidate cached values.
+    return trend(h1),trend(m15),efficiency(h1)
+
 
 SESSION_CLOCKS={
  "Tokyo":("Asia/Tokyo",9*60,16*60),
@@ -60,8 +67,7 @@ def _pattern(name,p,histories,side,vol,now,entry_policy=None):
     from .models import Timeframe
     m5,m15,h1=(histories[tf] for tf in (Timeframe.M5,Timeframe.M15,Timeframe.H1))
     last,previous=m5[-1],m5[-2]
-    hdir,mdir=trend(h1),trend(m15)
-    eff=efficiency(h1)
+    hdir,mdir,eff=_closed_trend_context(tuple(h1),tuple(m15))
     common=dict(candle_direction=side*(last.close-last.open)>0,
                 candle_body=abs(last.close-last.open)/(last.high-last.low or 1)>=p.minimum_body)
     info=dict(model=name,side="BUY" if side==1 else "SELL",checks=common)
