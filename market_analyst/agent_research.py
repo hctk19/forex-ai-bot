@@ -126,6 +126,21 @@ def record(db, review, now):
         evidence=dict(blocker=primary,reference_candle=bar), result=dict(closed=len(outcomes),total_r=sum(outcomes) if outcomes else None),
         status='TRACK_ADMITTED_OUTCOME' if review.get('paper_opened') else 'OPEN',
         failed_checks=failed,closed_validation_sample=len(outcomes),automatic_promotion=False)
+    # A stable task survives repeated WAITs and links to an actual research lane.
+    from .entry_policies import POLICIES
+    policy=next((p for key,p in [('candle_body','candle_confirmation'),('trigger_structure','early_trigger'),
+                                  ('mtf_alignment','neutral_m15'),('stop_ceiling','structural_stop')]
+                 if key in failed and p in POLICIES),None)
+    db.execute("""CREATE TABLE IF NOT EXISTS v3_research_tasks(
+        symbol TEXT,strategy TEXT,issue TEXT,first_at TEXT,last_at TEXT,observations INTEGER,
+        payload TEXT,PRIMARY KEY(symbol,strategy,issue))""")
+    issue=primary+'|'+','.join(sorted(failed))
+    task.update(problem=primary,experiment=policy or 'BASELINE_OBSERVATION',
+                result_scope='SYMBOL_STRATEGY_HISTORY',decision='NO_AUTOMATIC_PROMOTION')
+    db.execute("""INSERT INTO v3_research_tasks VALUES(?,?,?,?,?,?,?)
+        ON CONFLICT(symbol,strategy,issue) DO UPDATE SET last_at=excluded.last_at,
+        observations=excluded.observations,payload=excluded.payload""",
+        (review['symbol'],strategy,issue,now.isoformat(),now.isoformat(),unique,json.dumps(task)))
     messages=[dict(sender='market_scanner',recipient='strategy',issue='DATA_READINESS',
                    evidence=reports[0]['evidence']),
               dict(sender='strategy',recipient=owner,issue=primary,request=action),
