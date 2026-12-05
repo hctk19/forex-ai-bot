@@ -32,6 +32,7 @@ def finalize_snapshot(snapshot, *, now, journal, calendar_batch=None,
     elif quote_evidence is not None:
         raise ValueError("SHARED_QUOTE_REQUIRES_ENTRY_EXPERIMENT")
     proposal = planner(snapshot, now=now)
+    proposal['evidence']['paper_rules_revision'] = 'paper_session_learning_v2'
     if instrument_mode and entry_policy is None:
         from ..input_replay import record
         record(snapshot,now)
@@ -139,7 +140,7 @@ def finalize_snapshot(snapshot, *, now, journal, calendar_batch=None,
                 updated_news='unknown'
             from dataclasses import replace
             candidate=replace(candidate,quote_age_seconds=age,news_status=updated_news,news_blocked=updated_blocked,
-                strategy_evidence=rechecked['evidence'])
+                strategy_evidence={**rechecked['evidence'],'paper_rules_revision':'paper_session_learning_v2'})
         journal.record_quote_evidence(observed,now)
         candidate,cost_evidence=apply_quote(candidate,observed)
         from dataclasses import replace
@@ -151,14 +152,21 @@ def finalize_snapshot(snapshot, *, now, journal, calendar_batch=None,
             return result
     LOG.info('V3_ENTRY_COST_MODEL | symbol=%s | model=%s | evidence=%s',
              candidate.symbol,cost_evidence['fill_model'],json.dumps(cost_evidence,allow_nan=False))
+    outside_profile = proposal['evidence'].get('session', {}).get('active') is False
+    if instrument_mode and outside_profile and not (cost_evidence.get('fill_model') == 'OBSERVED_SPREAD'
+            and cost_evidence.get('new_entry_allowed') is True and cost_evidence.get('applied') is True):
+        return wait('OFF_PROFILE_REQUIRES_REALTIME_OPEN_QUOTE')
     if instrument_mode:
         from dataclasses import replace
         candidate=replace(candidate,portfolio_context=journal.instrument_portfolio_context(candidate.symbol))
     if instrument_mode and entry_policy is None:
-        from ..paper_learning import prior_closes, apply_lessons
+        from ..paper_learning import prior_closes, validated_lessons, cohort_evidence
         previous = snapshot.get(Timeframe.M5).candles[-2]
         history = prior_closes(journal.path, candidate, now, cost_evidence['fill_model'])
-        candidate, needs_confirmation = apply_lessons(candidate, history, bar, previous)
+        candidate, needs_confirmation = validated_lessons(candidate, history, bar, previous)
+        candidate.strategy_evidence['paper_learning_v1']['fill_model'] = cost_evidence['fill_model']
+        candidate.strategy_evidence['paper_learning_v1']['cohorts'] = cohort_evidence(
+            journal.path,candidate,now,cost_evidence['fill_model'])
         if needs_confirmation:
             proposal = dict(proposal, evidence=candidate.strategy_evidence)
             return wait('PAPER_HISTORY_REQUIRES_BREAK_CLOSE')

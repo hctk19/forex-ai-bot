@@ -104,6 +104,17 @@ def main() -> None:
                 os.environ.pop(key, None)
 
 
+from .quiet_hours import quiet_seconds
+
+
+def _wait_for_session(once):
+    while (delay := quiet_seconds(datetime.now(UTC))) > 0:
+        if once:
+            return False
+        _sleep("ISTANBUL_QUIET_HOURS", delay)
+    return True
+
+
 def _main_impl() -> None:
     _configure_logging()
     _configure_default_state_dir()
@@ -119,13 +130,15 @@ def _main_impl() -> None:
     # Keeping construction and startup adjacent makes the production
     # ``python main.py`` wiring explicit and prevents an unused provider from
     # being authenticated while another instance performs the scan.
-    provider.startup()
     from .telegram_status import StatusCommandService
     status_commands = StatusCommandService(_state_database_path())
     if not once:
         status_commands.start()
     try:
-        while True:
+        if not _wait_for_session(once):
+            return
+        provider.startup()
+        while _wait_for_session(once):
             cycle_started = time.monotonic()
             maintain_storage(_state_database_path().parent)
             try:
@@ -462,7 +475,7 @@ def _scan_once_impl(
                 try:
                     from .paper_costs import capture_quote
                     paper_journal.record_quote_evidence(capture_quote(provider,snapshot,now,clock=lambda:datetime.now(UTC)),now)
-                    paper_journal.observe(profile.symbol, snapshot.get(Timeframe.M5).candles, now)
+                    paper_journal.observe(profile.symbol, snapshot.get(Timeframe.M5).candles, now, reconcile_quiet=True)
                 except Exception:
                     LOG.exception('V3_PAPER_OBSERVATION_FAILED | symbol=%s', profile.symbol)
             confirmed_setup_watches = _observe_setup_watches(
@@ -4357,6 +4370,9 @@ def _notify(
             chunks_total=0, chunks_sent=0, partial_delivery=False,
         )
         LOG.info("TELEGRAM_SKIPPED | symbol=%s | reason=DISABLED", symbol)
+        return False
+    if quiet_seconds(datetime.now(UTC)):
+        _TELEGRAM_DELIVERY_META.update(http_status=None, error_type="QUIET_HOURS", chunks_total=0, chunks_sent=0, partial_delivery=False)
         return False
     from telegram_engine import send_telegram_result
     result = send_telegram_result(text, symbol=symbol)

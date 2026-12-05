@@ -114,7 +114,7 @@ def test_main_waits_after_completed_scan_without_overlap():
         raise RuntimeError("stop after first cycle")
 
     provider = Mock()
-    with patch.dict(os.environ, {"RUN_ONCE": "false", "SCAN_INTERVAL_SEC": "300"}), \
+    with patch("market_analyst.app.quiet_seconds", return_value=0), patch.dict(os.environ, {"RUN_ONCE": "false", "SCAN_INTERVAL_SEC": "300"}), \
          patch("market_analyst.app.HybridMarketDataProvider", return_value=provider), \
          patch("market_analyst.app._log_telegram_status"), \
          patch("market_analyst.app.scan_once", side_effect=run_scan), \

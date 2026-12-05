@@ -46,6 +46,17 @@ def update(db, row, status, at, result, mfe, mae, measured, close_r, partial):
         note = "Kapanis ilk riskin en az %75'i kadar aleyhte. Ilk stopu ve kotasyonu kontrol et."
     else:
         note = "Plani izle. Bir sonraki kapali mumda hedefe ve stopa ilerlemeyi yeniden olc."
+    if status in ('OPEN','TRACKING') and close_r is not None:
+        direction = 1 if row['side']=='BUY' else -1
+        friction = row['friction'] or 0
+        risk = abs(row['entry']-row['original_stop'])+friction
+        price = row['entry']+direction*(close_r*risk+friction)
+        target = row['tp2'] if partial else row['tp1']
+        active_stop = row['entry'] if partial else row['stop']
+        note += (f" | mevcut={close_r:.2f}R | MFE={mfe}R MAE={mae}R"
+                 f" | stop mesafesi={abs(price-active_stop):.6g}"
+                 f" | hedef mesafesi={abs(target-price):.6g}"
+                 f" | PAPER stop={active_stop} | oneri emir degildir.")
     review = json.loads(row["review_json"] or "{}")
     db.execute("""INSERT INTO v3_position_coach VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
         ON CONFLICT(trade_id) DO UPDATE SET status=excluded.status,at=excluded.at,

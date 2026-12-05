@@ -27,12 +27,25 @@ def evaluate(c):
         from ..entry_policies import strategy_id
         experiment=e.get('entry_experiment')
         expected=strategy_id(p,setup,experiment)
+        variant=e.get('entry_variant')
+        variants={'INSIDE_BAR_BREAK':('_inside_break','inside_bar_break_close'),
+                  'EMA_WICK_RECLAIM':('_wick','ema_wick_rejection_close'),
+                  'TWO_BAR_FOLLOW_THROUGH':('_two_bar','two_bar_follow_through'),
+                  'OPENING_RETEST_CLOSE':('_or_retest_close','trigger_structure')}
+        if variant and experiment is None:
+            if variant not in variants or expected is None or not checks.get(variants[variant][1]):
+                return Finding('strategy',False,'ENTRY_VARIANT_PROOF_MISSING')
+            expected+=variants[variant][0]
+        session=e.get('session',{})
+        off_profile_verified=(session.get('active') is False and c.reference_only
+            and c.cost_evidence.get('new_entry_allowed') is True
+            and c.cost_evidence.get('fill_model')=='OBSERVED_SPREAD')
         if experiment is not None and not c.reference_only:
             return Finding('strategy',False,'ENTRY_EXPERIMENT_PAPER_ONLY')
         if (setup not in p.playbooks or expected is None or c.strategy_id!=expected
                 or e.get('profile_fingerprint')!=p.fingerprint
                 or not checks or not all(v is True for v in checks.values())
-                or not e.get('session',{}).get('active')
+                or not (session.get('active') is True or off_profile_verified)
                 or not positive_finite(c.atr,e.get('minimum_rr'),e.get('net_rr'))
                 or e['minimum_rr']<p.minimum_rr or e['net_rr']<e['minimum_rr']):
             return Finding('strategy',False,'INSTRUMENT_EVIDENCE_INVALID')

@@ -154,6 +154,9 @@ class PaperJournal:
             from ..instrument_journal import initialize as initialize_instruments
             initialize_instruments(db)
             position_coach.initialize(db)
+            db.execute("""CREATE TABLE IF NOT EXISTS v3_learning_decisions(
+                symbol TEXT,side TEXT,strategy TEXT,bar TEXT,fill_model TEXT,
+                lesson TEXT,decision TEXT,PRIMARY KEY(symbol,side,strategy,bar,fill_model))""")
             db.execute('''CREATE TABLE IF NOT EXISTS v3_paper_reviews (
                 id INTEGER PRIMARY KEY, at TEXT, symbol TEXT, decision TEXT, blockers TEXT)''')
 
@@ -179,6 +182,10 @@ class PaperJournal:
                             'Eski sure siniri kaldirildi; ilk seviyeler ve son mum korunuyor'))
 
     def open(self, candidate, review, now, *, queue_notification=False):
+        from ..quiet_hours import quiet_seconds
+        if candidate.strategy_evidence.get('paper_rules_revision') and quiet_seconds(now):
+            self.last_admission_reason = 'ISTANBUL_QUIET_HOURS'
+            return False
         self.last_admission_reason = None
         if review.get('decision') != 'PAPER_CANDIDATE' or review.get('live_trading_allowed') is not False:
             self.last_admission_reason = 'AGENT_REVIEW_REJECTED'
@@ -287,7 +294,7 @@ class PaperJournal:
                      'Test bildirimi; broker emri yok' if sent else error))
         return summary
 
-    def observe(self, symbol, candles, now, *, bar_seconds=300):
+    def observe(self, symbol, candles, now, *, bar_seconds=300, reconcile_quiet=False):
         candles = tuple(candles)
         with closing(sqlite3.connect(self.path)) as db, db:
             db.row_factory = sqlite3.Row
@@ -308,6 +315,8 @@ class PaperJournal:
                 audit=json.loads(row['review_json']).get('entry_audit',{})
                 quote=audit.get('cost_evidence',{})
                 half_spread=quote.get('spread',0)/2 if quote.get('applied') else 0
+                expected = (timestamp(row['last_bar'])+timedelta(seconds=bar_seconds)
+                            if row['last_bar'] else opened)
                 for source_bar in bars:
                     bar=source_bar
                     if half_spread:
@@ -318,6 +327,22 @@ class PaperJournal:
                     if (bar.timestamp < opened or bar.timestamp + timedelta(seconds=bar_seconds) > now
                             or row['last_bar'] and bar.timestamp <= timestamp(row['last_bar'])):
                         continue
+                    # After a quiet period replay every available closed bar in order.
+                    # If the overnight path is missing, subsequent prices cannot resolve it.
+                    from ..quiet_hours import quiet_seconds
+                    gap_seconds=(bar.timestamp-expected).total_seconds()
+                    if reconcile_quiet and gap_seconds >= bar_seconds and any(quiet_seconds(expected+timedelta(hours=h))
+                            for h in range(min(24*8, int(gap_seconds//3600)+1))):
+                        at=(bar.timestamp+timedelta(seconds=bar_seconds)).isoformat()
+                        db.execute("UPDATE v3_paper_trades SET status='AMBIGUOUS',closed_at=?,last_bar=? WHERE id=?",
+                                   (at,bar.timestamp.isoformat(),row['id']))
+                        db.execute("INSERT INTO v3_paper_events(trade_id,at,event,detail) VALUES(?,?,?,?)",
+                                   (row['id'],at,'AMBIGUOUS','QUIET_PERIOD_PRICE_PATH_MISSING'))
+                        db.execute("UPDATE v3_exit_trials SET status='AMBIGUOUS',closed_at=?,exit_reason=? WHERE trade_id=? AND status='OPEN'",
+                                   (at,'QUIET_PERIOD_PRICE_PATH_MISSING',row['id']))
+                        position_coach.update(db,row,'AMBIGUOUS',at,None,mfe,mae,measured,None,partial)
+                        break
+                    expected=bar.timestamp+timedelta(seconds=bar_seconds)
                     hit_stop = bar.low <= stop if direction == 1 else bar.high >= stop
                     target = row['tp2'] if partial else row['tp1']
                     hit_target = bar.high >= target if direction == 1 else bar.low <= target
@@ -459,6 +484,12 @@ class PaperJournal:
 
     def record_review(self, review, now):
         with closing(sqlite3.connect(self.path)) as db, db:
+            evidence=review.get('strategy_evidence') or {}
+            lesson=evidence.get('paper_learning_v1')
+            if lesson and evidence.get('reference_candle_at'):
+                db.execute('INSERT OR IGNORE INTO v3_learning_decisions VALUES(?,?,?,?,?,?,?)',
+                    (review['symbol'],review['side'],review['strategy_id'],evidence['reference_candle_at'],
+                     lesson.get('fill_model','UNKNOWN'),json.dumps(lesson),review['decision']))
             from ..family_diagnostics import record
             record(db,review,now)
             from ..agent_research import record as record_research
@@ -631,15 +662,12 @@ class PaperJournal:
             statuses = dict(db.execute('SELECT status,COUNT(*) FROM v3_paper_trades GROUP BY status'))
             results = [r[0] for r in db.execute("SELECT net_r FROM v3_paper_trades WHERE status='CLOSED' ORDER BY closed_at,id")]
             costs_verified = bool(results) and db.execute("SELECT COUNT(*) FROM v3_paper_trades WHERE status='CLOSED' AND costs_verified=0").fetchone()[0] == 0
-        equity = peak = drawdown = 0.0
-        for result in results:
-            equity += result
-            peak = max(peak, equity)
-            drawdown = max(drawdown, peak-equity)
-        return dict(mode='PAPER_SIMULATION', sample=len(results), open=statuses.get('OPEN', 0)+statuses.get('TRACKING', 0),
-                    ambiguous=statuses.get('AMBIGUOUS', 0), expired=statuses.get('EXPIRED', 0),
-                    win_rate=(sum(v > 0 for v in results)/len(results) if results else None),
-                    mean_r=(sum(results)/len(results) if results else None), total_r=sum(results),
-                    max_drawdown_r=drawdown, costs_included=costs_verified, profitability_verified=False)
-
-
+        from ..paper_statistics import summarize
+        stats = summarize(results)
+        rate = stats['win_rate_pct']
+        return dict(mode='PAPER_SIMULATION', sample=stats['closed'], open=statuses.get('OPEN',0)+statuses.get('TRACKING',0),
+                    ambiguous=statuses.get('AMBIGUOUS',0),expired=statuses.get('EXPIRED',0),
+                    win_rate=rate/100 if rate is not None else None,breakeven=stats['breakeven'],
+                    profit_factor=stats['profit_factor'], invalid_results=stats['invalid_results'],
+                    mean_r=stats['mean_r'],total_r=stats['total_r'],max_drawdown_r=stats['max_drawdown_r'],
+                    costs_included=costs_verified,profitability_verified=False)

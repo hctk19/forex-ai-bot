@@ -119,10 +119,28 @@ def record(db, review, now):
         elif role=='supervisor':
             status='RESOLVED';reason=review.get('decision','WAIT')
             data=dict(final_blockers=blockers,research_owner=owner,live_allowed=False)
-        reports.append(dict(agent=role,status=status,reason=reason,evidence=data))
-    task=dict(owner=owner,action=action,acceptance=acceptance,
+        reports.append(dict(agent=role,review_executed=actual is not None,review_reason=actual.get('reason') if actual else None,status=status,reason=reason,evidence=data))
+    from .agents.position_coach import context as coach_context
+    coach_notes=coach_context(db, review['symbol'], side=review.get('side') if review.get('side') in ('BUY','SELL') else None)
+    task=dict(owner=owner,action=action,acceptance=acceptance, experiment=strategy,
+        evidence=dict(blocker=primary,reference_candle=bar), result=dict(closed=len(outcomes),total_r=sum(outcomes) if outcomes else None),
         status='TRACK_ADMITTED_OUTCOME' if review.get('paper_opened') else 'OPEN',
         failed_checks=failed,closed_validation_sample=len(outcomes),automatic_promotion=False)
+    # A stable task survives repeated WAITs and links to an actual research lane.
+    from .entry_policies import POLICIES
+    policy=next((p for key,p in [('h1_efficiency','retest_efficiency_quality'),('candle_body','candle_confirmation'),('trigger_structure','early_trigger'),
+                                  ('mtf_alignment','neutral_m15'),('stop_ceiling','structural_stop')]
+                 if key in failed and p in POLICIES),None)
+    db.execute("""CREATE TABLE IF NOT EXISTS v3_research_tasks(
+        symbol TEXT,strategy TEXT,issue TEXT,first_at TEXT,last_at TEXT,observations INTEGER,
+        payload TEXT,PRIMARY KEY(symbol,strategy,issue))""")
+    issue=primary+'|'+','.join(sorted(failed))
+    task.update(problem=primary,experiment=policy or 'BASELINE_OBSERVATION',
+                result_scope='SYMBOL_STRATEGY_HISTORY',decision='NO_AUTOMATIC_PROMOTION')
+    db.execute("""INSERT INTO v3_research_tasks VALUES(?,?,?,?,?,?,?)
+        ON CONFLICT(symbol,strategy,issue) DO UPDATE SET last_at=excluded.last_at,
+        observations=excluded.observations,payload=excluded.payload""",
+        (review['symbol'],strategy,issue,now.isoformat(),now.isoformat(),unique,json.dumps(task)))
     messages=[dict(sender='market_scanner',recipient='strategy',issue='DATA_READINESS',
                    evidence=reports[0]['evidence']),
               dict(sender='strategy',recipient=owner,issue=primary,request=action),
@@ -145,11 +163,12 @@ def record(db, review, now):
              ",".join(role for role in ROLES[:-1] if role not in findings) or "none",
              ",".join(f"{role}={finding.get('reason')}" for role, finding in findings.items()))
     payload=dict(mode='RESEARCH_REVIEW_NOT_TRADE_APPROVAL',agents=reports,messages=messages,
-        task=task,unique_candle_observations=unique,automatic_code_changes=False,
+        reviewed_roles=list(findings), skipped_reviewers=[role for role in ROLES[:-1] if role not in findings],
+        position_coach_notes=coach_notes, position_coach_scope='POSITION_OBSERVATION_ONLY', task=task,unique_candle_observations=unique,automatic_code_changes=False,
         automatic_policy_promotion=False,profitability_verified=False)
     db.execute('INSERT OR REPLACE INTO v3_research_meetings VALUES(?,?,?,?)',
         (review['symbol'],strategy,now.isoformat(),json.dumps(payload,allow_nan=False)))
-    LOG.info('V3_RESEARCH_MEETING | symbol=%s | agents=8 | strategy=%s | blocker=%s | owner=%s | action=%s | unique_candles=%s | matched_closed=%s',
+    LOG.info('V3_RESEARCH_MEETING | symbol=%s | research_roles=8 | strategy=%s | blocker=%s | owner=%s | action=%s | unique_candles=%s | matched_closed=%s',
              review['symbol'],strategy,primary,owner,action,unique,len(outcomes))
     return payload
 
@@ -166,6 +185,10 @@ def report(db, *, limit=8):
         p=json.loads(raw);task=p['task']
         lines.append(f"{symbol} | {at} | {strategy}")
         lines.append(f"  Gorev: {task['owner']} > {task['action']} | {task['status']}")
+        if 'reviewed_roles' in p:
+            lines.append(f"  İşlem değerlendirmesi {len(p['reviewed_roles'])}/7 | çalışan: " +
+                         (', '.join(p['reviewed_roles']) or 'yok') + " | atlanan: " +
+                         (', '.join(p['skipped_reviewers']) or 'yok'))
         lines.append('  Kabul: '+task['acceptance'])
         lines.append(f"  Farkli mum gozlemi={p['unique_candle_observations']} | kapanan dogrulama={task['closed_validation_sample']}/40")
         if len(rows)<=8:

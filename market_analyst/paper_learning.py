@@ -15,11 +15,43 @@ def prior_closes(path, candidate, at, fill_model):
             WHERE symbol=? AND side=? AND status='CLOSED' AND net_r IS NOT NULL
               AND julianday(closed_at)<=julianday(?)
               AND CASE WHEN json_valid(review_json) THEN json_extract(review_json,'$.strategy_id') END=?
+              AND (? IS NULL OR CASE WHEN json_valid(review_json) THEN
+                    json_extract(review_json,'$.strategy_evidence.paper_rules_revision') END=?)
               AND coalesce(CASE WHEN json_valid(review_json) THEN json_extract(review_json,'$.entry_audit.cost_evidence.fill_model') END,
                            'REFERENCE_ASSUMED')=?
-            ORDER BY julianday(closed_at) DESC, id DESC LIMIT 12
-        """, (candidate.symbol, candidate.side, at.isoformat(), candidate.strategy_id, fill_model))
+            ORDER BY julianday(closed_at) DESC, id DESC LIMIT 60
+        """, (candidate.symbol, candidate.side, at.isoformat(), candidate.strategy_id, candidate.strategy_evidence.get('paper_rules_revision'),
+              candidate.strategy_evidence.get('paper_rules_revision'),fill_model))
         return rows.fetchall()
+
+
+def cohort_evidence(path, candidate, at, fill_model):
+    from .market_groups import group_for
+    counts=[0,0,0,0,0]
+    peers=[]
+    setup=candidate.strategy_evidence.get('setup')
+    with closing(sqlite3.connect(path)) as db:
+        rows=db.execute("""SELECT id,symbol,side,review_json FROM v3_paper_trades
+            WHERE status='CLOSED' AND net_r IS NOT NULL AND json_valid(review_json)
+            AND julianday(closed_at)<=julianday(?) ORDER BY julianday(closed_at) DESC,id DESC""",(at.isoformat(),))
+        for tid,symbol,side,raw in rows:
+            review=json.loads(raw)
+            model=review.get('entry_audit',{}).get('cost_evidence',{}).get('fill_model','REFERENCE_ASSUMED')
+            if symbol!=candidate.symbol:
+                if (setup and side==candidate.side and model==fill_model and len(peers)<40
+                        and group_for(symbol)==group_for(candidate.symbol)
+                        and review.get('strategy_evidence',{}).get('setup')==setup):
+                    peers.append(tid)
+                continue
+            counts[0]+=1
+            if side!=candidate.side:continue
+            counts[1]+=1
+            if candidate.strategy_id!=review.get('strategy_id'):continue
+            counts[2]+=1
+            if model!=fill_model:continue
+            counts[3]+=1
+            counts[4]+=int(review.get('strategy_evidence',{}).get('paper_rules_revision')==candidate.strategy_evidence.get('paper_rules_revision'))
+    return dict(counts=dict(zip(('symbol','side','strategy','fill','revision'),counts)),family_research_only_ids=peers)
 
 
 def apply_lessons(candidate, rows, last, previous):
@@ -66,6 +98,20 @@ def apply_lessons(candidate, rows, last, previous):
                    'paper_learning_v1':lesson}), strict and not confirmed
 
 
+def validated_lessons(candidate, rows, last, previous):
+    proposed, wait = apply_lessons(candidate, rows, last, previous)
+    lesson = dict(proposed.strategy_evidence['paper_learning_v1'])
+    ready = len(rows) >= 40
+    lesson.update(minimum_sample=40, missing=max(0, 40-len(rows)),
+                  proposed_action=lesson['action'], applied=ready and lesson['action'] != 'USE_PLAN')
+    if not ready:
+        lesson.update(action='KEEP_BASELINE', validation='INSUFFICIENT_SAMPLE',
+                      experiment='MATCHED_EXIT_TRIALS', requires_break_close=False)
+        proposed, wait = candidate, False
+    return replace(proposed, strategy_evidence={**proposed.strategy_evidence,
+                   'paper_learning_v1':lesson}), wait
+
+
 def micro_lot(candidate, risk):
     """USD stop-distance scenario for 0.01 lot; never infer contracts from margin."""
     symbol = candidate.symbol
@@ -74,6 +120,8 @@ def micro_lot(candidate, risk):
     source = 'STANDARD_FX_100000_SCENARIO'
     value = None
     min_lot = None
+    contract = {}
+    lot_step = None
     if quote == 'USD' and base not in ('XAU', 'XAG'):
         value = 1000 * move
     elif base == 'USD' and quote and candidate.stop > 0:
@@ -92,6 +140,11 @@ def micro_lot(candidate, risk):
                 raise ValueError()
             value = .01 * move / size * usd
             source = 'CONFIGURED_USD_TICK_SPEC'
+            contract = {key:spec.get(key) for key in ('contract_size','tick_size','usd_loss_per_tick_one_lot',
+                        'minimum_lot','lot_step','profit_currency')}
+            lot_step = spec.get('lot_step')
+            if lot_step is not None and not (type(lot_step) in (int,float) and math.isfinite(lot_step) and lot_step>0):
+                raise ValueError()
             minimum = spec.get('minimum_lot')
             if type(minimum) in (int,float) and math.isfinite(minimum) and minimum > 0:
                 min_lot = minimum
@@ -108,7 +161,9 @@ def micro_lot(candidate, risk):
             outcome *= candidate.stop / level
         return round(outcome, 2) if math.isfinite(outcome) else None
 
-    return dict(lots=.01, gross_tp1_usd=target_usd(candidate.target),
+    return dict(lots=.01, contract=contract, costs_verified=False,
+                lot_eligible=(.01 >= min_lot and math.isclose((.01-min_lot)/lot_step,round((.01-min_lot)/lot_step),abs_tol=1e-8)) if min_lot and lot_step else None,
+                gross_tp1_usd=target_usd(candidate.target),
                 gross_tp2_usd=target_usd(candidate.target2), minimum_stop_usd=minimum_stop_usd, stop_usd=round(value, 2) if value is not None and math.isfinite(value) else None,
                 source=source if value is not None else 'CONTRACT_OR_FX_RATE_REQUIRED')
 

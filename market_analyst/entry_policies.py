@@ -16,18 +16,21 @@ class EntryPolicy:
 POLICIES = {
     "pullback_followthrough": EntryPolicy(),
     "baseline": EntryPolicy(),
+    "retest_efficiency_quality": EntryPolicy(),
     "candle_confirmation": EntryPolicy(candle_confirmation=True),
     "early_trigger": EntryPolicy(early_trigger=True),
     "neutral_m15": EntryPolicy(neutral_m15=True),
     "structural_stop": EntryPolicy(structural_stop=True),
     "combined": EntryPolicy(True, True, True, True),
 }
-LABELS = dict(pullback_followthrough="Geri cekilmede iki kapanis teyidi",baseline="Mevcut kurallar",candle_confirmation="Fitil / mum teyidi",
+LABELS = dict(retest_efficiency_quality='Teyitli geri testte H1 verimliligi kalite notu',pullback_followthrough="Geri cekilmede iki kapanis teyidi",baseline="Mevcut kurallar",candle_confirmation="Fitil / mum teyidi",
               early_trigger="Erken tetikleyici",neutral_m15="Notr M15 toparlanmasi",
               structural_stop="Yapiya gore stop",combined="Dort degisiklik birlikte")
 
 def experiment_evidence(policy):
     config = dict(asdict(POLICIES[policy]),parameters=dict(PARAMETERS))
+    if policy == "retest_efficiency_quality":
+        config["retest_efficiency_quality_version"] = 1
     if policy == "pullback_followthrough":
         config["two_close_pullback_version"] = 1
     raw = json.dumps(dict(version=VERSION,policy=policy,config=config),sort_keys=True)
@@ -106,6 +109,13 @@ def apply_pattern(pattern, name, profile, histories, side, vol, policy):
         if not checks.get("mtf_alignment") and recovered:
             checks["mtf_alignment"]=True
             proof["changes"]["mtf_alignment"]="NEUTRAL_M15_RECOVERY_WITH_ALIGNED_H1"
+    if (policy=="retest_efficiency_quality" and name in ("break_retest","opening_range")
+            and checks.get("h1_efficiency") is False
+            and all(value for key,value in checks.items() if key!="h1_efficiency")):
+        # Isolated test of redundant trend strength after every structural check passed.
+        pattern["quality_warnings"]=["LOW_H1_EFFICIENCY"]
+        del checks["h1_efficiency"]
+        proof["changes"]["h1_efficiency"]="QUALITY_ONLY_AFTER_CONFIRMED_RETEST"
     pattern["entry_policy_evidence"]=proof
     return pattern
 
