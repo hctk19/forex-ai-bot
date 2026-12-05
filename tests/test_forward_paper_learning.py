@@ -112,3 +112,20 @@ def test_inside_bar_entry_requires_a_closed_break_of_the_mother_bar():
         assert result()['strategy_id'].endswith('_inside_break')
         bars[-1] = replace(bars[-1],close=100.53 if side=='BUY' else 99.47)
         assert not result()['strategy_id'].endswith('_inside_break')
+
+
+def test_same_distance_ratio_different_dollar_payoff(monkeypatch):
+    from dataclasses import replace
+    monkeypatch.delenv('V3_PAPER_USD_TICK_SPECS', raising=False)
+    jpy = micro_lot(replace(candidate('USD/JPY'), stop=149, target=152), {'entry_reference':150})
+    nas = micro_lot(replace(candidate(), stop=19940, target=20120), {'entry_reference':20000})
+    assert (jpy['stop_usd'], jpy['gross_planned_profit_usd'], jpy['gross_planned_rr']) == (6.71,13.16,1.96)
+    assert (nas['stop_usd'], nas['gross_planned_profit_usd'], nas['gross_planned_rr']) == (60,120,2)
+
+
+def test_split_targets_and_distinct_profit_tick_value(monkeypatch):
+    from dataclasses import replace
+    monkeypatch.setenv('V3_PAPER_USD_TICK_SPECS','{"NAS100":{"tick_size":1,"usd_loss_per_tick_one_lot":100,"usd_profit_per_tick_one_lot":200}}')
+    result = micro_lot(replace(candidate(), target=152, target2=154), {'entry_reference':150})
+    assert (result['scaled_tp1_usd'], result['scaled_tp2_usd']) == (2,4)
+    assert (result['stop_usd'],result['gross_planned_profit_usd'],result['gross_planned_rr']) == (1,6,6)
