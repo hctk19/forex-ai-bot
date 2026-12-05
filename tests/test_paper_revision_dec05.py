@@ -23,3 +23,30 @@ def test_sparse_history_only_proposes():
         assert wait == (n == 40)
         assert lesson['trade_ids'] == list(range(n))
         assert lesson['missing'] == 40-n
+
+def test_quiet_restart_starts_listener_without_provider_start(monkeypatch):
+    from market_analyst import app
+    from unittest.mock import Mock
+    provider, listener = Mock(),Mock()
+    monkeypatch.setattr(app,'HybridMarketDataProvider',lambda:provider)
+    monkeypatch.setattr('market_analyst.telegram_status.StatusCommandService',lambda path:listener)
+    monkeypatch.setattr('market_analyst.storage_maintenance.maintain_storage',lambda *a,**kw:None)
+    monkeypatch.setattr(app,'_configure_default_state_dir',lambda:None)
+    monkeypatch.setattr(app,'_wait_for_session',lambda once:False)
+    monkeypatch.setenv('RUN_ONCE','false')
+    app._main_impl()
+    listener.start.assert_called_once()
+    provider.startup.assert_not_called()
+
+
+def test_atr_stop_takes_effect_only_after_closed_bar(tmp_path):
+    import sqlite3
+    from datetime import timedelta
+    from test_observed_costs_and_matched_exits import candidate,open_trade,NOW,Candle
+    path=tmp_path/'paper.db'
+    journal=open_trade(path,candidate(atr=.5))
+    bar=Candle(NOW+timedelta(minutes=5),100,101.7,99.7,101.5)
+    journal.observe('EUR/USD',[bar],NOW+timedelta(minutes=10))
+    with sqlite3.connect(path) as db:
+        assert db.execute("SELECT status,stop FROM v3_exit_trials WHERE policy='atr_trail'").fetchone()==('OPEN',100.75)
+        assert db.execute("SELECT stop FROM v3_paper_trades").fetchone()==(99,)
