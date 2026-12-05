@@ -64,11 +64,15 @@ def paper_notification_text(candidate, review, *, trade_id, created_at=None):
             lines.append(f"Paper modelinde stop riski: {risk.get('rounded_risk', '-')} | birim: {risk.get('quantity_unit', '-')}")
             estimate = micro.get('stop_usd')
             lines.append(f"0,01 lot stop mesafesi (USD, masraf hariç): {estimate if estimate is not None else 'sözleşme/kur gerekli'} | {micro['source']}")
-            if micro.get('gross_tp1_usd') is not None:
-                targets = f"TP1 {micro['gross_tp1_usd']} USD"
-                if micro.get('gross_tp2_usd') is not None:
-                    targets += f" | TP2 {micro['gross_tp2_usd']} USD"
-                lines.append(f"0,01 lot brüt hedef senaryoları (her hedef ayrı): {targets}")
+            if micro.get('gross_planned_rr') is not None:
+                if micro.get('scaled_tp2_usd') is not None:
+                    lines.append(f"TP1 (0,005 lot) +${micro['scaled_tp1_usd']:.2f} | "
+                                 f"TP2 (0,005 lot) +${micro['scaled_tp2_usd']:.2f}")
+                lines.append(f"0,01 lot planı (brüt) | stop −${estimate:.2f} | "
+                             f"hedefler +${micro['gross_planned_profit_usd']:.2f} | "
+                             f"parasal ödül/risk {micro['gross_planned_rr']:.2f}:1")
+                if micro.get('lot_eligible') is False:
+                    lines.append("0,01 lot bu sözleşmenin minimum lot/adım kuralına uymuyor.")
         lesson = e.get('paper_learning_v1')
         if lesson:
             if 'minimum_sample' in lesson:

@@ -122,6 +122,7 @@ def micro_lot(candidate, risk):
     min_lot = None
     contract = {}
     lot_step = None
+    profit_tick_factor = 1.0
     if quote == 'USD' and base not in ('XAU', 'XAG'):
         value = 1000 * move
     elif base == 'USD' and quote and candidate.stop > 0:
@@ -138,10 +139,14 @@ def micro_lot(candidate, risk):
             size, usd = spec['tick_size'], spec['usd_loss_per_tick_one_lot']
             if not all(type(x) in (int,float) and math.isfinite(x) and x > 0 for x in (size,usd)):
                 raise ValueError()
+            profit_usd = spec.get('usd_profit_per_tick_one_lot', usd)
+            if not (type(profit_usd) in (int,float) and math.isfinite(profit_usd) and profit_usd > 0):
+                raise ValueError()
+            profit_tick_factor = profit_usd / usd
             value = .01 * move / size * usd
             source = 'CONFIGURED_USD_TICK_SPEC'
             contract = {key:spec.get(key) for key in ('contract_size','tick_size','usd_loss_per_tick_one_lot',
-                        'minimum_lot','lot_step','profit_currency')}
+                        'minimum_lot','lot_step','profit_currency','usd_profit_per_tick_one_lot')}
             lot_step = spec.get('lot_step')
             if lot_step is not None and not (type(lot_step) in (int,float) and math.isfinite(lot_step) and lot_step>0):
                 raise ValueError()
@@ -156,15 +161,27 @@ def micro_lot(candidate, risk):
         if value is None or not move or level is None or level <= 0:
             return None
         direction = 1 if candidate.side == 'BUY' else -1
-        outcome = value * direction * (level - risk['entry_reference']) / move
+        outcome = value * profit_tick_factor * direction * (level - risk['entry_reference']) / move
         if source == 'STANDARD_FX_100000_SCENARIO' and base == 'USD':
             outcome *= candidate.stop / level
-        return round(outcome, 2) if math.isfinite(outcome) else None
+        return outcome if math.isfinite(outcome) else None
+
+    def rounded(amount):
+        return round(amount, 2) if amount is not None and math.isfinite(amount) else None
+
+    tp1, tp2 = target_usd(candidate.target), target_usd(candidate.target2)
+    split = candidate.target2 is not None
+    both_targets = (tp1 + tp2) / 2 if split and tp1 is not None and tp2 is not None else None
+    planned_reward = both_targets if split else tp1
+    gross_rr = planned_reward / value if planned_reward is not None and value and math.isfinite(value) else None
 
     return dict(lots=.01, contract=contract, costs_verified=False,
                 lot_eligible=(.01 >= min_lot and math.isclose((.01-min_lot)/lot_step,round((.01-min_lot)/lot_step),abs_tol=1e-8)) if min_lot and lot_step else None,
-                gross_tp1_usd=target_usd(candidate.target),
-                gross_tp2_usd=target_usd(candidate.target2), minimum_stop_usd=minimum_stop_usd, stop_usd=round(value, 2) if value is not None and math.isfinite(value) else None,
+                gross_tp1_usd=rounded(tp1), gross_tp2_usd=rounded(tp2),
+                scaled_tp1_usd=rounded(tp1 / 2) if split and tp1 is not None else None,
+                scaled_tp2_usd=rounded(tp2 / 2) if split and tp2 is not None else None,
+                gross_planned_profit_usd=rounded(planned_reward), gross_planned_rr=rounded(gross_rr),
+                minimum_stop_usd=minimum_stop_usd, stop_usd=rounded(value),
                 source=source if value is not None else 'CONTRACT_OR_FX_RATE_REQUIRED')
 
 
