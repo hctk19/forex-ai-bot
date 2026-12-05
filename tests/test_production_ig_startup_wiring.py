@@ -47,7 +47,7 @@ def test_repository_root_main_executes_market_analyst_application_main():
 
 def test_application_startup_calls_provider_once_and_scans_with_same_instance():
     provider = Mock()
-    with patch.dict(os.environ, {"RUN_ONCE": "true", "SCAN_INTERVAL_SEC": "300"}), \
+    with patch("market_analyst.app.quiet_seconds", return_value=0), patch.dict(os.environ, {"RUN_ONCE": "true", "SCAN_INTERVAL_SEC": "300"}), \
          patch("market_analyst.app.HybridMarketDataProvider", return_value=provider) as constructor, \
          patch("market_analyst.app.scan_once", return_value={}) as scan:
         app.main()
