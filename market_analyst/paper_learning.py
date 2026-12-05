@@ -115,6 +115,8 @@ def micro_lot(candidate, risk):
     source = 'STANDARD_FX_100000_SCENARIO'
     value = None
     min_lot = None
+    contract = {}
+    lot_step = None
     if quote == 'USD' and base not in ('XAU', 'XAG'):
         value = 1000 * move
     elif base == 'USD' and quote and candidate.stop > 0:
@@ -133,6 +135,11 @@ def micro_lot(candidate, risk):
                 raise ValueError()
             value = .01 * move / size * usd
             source = 'CONFIGURED_USD_TICK_SPEC'
+            contract = {key:spec.get(key) for key in ('contract_size','tick_size','usd_loss_per_tick_one_lot',
+                        'minimum_lot','lot_step','profit_currency')}
+            lot_step = spec.get('lot_step')
+            if lot_step is not None and not (type(lot_step) in (int,float) and math.isfinite(lot_step) and lot_step>0):
+                raise ValueError()
             minimum = spec.get('minimum_lot')
             if type(minimum) in (int,float) and math.isfinite(minimum) and minimum > 0:
                 min_lot = minimum
@@ -149,7 +156,9 @@ def micro_lot(candidate, risk):
             outcome *= candidate.stop / level
         return round(outcome, 2) if math.isfinite(outcome) else None
 
-    return dict(lots=.01, gross_tp1_usd=target_usd(candidate.target),
+    return dict(lots=.01, contract=contract, costs_verified=False,
+                lot_eligible=(.01 >= min_lot and math.isclose((.01-min_lot)/lot_step,round((.01-min_lot)/lot_step),abs_tol=1e-8)) if min_lot and lot_step else None,
+                gross_tp1_usd=target_usd(candidate.target),
                 gross_tp2_usd=target_usd(candidate.target2), minimum_stop_usd=minimum_stop_usd, stop_usd=round(value, 2) if value is not None and math.isfinite(value) else None,
                 source=source if value is not None else 'CONTRACT_OR_FX_RATE_REQUIRED')
 
