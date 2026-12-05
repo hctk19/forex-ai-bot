@@ -15,16 +15,19 @@ def prior_closes(path, candidate, at, fill_model):
             WHERE symbol=? AND side=? AND status='CLOSED' AND net_r IS NOT NULL
               AND julianday(closed_at)<=julianday(?)
               AND CASE WHEN json_valid(review_json) THEN json_extract(review_json,'$.strategy_id') END=?
+              AND (? IS NULL OR CASE WHEN json_valid(review_json) THEN
+                    json_extract(review_json,'$.strategy_evidence.paper_rules_revision') END=?)
               AND coalesce(CASE WHEN json_valid(review_json) THEN json_extract(review_json,'$.entry_audit.cost_evidence.fill_model') END,
                            'REFERENCE_ASSUMED')=?
             ORDER BY julianday(closed_at) DESC, id DESC LIMIT 60
-        """, (candidate.symbol, candidate.side, at.isoformat(), candidate.strategy_id, fill_model))
+        """, (candidate.symbol, candidate.side, at.isoformat(), candidate.strategy_id, candidate.strategy_evidence.get('paper_rules_revision'),
+              candidate.strategy_evidence.get('paper_rules_revision'),fill_model))
         return rows.fetchall()
 
 
 def cohort_evidence(path, candidate, at, fill_model):
     from .market_groups import group_for
-    counts=[0,0,0,0]
+    counts=[0,0,0,0,0]
     peers=[]
     setup=candidate.strategy_evidence.get('setup')
     with closing(sqlite3.connect(path)) as db:
@@ -45,8 +48,10 @@ def cohort_evidence(path, candidate, at, fill_model):
             counts[1]+=1
             if candidate.strategy_id!=review.get('strategy_id'):continue
             counts[2]+=1
-            counts[3]+=int(model==fill_model)
-    return dict(counts=dict(zip(('symbol','side','strategy','fill'),counts)),family_research_only_ids=peers)
+            if model!=fill_model:continue
+            counts[3]+=1
+            counts[4]+=int(review.get('strategy_evidence',{}).get('paper_rules_revision')==candidate.strategy_evidence.get('paper_rules_revision'))
+    return dict(counts=dict(zip(('symbol','side','strategy','fill','revision'),counts)),family_research_only_ids=peers)
 
 
 def apply_lessons(candidate, rows, last, previous):
