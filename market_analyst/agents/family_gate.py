@@ -32,6 +32,7 @@ def finalize_snapshot(snapshot, *, now, journal, calendar_batch=None,
     elif quote_evidence is not None:
         raise ValueError("SHARED_QUOTE_REQUIRES_ENTRY_EXPERIMENT")
     proposal = planner(snapshot, now=now)
+    proposal['evidence']['paper_rules_revision'] = 'paper_session_learning_v2'
     if instrument_mode and entry_policy is None:
         from ..input_replay import record
         record(snapshot,now)
@@ -139,7 +140,7 @@ def finalize_snapshot(snapshot, *, now, journal, calendar_batch=None,
                 updated_news='unknown'
             from dataclasses import replace
             candidate=replace(candidate,quote_age_seconds=age,news_status=updated_news,news_blocked=updated_blocked,
-                strategy_evidence=rechecked['evidence'])
+                strategy_evidence={**rechecked['evidence'],'paper_rules_revision':'paper_session_learning_v2'})
         journal.record_quote_evidence(observed,now)
         candidate,cost_evidence=apply_quote(candidate,observed)
         from dataclasses import replace
