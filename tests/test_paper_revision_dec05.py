@@ -85,3 +85,15 @@ def test_off_profile_uses_verified_market_instead_of_clock(tmp_path,monkeypatch)
         monkeypatch.setattr(paper_costs,'capture_quote',lambda *a,**kw:quote)
         result=finalize_snapshot(data,provider=object(),journal=PaperJournal(tmp_path/name,team_lab=False),**options)
         assert result['paper_opened'] is allowed, result
+
+def test_missing_quiet_path_cannot_turn_into_profit(tmp_path):
+    import sqlite3
+    from datetime import timedelta
+    from test_observed_costs_and_matched_exits import candidate,open_trade,NOW,Candle
+    path=tmp_path/'paper.db'
+    journal=open_trade(path,candidate())
+    stamp=NOW+timedelta(days=3)
+    journal.observe('EUR/USD',[Candle(stamp,100,103,99.5,102)],stamp+timedelta(minutes=5),reconcile_quiet=True)
+    with sqlite3.connect(path) as db:
+        assert db.execute('SELECT status,net_r FROM v3_paper_trades').fetchone()==('AMBIGUOUS',None)
+        assert db.execute("SELECT count(*) FROM v3_exit_trials WHERE status='AMBIGUOUS'").fetchone()==(5,)
