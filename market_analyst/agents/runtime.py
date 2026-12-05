@@ -182,6 +182,10 @@ class PaperJournal:
                             'Eski sure siniri kaldirildi; ilk seviyeler ve son mum korunuyor'))
 
     def open(self, candidate, review, now, *, queue_notification=False):
+        from ..quiet_hours import quiet_seconds
+        if candidate.strategy_evidence.get('paper_rules_revision') and quiet_seconds(now):
+            self.last_admission_reason = 'ISTANBUL_QUIET_HOURS'
+            return False
         self.last_admission_reason = None
         if review.get('decision') != 'PAPER_CANDIDATE' or review.get('live_trading_allowed') is not False:
             self.last_admission_reason = 'AGENT_REVIEW_REJECTED'
