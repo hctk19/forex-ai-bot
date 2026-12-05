@@ -22,6 +22,33 @@ def prior_closes(path, candidate, at, fill_model):
         return rows.fetchall()
 
 
+def cohort_evidence(path, candidate, at, fill_model):
+    from .market_groups import group_for
+    counts=[0,0,0,0]
+    peers=[]
+    setup=candidate.strategy_evidence.get('setup')
+    with closing(sqlite3.connect(path)) as db:
+        rows=db.execute("""SELECT id,symbol,side,review_json FROM v3_paper_trades
+            WHERE status='CLOSED' AND net_r IS NOT NULL AND json_valid(review_json)
+            AND julianday(closed_at)<=julianday(?) ORDER BY julianday(closed_at) DESC,id DESC""",(at.isoformat(),))
+        for tid,symbol,side,raw in rows:
+            review=json.loads(raw)
+            model=review.get('entry_audit',{}).get('cost_evidence',{}).get('fill_model','REFERENCE_ASSUMED')
+            if symbol!=candidate.symbol:
+                if (setup and side==candidate.side and model==fill_model and len(peers)<40
+                        and group_for(symbol)==group_for(candidate.symbol)
+                        and review.get('strategy_evidence',{}).get('setup')==setup):
+                    peers.append(tid)
+                continue
+            counts[0]+=1
+            if side!=candidate.side:continue
+            counts[1]+=1
+            if candidate.strategy_id!=review.get('strategy_id'):continue
+            counts[2]+=1
+            counts[3]+=int(model==fill_model)
+    return dict(counts=dict(zip(('symbol','side','strategy','fill'),counts)),family_research_only_ids=peers)
+
+
 def apply_lessons(candidate, rows, last, previous):
     side = 1 if candidate.side == 'BUY' else -1
     confirmed = side * (last.close - (previous.high if side == 1 else previous.low)) > 0
