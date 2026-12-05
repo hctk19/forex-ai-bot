@@ -104,6 +104,17 @@ def main() -> None:
                 os.environ.pop(key, None)
 
 
+from .quiet_hours import quiet_seconds
+
+
+def _wait_for_session(once):
+    while (delay := quiet_seconds(datetime.now(UTC))) > 0:
+        if once:
+            return False
+        _sleep("ISTANBUL_QUIET_HOURS", delay)
+    return True
+
+
 def _main_impl() -> None:
     _configure_logging()
     _configure_default_state_dir()
@@ -112,6 +123,8 @@ def _main_impl() -> None:
     _log_runtime_instance()
     interval = int(os.getenv("SCAN_INTERVAL_SEC", "300"))
     once = os.getenv("RUN_ONCE", "false").lower() == "true"
+    if not _wait_for_session(once):
+        return
     _log_telegram_status()
     _log_ai_status()
     provider = HybridMarketDataProvider()
@@ -125,7 +138,7 @@ def _main_impl() -> None:
     if not once:
         status_commands.start()
     try:
-        while True:
+        while _wait_for_session(once):
             cycle_started = time.monotonic()
             maintain_storage(_state_database_path().parent)
             try:
@@ -4357,6 +4370,9 @@ def _notify(
             chunks_total=0, chunks_sent=0, partial_delivery=False,
         )
         LOG.info("TELEGRAM_SKIPPED | symbol=%s | reason=DISABLED", symbol)
+        return False
+    if quiet_seconds(datetime.now(UTC)):
+        _TELEGRAM_DELIVERY_META.update(http_status=None, error_type="QUIET_HOURS", chunks_total=0, chunks_sent=0, partial_delivery=False)
         return False
     from telegram_engine import send_telegram_result
     result = send_telegram_result(text, symbol=symbol)
