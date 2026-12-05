@@ -185,6 +185,10 @@ def report(db, *, limit=8):
         p=json.loads(raw);task=p['task']
         lines.append(f"{symbol} | {at} | {strategy}")
         lines.append(f"  Gorev: {task['owner']} > {task['action']} | {task['status']}")
+        if 'reviewed_roles' in p:
+            lines.append(f"  İşlem değerlendirmesi {len(p['reviewed_roles'])}/7 | çalışan: " +
+                         (', '.join(p['reviewed_roles']) or 'yok') + " | atlanan: " +
+                         (', '.join(p['skipped_reviewers']) or 'yok'))
         lines.append('  Kabul: '+task['acceptance'])
         lines.append(f"  Farkli mum gozlemi={p['unique_candle_observations']} | kapanan dogrulama={task['closed_validation_sample']}/40")
         if len(rows)<=8:
