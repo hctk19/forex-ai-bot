@@ -71,6 +71,10 @@ def paper_notification_text(candidate, review, *, trade_id, created_at=None):
                 lines.append(f"0,01 lot brüt hedef senaryoları (her hedef ayrı): {targets}")
         lesson = e.get('paper_learning_v1')
         if lesson:
+            if 'minimum_sample' in lesson:
+                lines.append(f"Öğrenme örneklemi {lesson['sample']}/{lesson['minimum_sample']} | "
+                             f"eksik kapanış {lesson['missing']} | karar değişti: " +
+                             ('evet' if lesson.get('applied') else 'hayır'))
             if lesson.get('stalled_losses'):
                 lines.append(f"0,25R ilerlemeden zararla kapanan: {lesson['stalled_losses']} | örneklem neti: {lesson['net_sample_r']}R")
             lines.append(f"Benzer kapanış: {lesson['sample']} | zarar: {lesson['losses']} | +1R sonrası zarar: {lesson['givebacks']} | ek kırılım teyidi: {lesson['requires_break_close']}")
