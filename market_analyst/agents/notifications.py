@@ -53,6 +53,12 @@ def paper_notification_text(candidate, review, *, trade_id, created_at=None):
             lines.append(f"Seans: {names} | tercih disi: {not session['active']} | likidite: " +
                          ('spreadi izle' if not session['active'] else 'tercih edilen pencere'))
         audit = review.get('entry_audit', {})
+        costs=audit.get('cost_evidence') or {}
+        lines.append("Maliyet kaniti | spread=" + str(costs.get('spread_observed',False)) +
+                     " | komisyon=" + str(costs.get('commission_status','UNKNOWN')) +
+                     " | kayma=" + str(costs.get('slippage_status','ASSUMED_NOT_MEASURED')) +
+                     " | finansman=" + str(costs.get('financing_status','NOT_MEASURED')) +
+                     " | kur=" + str(costs.get('currency_conversion_status','NOT_MEASURED')))
         micro = audit.get('micro_lot_scenario', {})
         if micro:
             lines.append(f"Paper modelinde stop riski: {risk.get('rounded_risk', '-')} | birim: {risk.get('quantity_unit', '-')}")
