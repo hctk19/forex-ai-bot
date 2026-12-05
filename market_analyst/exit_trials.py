@@ -6,6 +6,9 @@ from .paper_statistics import summarize
 
 POLICIES=('baseline','partial_1r','breakeven_1r')
 
+LOCK_POLICY = 'lock_half_r_after_1_5r'
+
+
 def initialize(db):
     db.execute("""CREATE TABLE IF NOT EXISTS v3_exit_trials (
         trade_id INTEGER, policy TEXT, symbol TEXT, side TEXT, opened_at TEXT,
@@ -27,7 +30,7 @@ def admit(db,trade_id,candidate,review,now):
     quote=review.get('entry_audit',{}).get('cost_evidence',{})
     half=quote.get('spread',0)/2 if quote.get('applied') else 0
     side=1 if candidate.side=='BUY' else -1
-    for policy in POLICIES:
+    for policy in (*POLICIES, LOCK_POLICY):
         tp1,tp2=candidate.target,candidate.target2
         if policy=='partial_1r':
             # 1R after disclosed friction; never move an existing nearer target outward.
@@ -62,8 +65,9 @@ def observe(db,symbol,candles,now,bar_seconds):
             target=row['tp2'] if row['partial'] else row['tp1']
             stop_hit=low<=stop if side==1 else high>=stop
             target_hit=high>=target if side==1 else low<=target
-            trigger=row['entry']+side*(row['risk']+row['friction'])
-            protect_hit=(high>=trigger if side==1 else low<=trigger) and row['policy']=='breakeven_1r' and not row['protected']
+            trigger_r = 1.5 if row['policy']==LOCK_POLICY else 1.0
+            trigger=row['entry']+side*(trigger_r*row['risk']+row['friction'])
+            protect_hit=(high>=trigger if side==1 else low<=trigger) and row['policy'] in ('breakeven_1r', LOCK_POLICY) and not row['protected']
             status='OPEN';reason=None;net=None
             if stop_hit and (target_hit or protect_hit):
                 status='AMBIGUOUS';reason='SAME_BAR_STOP_AND_TARGET_OR_PROTECTION'
@@ -86,7 +90,8 @@ def observe(db,symbol,candles,now,bar_seconds):
                     status='CLOSED';reason='TP2' if row['partial'] else 'TP1'
             elif protect_hit:
                 row['protected']=1
-                row['stop']=row['entry']+side*row['friction']
+                level=row['entry']+side*(row['friction']+(.5*row['risk'] if row['policy']==LOCK_POLICY else 0))
+                row['stop']=max(stop,level) if side==1 else min(stop,level)
             row['last_bar']=bar.timestamp.isoformat()
             closed=(bar.timestamp+timedelta(seconds=bar_seconds)).isoformat() if status!='OPEN' else None
             db.execute("""UPDATE v3_exit_trials SET stop=?,partial=?,realized_r=?,protected=?,
@@ -119,7 +124,11 @@ def report(db):
         if p!='baseline':
             deltas=[arms_[p][1]-arms_['baseline'][1] for arms_ in matched.values()]
             arms[p]['paired_mean_delta_r']=sum(deltas)/len(deltas) if deltas else None
-    return dict(mode='MATCHED_EXIT_TRIALS_V1',matched_closed=len(matched),registered=len(trades),
+    pairs=[(a[LOCK_POLICY][1],a['baseline'][1]) for a in trades.values()
+           if all(p in a and a[p][0]=='CLOSED' and a[p][1] is not None for p in (LOCK_POLICY,'baseline'))]
+    lock_result=dict(policy=LOCK_POLICY,matched=len(pairs),
+        mean_delta_r=sum(x-y for x,y in pairs)/len(pairs) if pairs else None)
+    return dict(profit_lock=lock_result,mode='MATCHED_EXIT_TRIALS_V1',matched_closed=len(matched),registered=len(trades),
                 unmatched=len(trades)-len(matched),arms=arms,automatic_promotion=False,
                 minimum_validation_sample=40,profitability_verified=False,
                 limitation='Same entry cohort only; unknown intrabar order and unmatched outcomes are excluded. Exit spread/slippage remain assumptions.')
@@ -127,6 +136,7 @@ def report(db):
 def report_lines(db):
     r=report(db)
     lines=[f"AYNI GIRIS / FARKLI CIKIS | kayit={r['registered']} eslesmis_kapanis={r['matched_closed']} tamamlanmamis_veya_belirsiz={r['unmatched']}"]
+    lines.append('1.5R sonrasi 0.5R koruma / baz ile eslesmis sonuc: '+str(r['profit_lock']))
     for p,s in r['arms'].items():
         lines.append(f"{p}: kar={s['wins']} zarar={s['losses']} basa_bas={s['breakeven']} R={s['total_r']:.3f} | acik={s['open']} belirsiz={s['ambiguous']} | eslesmis_delta_R={s.get('paired_mean_delta_r')}")
     lines.append('baseline=mevcut cikis; partial_1r=1R seviyesinde yari kapat+sonraki mumlarda maliyet basa basi; breakeven_1r=1R sonrasi stopu maliyet basa basina tasi.')
