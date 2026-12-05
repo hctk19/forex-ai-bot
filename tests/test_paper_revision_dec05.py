@@ -50,3 +50,21 @@ def test_atr_stop_takes_effect_only_after_closed_bar(tmp_path):
     with sqlite3.connect(path) as db:
         assert db.execute("SELECT status,stop FROM v3_exit_trials WHERE policy='atr_trail'").fetchone()==('OPEN',100.75)
         assert db.execute("SELECT stop FROM v3_paper_trades").fetchone()==(99,)
+
+def test_closed_and_stale_quotes_stay_blocked_off_profile():
+    from test_observed_costs_and_matched_exits import raw,NOW,snapshot
+    from market_analyst.paper_costs import normalize_quote
+    from datetime import timedelta
+    for q in (raw(new_entry_allowed=False),raw(timestamp=NOW-timedelta(seconds=31))):
+        assert not normalize_quote(q,snapshot(),NOW)['available']
+
+
+def test_quiet_window_waits_once_until_resume(monkeypatch):
+    from market_analyst import app
+    from unittest.mock import Mock
+    clock=iter((7200,0))
+    monkeypatch.setattr(app,'quiet_seconds',lambda now:next(clock))
+    sleeper=Mock()
+    monkeypatch.setattr(app,'_sleep',sleeper)
+    assert app._wait_for_session(False)
+    sleeper.assert_called_once_with('ISTANBUL_QUIET_HOURS',7200)
