@@ -17,7 +17,7 @@ def prior_closes(path, candidate, at, fill_model):
               AND CASE WHEN json_valid(review_json) THEN json_extract(review_json,'$.strategy_id') END=?
               AND coalesce(CASE WHEN json_valid(review_json) THEN json_extract(review_json,'$.entry_audit.cost_evidence.fill_model') END,
                            'REFERENCE_ASSUMED')=?
-            ORDER BY julianday(closed_at) DESC, id DESC LIMIT 12
+            ORDER BY julianday(closed_at) DESC, id DESC LIMIT 60
         """, (candidate.symbol, candidate.side, at.isoformat(), candidate.strategy_id, fill_model))
         return rows.fetchall()
 
@@ -64,6 +64,20 @@ def apply_lessons(candidate, rows, last, previous):
                                   'net_rr':first_r,'target_source':'MATCHED_PAPER_GIVEBACKS'})
     return replace(candidate, strategy_evidence={**candidate.strategy_evidence,
                    'paper_learning_v1':lesson}), strict and not confirmed
+
+
+def validated_lessons(candidate, rows, last, previous):
+    proposed, wait = apply_lessons(candidate, rows, last, previous)
+    lesson = dict(proposed.strategy_evidence['paper_learning_v1'])
+    ready = len(rows) >= 40
+    lesson.update(minimum_sample=40, missing=max(0, 40-len(rows)),
+                  proposed_action=lesson['action'], applied=ready and lesson['action'] != 'USE_PLAN')
+    if not ready:
+        lesson.update(action='KEEP_BASELINE', validation='INSUFFICIENT_SAMPLE',
+                      experiment='MATCHED_EXIT_TRIALS', requires_break_close=False)
+        proposed, wait = candidate, False
+    return replace(proposed, strategy_evidence={**proposed.strategy_evidence,
+                   'paper_learning_v1':lesson}), wait
 
 
 def micro_lot(candidate, risk):
