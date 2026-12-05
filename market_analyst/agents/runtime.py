@@ -311,6 +311,8 @@ class PaperJournal:
                 audit=json.loads(row['review_json']).get('entry_audit',{})
                 quote=audit.get('cost_evidence',{})
                 half_spread=quote.get('spread',0)/2 if quote.get('applied') else 0
+                expected = (timestamp(row['last_bar'])+timedelta(seconds=bar_seconds)
+                            if row['last_bar'] else opened)
                 for source_bar in bars:
                     bar=source_bar
                     if half_spread:
@@ -321,6 +323,22 @@ class PaperJournal:
                     if (bar.timestamp < opened or bar.timestamp + timedelta(seconds=bar_seconds) > now
                             or row['last_bar'] and bar.timestamp <= timestamp(row['last_bar'])):
                         continue
+                    # After a quiet period replay every available closed bar in order.
+                    # If the overnight path is missing, subsequent prices cannot resolve it.
+                    from ..quiet_hours import quiet_seconds
+                    gap_seconds=(bar.timestamp-expected).total_seconds()
+                    if gap_seconds >= bar_seconds and any(quiet_seconds(expected+timedelta(hours=h))
+                            for h in range(min(24*8, int(gap_seconds//3600)+1))):
+                        at=(bar.timestamp+timedelta(seconds=bar_seconds)).isoformat()
+                        db.execute("UPDATE v3_paper_trades SET status='AMBIGUOUS',closed_at=?,last_bar=? WHERE id=?",
+                                   (at,bar.timestamp.isoformat(),row['id']))
+                        db.execute("INSERT INTO v3_paper_events(trade_id,at,event,detail) VALUES(?,?,?,?)",
+                                   (row['id'],at,'AMBIGUOUS','QUIET_PERIOD_PRICE_PATH_MISSING'))
+                        db.execute("UPDATE v3_exit_trials SET status='AMBIGUOUS',closed_at=?,exit_reason=? WHERE trade_id=? AND status='OPEN'",
+                                   (at,'QUIET_PERIOD_PRICE_PATH_MISSING',row['id']))
+                        position_coach.update(db,row,'AMBIGUOUS',at,None,mfe,mae,measured,None,partial)
+                        break
+                    expected=bar.timestamp+timedelta(seconds=bar_seconds)
                     hit_stop = bar.low <= stop if direction == 1 else bar.high >= stop
                     target = row['tp2'] if partial else row['tp1']
                     hit_target = bar.high >= target if direction == 1 else bar.low <= target
