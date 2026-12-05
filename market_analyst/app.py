@@ -123,8 +123,6 @@ def _main_impl() -> None:
     _log_runtime_instance()
     interval = int(os.getenv("SCAN_INTERVAL_SEC", "300"))
     once = os.getenv("RUN_ONCE", "false").lower() == "true"
-    if not _wait_for_session(once):
-        return
     _log_telegram_status()
     _log_ai_status()
     provider = HybridMarketDataProvider()
@@ -132,12 +130,14 @@ def _main_impl() -> None:
     # Keeping construction and startup adjacent makes the production
     # ``python main.py`` wiring explicit and prevents an unused provider from
     # being authenticated while another instance performs the scan.
-    provider.startup()
     from .telegram_status import StatusCommandService
     status_commands = StatusCommandService(_state_database_path())
     if not once:
         status_commands.start()
     try:
+        if not _wait_for_session(once):
+            return
+        provider.startup()
         while _wait_for_session(once):
             cycle_started = time.monotonic()
             maintain_storage(_state_database_path().parent)
