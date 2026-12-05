@@ -45,7 +45,7 @@ def statistics(db):
         setup=ev.get('setup') or 'UNKNOWN'
         sessions=(ev.get('session') or {}).get('sessions') or []
         session=','.join(sessions) or ('OFF_PROFILE' if ev.get('session') else 'UNKNOWN')
-        cohort=json.dumps([version,symbol,setup,row.get('side'),session,fill_model])
+        cohort=json.dumps([ev.get('paper_rules_revision','PRE_REVISION'),version,symbol,setup,row.get('side'),session,fill_model])
         for key in ('cohort:'+cohort,'ALL', 'group:'+group_for(symbol), 'version:'+version, 'symbol:'+symbol, 'fill:'+fill_model):
             item = bucket(key)
             if status=='CLOSED':
@@ -75,7 +75,7 @@ def report(db, *, compact=False):
     lines = ['TUM KAYITLI PAPER GECMISI - GERCEKLESMIS SONUC',
              _line('TOPLAM', result['ALL'])]
     if not compact:
-        for prefix,label in (('group:','GRUPLAR'),('version:','STRATEJI SURUMLERI'),('symbol:','ENSTRUMANLAR'),('fill:','FIYAT/MALIYET MODELI'),('cohort:','SURUM / SEMBOL / SETUP / YON / SEANS / FIYAT')):
+        for prefix,label in (('group:','GRUPLAR'),('version:','STRATEJI SURUMLERI'),('symbol:','ENSTRUMANLAR'),('fill:','FIYAT/MALIYET MODELI'),('cohort:','KURAL SURUMU / STRATEJI / SEMBOL / SETUP / YON / SEANS / FIYAT')):
             lines.append(label)
             for key,item in sorted(result.items()):
                 if key.startswith(prefix):
