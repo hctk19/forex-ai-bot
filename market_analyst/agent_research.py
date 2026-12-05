@@ -119,8 +119,9 @@ def record(db, review, now):
         elif role=='supervisor':
             status='RESOLVED';reason=review.get('decision','WAIT')
             data=dict(final_blockers=blockers,research_owner=owner,live_allowed=False)
-        reports.append(dict(agent=role,status=status,reason=reason,evidence=data))
-    task=dict(owner=owner,action=action,acceptance=acceptance,
+        reports.append(dict(agent=role,review_executed=actual is not None,review_reason=actual.get('reason') if actual else None,status=status,reason=reason,evidence=data))
+    task=dict(owner=owner,action=action,acceptance=acceptance, experiment=strategy,
+        evidence=dict(blocker=primary,reference_candle=bar), result=dict(closed=len(outcomes),total_r=sum(outcomes) if outcomes else None),
         status='TRACK_ADMITTED_OUTCOME' if review.get('paper_opened') else 'OPEN',
         failed_checks=failed,closed_validation_sample=len(outcomes),automatic_promotion=False)
     messages=[dict(sender='market_scanner',recipient='strategy',issue='DATA_READINESS',
@@ -145,7 +146,8 @@ def record(db, review, now):
              ",".join(role for role in ROLES[:-1] if role not in findings) or "none",
              ",".join(f"{role}={finding.get('reason')}" for role, finding in findings.items()))
     payload=dict(mode='RESEARCH_REVIEW_NOT_TRADE_APPROVAL',agents=reports,messages=messages,
-        task=task,unique_candle_observations=unique,automatic_code_changes=False,
+        reviewed_roles=list(findings), skipped_reviewers=[role for role in ROLES[:-1] if role not in findings],
+        position_coach_scope='POSITION_OBSERVATION_ONLY', task=task,unique_candle_observations=unique,automatic_code_changes=False,
         automatic_policy_promotion=False,profitability_verified=False)
     db.execute('INSERT OR REPLACE INTO v3_research_meetings VALUES(?,?,?,?)',
         (review['symbol'],strategy,now.isoformat(),json.dumps(payload,allow_nan=False)))
