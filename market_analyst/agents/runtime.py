@@ -294,7 +294,7 @@ class PaperJournal:
                      'Test bildirimi; broker emri yok' if sent else error))
         return summary
 
-    def observe(self, symbol, candles, now, *, bar_seconds=300):
+    def observe(self, symbol, candles, now, *, bar_seconds=300, reconcile_quiet=False):
         candles = tuple(candles)
         with closing(sqlite3.connect(self.path)) as db, db:
             db.row_factory = sqlite3.Row
@@ -331,7 +331,7 @@ class PaperJournal:
                     # If the overnight path is missing, subsequent prices cannot resolve it.
                     from ..quiet_hours import quiet_seconds
                     gap_seconds=(bar.timestamp-expected).total_seconds()
-                    if gap_seconds >= bar_seconds and any(quiet_seconds(expected+timedelta(hours=h))
+                    if reconcile_quiet and gap_seconds >= bar_seconds and any(quiet_seconds(expected+timedelta(hours=h))
                             for h in range(min(24*8, int(gap_seconds//3600)+1))):
                         at=(bar.timestamp+timedelta(seconds=bar_seconds)).isoformat()
                         db.execute("UPDATE v3_paper_trades SET status='AMBIGUOUS',closed_at=?,last_bar=? WHERE id=?",
