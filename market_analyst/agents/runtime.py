@@ -154,6 +154,9 @@ class PaperJournal:
             from ..instrument_journal import initialize as initialize_instruments
             initialize_instruments(db)
             position_coach.initialize(db)
+            db.execute("""CREATE TABLE IF NOT EXISTS v3_learning_decisions(
+                symbol TEXT,side TEXT,strategy TEXT,bar TEXT,fill_model TEXT,
+                lesson TEXT,decision TEXT,PRIMARY KEY(symbol,side,strategy,bar,fill_model))""")
             db.execute('''CREATE TABLE IF NOT EXISTS v3_paper_reviews (
                 id INTEGER PRIMARY KEY, at TEXT, symbol TEXT, decision TEXT, blockers TEXT)''')
 
@@ -459,6 +462,12 @@ class PaperJournal:
 
     def record_review(self, review, now):
         with closing(sqlite3.connect(self.path)) as db, db:
+            evidence=review.get('strategy_evidence') or {}
+            lesson=evidence.get('paper_learning_v1')
+            if lesson and evidence.get('reference_candle_at'):
+                db.execute('INSERT OR IGNORE INTO v3_learning_decisions VALUES(?,?,?,?,?,?,?)',
+                    (review['symbol'],review['side'],review['strategy_id'],evidence['reference_candle_at'],
+                     lesson.get('fill_model','UNKNOWN'),json.dumps(lesson),review['decision']))
             from ..family_diagnostics import record
             record(db,review,now)
             from ..agent_research import record as record_research
