@@ -151,14 +151,17 @@ def finalize_snapshot(snapshot, *, now, journal, calendar_batch=None,
             return result
     LOG.info('V3_ENTRY_COST_MODEL | symbol=%s | model=%s | evidence=%s',
              candidate.symbol,cost_evidence['fill_model'],json.dumps(cost_evidence,allow_nan=False))
+    outside_profile = proposal['evidence'].get('session', {}).get('active') is False
+    if instrument_mode and outside_profile and cost_evidence.get('fill_model') != 'OBSERVED_SPREAD':
+        return wait('OFF_PROFILE_REQUIRES_REALTIME_OPEN_QUOTE')
     if instrument_mode:
         from dataclasses import replace
         candidate=replace(candidate,portfolio_context=journal.instrument_portfolio_context(candidate.symbol))
     if instrument_mode and entry_policy is None:
-        from ..paper_learning import prior_closes, apply_lessons
+        from ..paper_learning import prior_closes, validated_lessons
         previous = snapshot.get(Timeframe.M5).candles[-2]
         history = prior_closes(journal.path, candidate, now, cost_evidence['fill_model'])
-        candidate, needs_confirmation = apply_lessons(candidate, history, bar, previous)
+        candidate, needs_confirmation = validated_lessons(candidate, history, bar, previous)
         if needs_confirmation:
             proposal = dict(proposal, evidence=candidate.strategy_evidence)
             return wait('PAPER_HISTORY_REQUIRES_BREAK_CLOSE')
