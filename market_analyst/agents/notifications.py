@@ -47,6 +47,11 @@ def paper_notification_text(candidate, review, *, trade_id, created_at=None):
         lines.extend([f"Profil: {e.get('profile_id')} | {str(e.get('profile_fingerprint',''))[:12]}",
             f"H1 gercek trend: {candidate.trend} | ters yon teyit: {bool(e.get('countertrend'))}",
             f"Haber: {candidate.news_context.get('state')} | kapsam: {candidate.news_context.get('source_coverage',{}).get('available',0)} kaynak"])
+        session = e.get('session', {})
+        if 'active' in session:
+            names = ', '.join(session.get('sessions') or []) or 'profil disi'
+            lines.append(f"Seans: {names} | tercih disi: {not session['active']} | likidite: " +
+                         ('spreadi izle' if not session['active'] else 'tercih edilen pencere'))
         audit = review.get('entry_audit', {})
         micro = audit.get('micro_lot_scenario', {})
         if micro:
