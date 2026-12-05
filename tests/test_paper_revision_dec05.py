@@ -97,3 +97,17 @@ def test_missing_quiet_path_cannot_turn_into_profit(tmp_path):
     with sqlite3.connect(path) as db:
         assert db.execute('SELECT status,net_r FROM v3_paper_trades').fetchone()==('AMBIGUOUS',None)
         assert db.execute("SELECT count(*) FROM v3_exit_trials WHERE status='AMBIGUOUS'").fetchone()==(5,)
+
+def test_proven_variant_reaches_strategy_reviewer(tmp_path):
+    from dataclasses import replace
+    from test_instrument_v1 import AgentIntegration, plan_data
+    from market_analyst.models import Timeframe
+    data=plan_data()
+    item=data.series[Timeframe.M5]
+    bars=list(item.candles)
+    bars[-3]=replace(bars[-3],open=100.2,high=100.55,low=100.05,close=100.4)
+    bars[-2]=replace(bars[-2],open=100.3,high=100.48,low=100.2,close=100.39)
+    data=replace(data,series={**data.series,Timeframe.M5:replace(item,candles=bars)})
+    _,review=AgentIntegration().open_plan(tmp_path/'variant.db',data=data)
+    assert review['strategy_id'].endswith('_inside_break')
+    assert review['paper_opened'], review['blockers']
