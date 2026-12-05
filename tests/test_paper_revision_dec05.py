@@ -68,3 +68,20 @@ def test_quiet_window_waits_once_until_resume(monkeypatch):
     monkeypatch.setattr(app,'_sleep',sleeper)
     assert app._wait_for_session(False)
     sleeper.assert_called_once_with('ISTANBUL_QUIET_HOURS',7200)
+
+def test_off_profile_uses_verified_market_instead_of_clock(tmp_path,monkeypatch):
+    from market_analyst import instrument_strategies as planner
+    from market_analyst import paper_costs
+    from market_analyst.agents.family_gate import finalize_snapshot
+    from market_analyst.agents.runtime import PaperJournal
+    from test_instrument_v1 import NOW,plan_data,calendar,clear
+    from test_observed_costs_and_matched_exits import raw
+    data=plan_data()
+    monkeypatch.setattr(planner,'session_evidence',lambda *args:dict(active=False,sessions=[]))
+    monkeypatch.setenv('V3_REFERENCE_DEMO_ENABLED','true')
+    options=dict(now=NOW,calendar_batch=calendar(),news_sources_verified=True,instrument_mode=True,news_context=clear())
+    for name,allowed in [('closed',False),('open',True)]:
+        quote=paper_costs.normalize_quote(raw(now=NOW,new_entry_allowed=allowed,delay_status='REALTIME',delayed_price=False),data,NOW)
+        monkeypatch.setattr(paper_costs,'capture_quote',lambda *a,**kw:quote)
+        result=finalize_snapshot(data,provider=object(),journal=PaperJournal(tmp_path/name,team_lab=False),**options)
+        assert result['paper_opened'] is allowed, result
