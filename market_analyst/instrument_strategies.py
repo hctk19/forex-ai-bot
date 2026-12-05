@@ -227,7 +227,8 @@ def propose(snapshot,*,now,entry_policy=None):
     if weekly_pause(now):return _failure(p,"STRATEGY_MARKET_WEEKEND",evidence)
     session=session_evidence(p,now)
     evidence["session"]=session
-    if not session["active"]:return _failure(p,"INSTRUMENT_INACTIVE_SESSION",evidence)
+    session["quality_warning"] = None if session["active"] else "OUTSIDE_PROFILE_SESSION"
+    if session.get("rollover"):return _failure(p,"ROLLOVER_WINDOW",evidence)
     m5,m15,h1=(histories[tf] for tf in (Timeframe.M5,Timeframe.M15,Timeframe.H1))
     vol=atr(m5);last=m5[-1]
     if not isfinite(vol) or vol<=0:return _failure(p,"STRATEGY_ZERO_VOLATILITY",evidence)
