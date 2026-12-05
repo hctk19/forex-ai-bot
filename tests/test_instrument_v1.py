@@ -282,7 +282,7 @@ class AgentIntegration(unittest.TestCase):
             j.record_instrument_news(clear(),NOW)
             with closing(sqlite3.connect(path)) as db:
                 self.assertEqual(db.execute("SELECT count(*) FROM v3_agent_research_notes").fetchone()[0],7)
-                self.assertEqual(db.execute("SELECT count(*) FROM v3_exit_trials").fetchone()[0],3)
+                self.assertEqual(db.execute("SELECT count(*) FROM v3_exit_trials").fetchone()[0],5)
                 self.assertEqual(db.execute("SELECT count(*) FROM v3_instrument_news").fetchone()[0],1)
                 body=db.execute("SELECT body FROM v3_paper_notifications").fetchone()[0]
                 self.assertIn("instrument_v1_EURUSD",body)
