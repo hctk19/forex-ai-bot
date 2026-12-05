@@ -128,7 +128,7 @@ def record(db, review, now):
         failed_checks=failed,closed_validation_sample=len(outcomes),automatic_promotion=False)
     # A stable task survives repeated WAITs and links to an actual research lane.
     from .entry_policies import POLICIES
-    policy=next((p for key,p in [('candle_body','candle_confirmation'),('trigger_structure','early_trigger'),
+    policy=next((p for key,p in [('h1_efficiency','retest_efficiency_quality'),('candle_body','candle_confirmation'),('trigger_structure','early_trigger'),
                                   ('mtf_alignment','neutral_m15'),('stop_ceiling','structural_stop')]
                  if key in failed and p in POLICIES),None)
     db.execute("""CREATE TABLE IF NOT EXISTS v3_research_tasks(
