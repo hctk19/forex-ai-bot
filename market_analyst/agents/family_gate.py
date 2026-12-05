@@ -153,7 +153,8 @@ def finalize_snapshot(snapshot, *, now, journal, calendar_batch=None,
     LOG.info('V3_ENTRY_COST_MODEL | symbol=%s | model=%s | evidence=%s',
              candidate.symbol,cost_evidence['fill_model'],json.dumps(cost_evidence,allow_nan=False))
     outside_profile = proposal['evidence'].get('session', {}).get('active') is False
-    if instrument_mode and outside_profile and cost_evidence.get('fill_model') != 'OBSERVED_SPREAD':
+    if instrument_mode and outside_profile and not (cost_evidence.get('fill_model') == 'OBSERVED_SPREAD'
+            and cost_evidence.get('new_entry_allowed') is True and cost_evidence.get('applied') is True):
         return wait('OFF_PROFILE_REQUIRES_REALTIME_OPEN_QUOTE')
     if instrument_mode:
         from dataclasses import replace
