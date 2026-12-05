@@ -162,6 +162,7 @@ def finalize_snapshot(snapshot, *, now, journal, calendar_batch=None,
         previous = snapshot.get(Timeframe.M5).candles[-2]
         history = prior_closes(journal.path, candidate, now, cost_evidence['fill_model'])
         candidate, needs_confirmation = validated_lessons(candidate, history, bar, previous)
+        candidate.strategy_evidence['paper_learning_v1']['fill_model'] = cost_evidence['fill_model']
         if needs_confirmation:
             proposal = dict(proposal, evidence=candidate.strategy_evidence)
             return wait('PAPER_HISTORY_REQUIRES_BREAK_CLOSE')
