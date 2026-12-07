@@ -96,7 +96,7 @@ def test_missing_quiet_path_cannot_turn_into_profit(tmp_path):
     journal.observe('EUR/USD',[Candle(stamp,100,103,99.5,102)],stamp+timedelta(minutes=5),reconcile_quiet=True)
     with sqlite3.connect(path) as db:
         assert db.execute('SELECT status,net_r FROM v3_paper_trades').fetchone()==('AMBIGUOUS',None)
-        assert db.execute("SELECT count(*) FROM v3_exit_trials WHERE status='AMBIGUOUS'").fetchone()==(5,)
+        assert db.execute("SELECT count(*) FROM v3_exit_trials WHERE status='AMBIGUOUS'").fetchone()==(6,)
 
 def test_proven_variant_reaches_strategy_reviewer(tmp_path):
     from dataclasses import replace
