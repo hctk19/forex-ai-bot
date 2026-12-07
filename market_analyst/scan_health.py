@@ -112,6 +112,9 @@ def report(payload,now):
         if a and a['open_scans']:
             pct = 100 * (1 - a['missed']/a['open_scans'])
             lines.append(f"  Son 24s acik tarama={a['open_scans']} | kayip={a['missed']} | guncel=%{pct:.1f} | en uzun gozlenen kesinti={a['longest_observed_gap_seconds']//60} dk")
+            recovery = a.get('last_recovery_seconds')
+            if recovery is not None:
+                lines.append(f"  Doğrulanmış veri toparlanması: {recovery // 60} dk | örnek={a.get('recoveries',0)}")
         if failures:lines.append('  Veri engeli: '+'; '.join(failures))
         if row.get('integrity_error'):lines.append('  Butunluk: '+row['integrity_error'])
         if b:lines.append(f"  Broker={b.get('status')} | kontrol UTC={b.get('checked_at','dogrulanmadi')}")
