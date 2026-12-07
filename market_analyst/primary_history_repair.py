@@ -29,9 +29,15 @@ def repair_snapshot(provider, snapshot, now, attempts, group):
     updated = dict(snapshot.series)
     outcomes = {}
     repaired = []
-    for tf in SECONDS:
+    health_by_tf = {tf:series_health(updated.get(tf), snapshot.symbol, tf, now) for tf in SECONDS}
+    # Spend the existing network budget first on stale execution prices, then H1 gaps.
+    priority = (Timeframe.M5, Timeframe.H1, Timeframe.M15)
+    timeframes = sorted(SECONDS, key=lambda tf:(
+        0 if tf == Timeframe.M5 and not health_by_tf[tf].get('fresh')
+        else 1 if tf == Timeframe.H1 else 2, priority.index(tf)))
+    for tf in timeframes:
         original = updated.get(tf)
-        health = series_health(original, snapshot.symbol, tf, now)
+        health = health_by_tf[tf]
         if health['valid']:
             continue
         native = tuple(getattr(original, 'candles', ()))
