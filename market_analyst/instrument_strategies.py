@@ -63,6 +63,19 @@ def _decelerating(h1):
     recent=sum(changes[-3:])/3
     return before>0 and recent<=.8*before
 
+def _chase_retest_checks(bars, breakout_index, side, level, profile):
+    preceding = bars[:breakout_index]
+    breakout = bars[breakout_index]
+    last = bars[-1]
+    original_atr = atr(preceding) if len(preceding) >= 15 else 0
+    stretched = original_atr > 0 and (
+        abs(breakout.close-preceding[-1].close) > profile.maximum_extension_atr*original_atr
+        or breakout.high-breakout.low > profile.maximum_bar_atr*original_atr)
+    return dict(prior_no_chase=stretched and 1 <= len(bars)-1-breakout_index <= 6,
+                fresh_exact_retest=last.low <= level <= last.high
+                and all(side*(bar.close-level)>0 for bar in bars[breakout_index+1:]))
+
+
 def _pattern(name,p,histories,side,vol,now,entry_policy=None):
     from .models import Timeframe
     m5,m15,h1=(histories[tf] for tf in (Timeframe.M5,Timeframe.M15,Timeframe.H1))
@@ -141,7 +154,7 @@ def _pattern(name,p,histories,side,vol,now,entry_policy=None):
         # arbitrary exactly-three-bar choreography, or accept a failed hold.
         # A closed retest bar can also confirm beyond the preceding bar's extreme.
         # A closed opening-range retest may itself confirm the break.
-        same_bar_retest = name == "break_retest" or entry_policy is None
+        same_bar_retest = name == "break_retest" or entry_policy in (None, "chase_retest")
         latest_break = len(m5) - (2 if same_bar_retest else 3)
         for break_index in range(latest_break,max(p.breakout_lookback,len(m5)-p.pullback_lookback-3)-1,-1):
             old=m5[break_index-p.breakout_lookback:break_index]
@@ -157,7 +170,7 @@ def _pattern(name,p,histories,side,vol,now,entry_policy=None):
                 touched=(level-.6*vol<=b.low<=level+.2*vol if side==1 else
                          level-.2*vol<=b.high<=level+.6*vol)
                 held=all(side*(x.close-level)>0 for x in m5[i:-1])
-                if name == "opening_range" and i == len(m5)-1 and retests:
+                if name == "opening_range" and i == len(m5)-1 and retests and entry_policy != "chase_retest":
                     continue
                 if name == "opening_range" and i == len(m5)-1:
                     # Require the final bar to open on the broken side and
@@ -168,6 +181,9 @@ def _pattern(name,p,histories,side,vol,now,entry_policy=None):
             pattern_checks=dict(breakout_close=breakout,retest=bool(retests),
                 hold_level=held,
                 trigger_structure=side*(last.close-(previous.high if side==1 else previous.low))>0)
+            if entry_policy == "chase_retest":
+                pattern_checks.update(_chase_retest_checks(m5, break_index, side, level, p))
+                pattern_checks["fresh_exact_retest"] &= bool(retests) and retests[-1] == len(m5)-1
             candidates.append((sum(not v for v in pattern_checks.values()),pattern_checks,level,
                                break_index,retests[-1] if retests else None))
         if not candidates:
@@ -181,7 +197,7 @@ def _pattern(name,p,histories,side,vol,now,entry_policy=None):
             breakout_age_bars=len(m5)-1-bi)
         if opening:
             info["opening_range"]=opening
-            if ri == len(m5)-1:
+            if ri == len(m5)-1 and entry_policy is None:
                 info["entry_variant"]="OPENING_RETEST_CLOSE"
     else:
         zone=_zone(histories,side,last.close,vol)
@@ -229,6 +245,7 @@ def propose(snapshot,*,now,entry_policy=None):
     if entry_policy is None:
         bar = histories[Timeframe.M5][-1]
         evidence["watch_bar"] = (bar.timestamp.isoformat(), bar.close)
+        evidence["watch_range"] = (bar.low, bar.high)
         evidence["watch_provider"] = getattr(snapshot.series[Timeframe.M5], "provider", None)
     if weekly_pause(now):return _failure(p,"STRATEGY_MARKET_WEEKEND",evidence)
     session=session_evidence(p,now)
@@ -249,6 +266,8 @@ def propose(snapshot,*,now,entry_policy=None):
     if not all(base_checks.values()):return _failure(p,"STRATEGY_EXPANSION_OR_CHASE",evidence)
     attempts=[]
     for model in p.playbooks:
+        if entry_policy == "chase_retest" and model not in ("break_retest","opening_range"):
+            continue
         for side in (1,-1):
             pattern=_pattern(model,p,histories,side,vol,now,**(dict(entry_policy=entry_policy) if entry_policy is not None else {}))
             passed=all(pattern["checks"].values())

@@ -16,6 +16,8 @@ class EntryPolicy:
 POLICIES = {
     "pullback_followthrough": EntryPolicy(),
     "baseline": EntryPolicy(),
+    "chase_retest": EntryPolicy(),
+    "pullback_ema_reclaim_body": EntryPolicy(),
     "retest_efficiency_quality": EntryPolicy(),
     "candle_confirmation": EntryPolicy(candle_confirmation=True),
     "early_trigger": EntryPolicy(early_trigger=True),
@@ -23,12 +25,14 @@ POLICIES = {
     "structural_stop": EntryPolicy(structural_stop=True),
     "combined": EntryPolicy(True, True, True, True),
 }
-LABELS = dict(retest_efficiency_quality='Teyitli geri testte H1 verimliligi kalite notu',pullback_followthrough="Geri cekilmede iki kapanis teyidi",baseline="Mevcut kurallar",candle_confirmation="Fitil / mum teyidi",
+LABELS = dict(chase_retest='Uzatma sonrasi bolge geri testi',pullback_ema_reclaim_body='Kucuk mumda EMA geri alimi',retest_efficiency_quality='Teyitli geri testte H1 verimliligi kalite notu',pullback_followthrough="Geri cekilmede iki kapanis teyidi",baseline="Mevcut kurallar",candle_confirmation="Fitil / mum teyidi",
               early_trigger="Erken tetikleyici",neutral_m15="Notr M15 toparlanmasi",
               structural_stop="Yapiya gore stop",combined="Dort degisiklik birlikte")
 
 def experiment_evidence(policy):
     config = dict(asdict(POLICIES[policy]),parameters=dict(PARAMETERS))
+    if policy in ("chase_retest", "pullback_ema_reclaim_body"):
+        config["isolated_hypothesis_version"] = 1
     if policy == "retest_efficiency_quality":
         config["retest_efficiency_quality_version"] = 1
     if policy == "pullback_followthrough":
@@ -116,6 +120,12 @@ def apply_pattern(pattern, name, profile, histories, side, vol, policy):
         pattern["quality_warnings"]=["LOW_H1_EFFICIENCY"]
         del checks["h1_efficiency"]
         proof["changes"]["h1_efficiency"]="QUALITY_ONLY_AFTER_CONFIRMED_RETEST"
+    if (policy == "pullback_ema_reclaim_body" and name == "trend_pullback"
+            and [k for k,v in checks.items() if not v] == ["candle_body"]):
+        level = pattern["pullback_ema"]
+        if last.low <= level <= last.high and close_position(last) >= .75:
+            checks["candle_body"] = True
+            proof["changes"]["candle_body"] = "EMA_RECLAIM_CLOSE_IN_DIRECTIONAL_QUARTILE"
     pattern["entry_policy_evidence"]=proof
     return pattern
 

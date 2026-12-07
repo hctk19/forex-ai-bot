@@ -181,6 +181,21 @@ def report(db, *, limit=8):
     from .candidate_watch import summary
     lines.extend(summary(db))
     if not rows:return lines+['Toplanti kaydi henuz yok.']
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='v3_learning_decisions'").fetchone():
+        lines.append("ÖĞRENME ÖRNEKLEMİ | sembol / yön / strateji / fiyatlama")
+        sample_rows=db.execute("""SELECT symbol,side,strategy,fill_model,lesson FROM v3_learning_decisions d
+            WHERE rowid=(SELECT max(rowid) FROM v3_learning_decisions
+                         WHERE symbol=d.symbol AND side=d.side AND strategy=d.strategy AND fill_model=d.fill_model)
+            ORDER BY bar DESC LIMIT 8""")
+        for symbol,side,strategy,fill,raw in sample_rows:
+            lesson=json.loads(raw)
+            cohorts=lesson.get('cohorts',{})
+            counts=cohorts.get('counts',{})
+            steps='/'.join(str(counts.get(k,'-')) for k in ('symbol','side','strategy','fill','revision'))
+            lines.append(f"{symbol} {side} {strategy} {fill} | kalan {steps} | "
+                         f"örnek {lesson.get('sample',0)}/{lesson.get('minimum_sample',40)} | "
+                         f"eksik {lesson.get('missing','-')} | aile emsali (yalnız araştırma) "
+                         f"{len(cohorts.get('family_research_only_ids',[]))} | karar={lesson.get('action','-')}")
     for symbol,strategy,at,raw in rows:
         p=json.loads(raw);task=p['task']
         lines.append(f"{symbol} | {at} | {strategy}")

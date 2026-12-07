@@ -15,7 +15,7 @@ class CoverageTests(unittest.TestCase):
             path = Path(tmp)/"availability.db"
             for i, sample in enumerate(("CLOSED","MISSED","MISSED","UNKNOWN","READY")):
                 result = record(path,[("XAU/USD",sample)],now+timedelta(minutes=5*i))
-            self.assertEqual(result["XAU/USD"],dict(open_scans=3,missed=2,unknown=1,longest_observed_gap_seconds=300))
+            self.assertEqual(result["XAU/USD"],dict(open_scans=3,missed=2,unknown=1,broker_closed=1,recoveries=0,last_recovery_seconds=None,longest_observed_gap_seconds=300))
             self.assertEqual(record(path,[("XAU/USD","READY")],now+timedelta(days=2))["XAU/USD"]["open_scans"],1)
 
     def test_only_recent_open_gaps_use_startup_budget(self):
