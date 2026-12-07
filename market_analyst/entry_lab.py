@@ -229,6 +229,8 @@ def read_report(parent_path,*,now=None):
                 for group in ("forex","metals","energy","indices"):
                     rows=[r for r in trades if group_for(r[0])==group]
                     stats["groups"][group]=dict(opened=len(rows),
+                        additional_results=summarize([r for tid,symbol,s,r,_,_ in raw_trades
+                                                      if tid in added_ids and s=="CLOSED" and group_for(symbol)==group]),
                         **summarize([r for _,s,r,_,_ in rows if s=="CLOSED"]))
             result["lanes"][policy]=stats
     return dict(result,available=True)
@@ -246,7 +248,7 @@ def report_lines(parent_path,*,now=None):
         lines.append(f"  Baseline ortak={stats['shared_with_baseline']} ek={stats['additional_vs_baseline']} "
                      f"kacirilan={stats['missed_baseline']} eslesmeyen={stats['unmatched_baseline']} hata={stats['errors']}")
         extra=stats.get("additional_results",{})
-        lines.append(f"  Ek islemlerin sonucu: kapanan={extra.get('closed',0)} toplam={extra.get('total_r',0):.2f}R | "
+        lines.append(f"  Ek islemlerin sonucu: kapanan={extra.get('closed',0)} toplam={extra.get('total_r',0):.2f}R | ortalama={extra.get('mean_r')} | "
                      f"kolun tum kapanislari={stats.get('lifetime_closed',0)} | tum aktif={stats.get('active_all',0)}")
         lines.append("  Engeller: "+", ".join(f"{k}:{v}" for k,v in stats["blockers"].items()))
         lines.append("  Gruplar: "+", ".join(f"{g}={v['opened']} acilis/{v['total_r']:.2f}R"
