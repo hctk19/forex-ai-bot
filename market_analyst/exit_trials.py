@@ -6,6 +6,9 @@ from .paper_statistics import summarize
 
 POLICIES=('baseline','partial_1r','breakeven_1r')
 
+STALL_POLICY = 'stall_30m_tighten'
+STALL_BARS = 6
+STALL_MFE_R = .25
 LOCK_POLICY = 'lock_half_r_after_1_5r'
 
 
@@ -19,8 +22,11 @@ def initialize(db):
         net_r REAL,last_bar TEXT,closed_at TEXT,exit_reason TEXT,
         PRIMARY KEY(trade_id,policy))""")
 
-    if 'entry_atr' not in {r[1] for r in db.execute('PRAGMA table_info(v3_exit_trials)')}:
-        db.execute('ALTER TABLE v3_exit_trials ADD COLUMN entry_atr REAL')
+    columns = {r[1] for r in db.execute('PRAGMA table_info(v3_exit_trials)')}
+    for name, definition in (('entry_atr','REAL'), ('stall_bars','INTEGER DEFAULT 0'),
+                             ('stall_peak_r','REAL DEFAULT 0')):
+        if name not in columns:
+            db.execute(f'ALTER TABLE v3_exit_trials ADD COLUMN {name} {definition}')
 
 
 def admit(db,trade_id,candidate,review,now):
@@ -34,7 +40,7 @@ def admit(db,trade_id,candidate,review,now):
     quote=review.get('entry_audit',{}).get('cost_evidence',{})
     half=quote.get('spread',0)/2 if quote.get('applied') else 0
     side=1 if candidate.side=='BUY' else -1
-    for policy in (*POLICIES, LOCK_POLICY, 'atr_trail'):
+    for policy in (*POLICIES, LOCK_POLICY, 'atr_trail', STALL_POLICY):
         if policy=='atr_trail' and not (candidate.atr and isfinite(candidate.atr) and candidate.atr>0):
             continue
         tp1,tp2=candidate.target,candidate.target2
@@ -81,7 +87,7 @@ def observe(db,symbol,candles,now,bar_seconds):
                 fill=min(stop,opening) if side==1 else max(stop,opening)
                 remaining=.5 if row['partial'] else 1.
                 net=row['realized_r']+remaining*(side*(fill-row['entry'])-row['friction'])/row['risk']
-                status='CLOSED';reason='SL_AFTER_PARTIAL' if row['partial'] else 'PROTECTED_STOP' if row['protected'] else 'SL'
+                status='CLOSED';reason='STALL_TIGHTENED_STOP' if row['policy']==STALL_POLICY and row['protected'] else 'SL_AFTER_PARTIAL' if row['partial'] else 'PROTECTED_STOP' if row['protected'] else 'SL'
             elif target_hit:
                 if not row['partial'] and row['tp2'] is not None:
                     second=high>=row['tp2'] if side==1 else low<=row['tp2']
@@ -98,6 +104,24 @@ def observe(db,symbol,candles,now,bar_seconds):
                 row['protected']=1
                 level=row['entry']+side*(row['friction']+(.5*row['risk'] if row['policy']==LOCK_POLICY else 0))
                 row['stop']=max(stop,level) if side==1 else min(stop,level)
+            if row['policy']==STALL_POLICY and row['stall_bars'] < STALL_BARS:
+                step = timedelta(seconds=bar_seconds)
+                prior = datetime.fromisoformat(row['last_bar']) if row['last_bar'] else None
+                if (prior and bar.timestamp-prior != step) or (not prior and bar.timestamp-opened >= step):
+                    status, reason, net = 'AMBIGUOUS', 'STALL_WINDOW_HISTORY_INCOMPLETE', None
+                elif status=='OPEN':
+                    favorable = high if side == 1 else low
+                    row['stall_peak_r']=max(row['stall_peak_r'],
+                                            (side*(favorable-row['entry'])-row['friction'])/row['risk'])
+                    row['stall_bars']+=1
+                    close=bar.close+offset
+                    tightened=row['entry']+side*(row['friction']-.5*row['risk'])
+                    if (row['stall_bars']==STALL_BARS and not row['partial']
+                            and row['stall_peak_r']<STALL_MFE_R
+                            and side*(close-row['entry'])-row['friction']<=-.25*row['risk']
+                            and side*(close-tightened)>0 and side*(tightened-stop)>0):
+                        row['protected']=1
+                        row['stop']=tightened
             if status=='OPEN' and row['policy']=='atr_trail':
                 close=bar.close+offset
                 # Advance only on a completed bar, effective on subsequent bars.
@@ -107,9 +131,9 @@ def observe(db,symbol,candles,now,bar_seconds):
             row['last_bar']=bar.timestamp.isoformat()
             closed=(bar.timestamp+timedelta(seconds=bar_seconds)).isoformat() if status!='OPEN' else None
             db.execute("""UPDATE v3_exit_trials SET stop=?,partial=?,realized_r=?,protected=?,
-                status=?,net_r=?,last_bar=?,closed_at=?,exit_reason=? WHERE trade_id=? AND policy=?""",
+                status=?,net_r=?,last_bar=?,closed_at=?,exit_reason=?,stall_bars=?,stall_peak_r=? WHERE trade_id=? AND policy=?""",
                 (row['stop'],row['partial'],row['realized_r'],row['protected'],status,net,
-                 row['last_bar'],closed,reason,row['trade_id'],row['policy']))
+                 row['last_bar'],closed,reason,row['stall_bars'],row['stall_peak_r'],row['trade_id'],row['policy']))
             if status!='OPEN':
                 break
 
@@ -143,15 +167,45 @@ def report(db):
     atr_pairs=[(a['atr_trail'][1],a['baseline'][1]) for a in trades.values()
                if all(p in a and a[p][0]=='CLOSED' and a[p][1] is not None for p in ('atr_trail','baseline'))]
     atr_comparison={p:summarize([pair[i] for pair in atr_pairs]) for i,p in enumerate(('atr_trail','baseline'))}
-    return dict(atr_comparison=atr_comparison,profit_lock=lock_result,mode='MATCHED_EXIT_TRIALS_V1',matched_closed=len(matched),registered=len(trades),
+    stall_pairs=[(arms[STALL_POLICY][1],arms['baseline'][1]) for arms in trades.values()
+                 if all(p in arms and arms[p][0]=='CLOSED' and arms[p][1] is not None
+                        for p in (STALL_POLICY,'baseline'))]
+    stall_comparison={p:summarize([pair[i] for pair in stall_pairs])
+                      for i,p in enumerate((STALL_POLICY,'baseline'))}
+    stall_comparison['matched']=len(stall_pairs)
+    stall_comparison['mean_delta_r']=(sum(a-b for a,b in stall_pairs)/len(stall_pairs)
+                                      if stall_pairs else None)
+    return dict(loss_paths=loss_paths(db),stall_comparison=stall_comparison,atr_comparison=atr_comparison,profit_lock=lock_result,mode='MATCHED_EXIT_TRIALS_V1',matched_closed=len(matched),registered=len(trades),
                 unmatched=len(trades)-len(matched),arms=arms,automatic_promotion=False,
                 minimum_validation_sample=40,profitability_verified=False,
                 limitation='Same entry cohort only; unknown intrabar order and unmatched outcomes are excluded. Exit spread/slippage remain assumptions.')
+
+def loss_paths(db):
+    """Classify actual losses by recorded pre-exit favorable excursion."""
+    from collections import defaultdict
+    totals=defaultdict(list)
+    try:
+        rows=db.execute("""SELECT net_r,mfe_r,excursion_bars FROM v3_paper_trades
+                           WHERE status='CLOSED' AND net_r<-.01""")
+        for result,mfe,n in rows:
+            key=('UNKNOWN_PATH' if not n or mfe is None else
+                 'GAVE_BACK_1R' if mfe>=1 else 'STALLED_BELOW_025R' if mfe<STALL_MFE_R
+                 else 'BETWEEN_025R_AND_1R')
+            totals[key].append(result)
+    except __import__('sqlite3').OperationalError:
+        pass
+    return {key:dict(count=len(values),total_r=sum(values)) for key,values in totals.items()}
+
 
 def report_lines(db):
     r=report(db)
     lines=[f"AYNI GIRIS / FARKLI CIKIS | kayit={r['registered']} eslesmis_kapanis={r['matched_closed']} tamamlanmamis_veya_belirsiz={r['unmatched']}"]
     lines.append('1.5R sonrasi 0.5R koruma / baz ile eslesmis sonuc: '+str(r['profit_lock']))
+    lines.append('Zarar yolu | gözlenen sınıflar: '+str(r['loss_paths']))
+    stall=r['stall_comparison']
+    lines.append(f"İlerlemediği için stop sıkılaştırma | eşleşen={stall['matched']} | "
+                 f"ana={stall['baseline']['total_r']:.2f}R | deney={stall[STALL_POLICY]['total_r']:.2f}R | "
+                 f"işlem başına fark={stall['mean_delta_r']}")
     lines.append('ATR takip / ayni girisler: '+str(r['atr_comparison']))
     for p,s in r['arms'].items():
         lines.append(f"{p}: kar={s['wins']} zarar={s['losses']} basa_bas={s['breakeven']} R={s['total_r']:.3f} | acik={s['open']} belirsiz={s['ambiguous']} | eslesmis_delta_R={s.get('paired_mean_delta_r')}")
