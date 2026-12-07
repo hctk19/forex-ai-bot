@@ -94,7 +94,7 @@ def test_gate_applies_observed_quote_and_saves_exact_audit(monkeypatch,tmp_path)
         stored=json.loads(review_json)
         assert entry==100.81
         assert stored['entry_audit']['cost_evidence']['spread_observed']
-        assert db.execute('SELECT count(*) FROM v3_exit_trials').fetchone()[0]==5
+        assert db.execute('SELECT count(*) FROM v3_exit_trials').fetchone()[0]==6
         assert db.execute('SELECT count(*) FROM v3_paper_notifications').fetchone()[0]==1
     before=path.read_bytes()
     assert 'gecikme=UNKNOWN' in status_text(path,'/maliyetler',now=NOW)
