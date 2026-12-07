@@ -22,6 +22,9 @@ def observe(db, review, evidence, now):
         symbol TEXT, profile TEXT, model TEXT, side TEXT, bar TEXT, missing TEXT,
         price REAL, atr REAL, last_seen TEXT, path TEXT, confirmed TEXT,
         PRIMARY KEY(symbol,profile,model,side,bar))""")
+    db.execute("CREATE INDEX IF NOT EXISTS v3_candidate_checks_bar ON v3_candidate_checks(bar)")
+    db.execute("""CREATE INDEX IF NOT EXISTS v3_candidate_checks_pending
+        ON v3_candidate_checks(symbol,profile,bar) WHERE path IS NULL""")
     rows = db.execute("""SELECT model,side,bar,price,atr,last_seen FROM v3_candidate_checks
         WHERE symbol=? AND profile=? AND bar<? AND path IS NULL""",(symbol,profile,stamp)).fetchall()
     observed_range = evidence.get("watch_range")
