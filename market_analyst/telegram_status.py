@@ -13,7 +13,7 @@ from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 LOG=logging.getLogger(__name__)
-COMMANDS={'/saglayicilar','/girisdeneyleri','/ajantoplanti','/arastirma','/saglik','/profiller','/haberler','/ajannotlari','/nedenyok','/durum','/pozisyonlar','/veri','/ajanlar','/piyasalar','/adaylar','/kayiplar','/deneyler','/hareketler','/basari','/stratejiler','/maliyetler','/cikislar'}
+COMMANDS={'/v4','/saglayicilar','/girisdeneyleri','/ajantoplanti','/arastirma','/saglik','/profiller','/haberler','/ajannotlari','/nedenyok','/durum','/pozisyonlar','/veri','/ajanlar','/piyasalar','/adaylar','/kayiplar','/deneyler','/hareketler','/basari','/stratejiler','/maliyetler','/cikislar'}
 
 def authorized_command(update, chat_id, now):
     message=update.get('message') or {}
@@ -53,7 +53,10 @@ def status_text(path, command, *, now=None):
                     freshness+=' | DIKKAT: GUNCELLIGI DOGRULANMADI'
                 payload=stored_json_loads(scan['payload'])
             lines=[header,freshness]
-            if command in {'/ajantoplanti','/arastirma'}:
+            if command=='/v4':
+                from .v4_validation import report, report_lines
+                lines.extend(report_lines(report(db,path,now)))
+            elif command in {'/ajantoplanti','/arastirma'}:
                 from .agent_research import report
                 lines.extend(report(db,limit=8))
             elif command=='/saglik':

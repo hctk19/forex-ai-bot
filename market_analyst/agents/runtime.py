@@ -463,6 +463,12 @@ class PaperJournal:
             from ..family_diagnostics import summary as family_summary
             log.info('V3_FAMILY_FUNNEL | %s',json.dumps(family_summary(db,datetime.now(UTC)),allow_nan=False))
             log.info('V3_MATCHED_EXIT_TRIALS | %s',json.dumps(trials,allow_nan=False))
+            from ..v4_validation import report as v4_report
+            try:
+                evidence=v4_report(db,self.path,datetime.now(UTC))
+                log.info('V4_PAPER_VALIDATION | %s',json.dumps(evidence,allow_nan=False))
+            except sqlite3.OperationalError as exc:
+                log.warning('V4_REPORT_UNAVAILABLE | reason=%s',type(exc).__name__)
             log.info('V3_OUTCOME_COUNTS | %s',json.dumps(stats,allow_nan=False))
             rows=db.execute("SELECT * FROM v3_paper_trades WHERE status='CLOSED' AND net_r<0 ORDER BY id DESC LIMIT 6").fetchall()
             signature=tuple((r['id'],r['net_r']) for r in rows)

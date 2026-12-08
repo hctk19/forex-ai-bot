@@ -105,10 +105,13 @@ class EntryLab:
                                (json.dumps(outcome, allow_nan=False), tid))
                     LOG.info("V3_RETEST_PAIR | symbol=%s | baseline_id=%s | %s", symbol, tid, outcome)
         if not pending:return
+        from .v4_validation import initialize as initialize_v4, record_additional
         proposals={p:propose(snapshot,now=now,entry_policy=p) for p in pending}
         # One immutable cached quote for all lanes; never spend extra REST budget.
         observed=(capture_quote(provider,snapshot,now,allow_http=False)
                   if provider is not None and any(p["accepted"] for p in proposals.values()) else None)
+        with closing(sqlite3.connect(self.path)) as db,db:
+            initialize_v4(db,now)
         for policy in pending:
             journal=self.journals[policy]
             journal.last_trade_id=None
@@ -137,6 +140,8 @@ class EntryLab:
                                   opened_at=trade[3], signal_at=candle_at, spread=observed["spread"])
                     db.execute("INSERT OR IGNORE INTO retest_pairs(trade_id,symbol,provider,inputs) VALUES(?,?,?,?)",
                                (journal.last_trade_id,symbol,series_provider,json.dumps(inputs,allow_nan=False)))
+                if policy=="baseline" or result.get("paper_opened"):
+                    record_additional(db,symbol,candle_at,now)
                 db.execute("DELETE FROM entry_observations WHERE at<?",
                            ((now-timedelta(days=5)).isoformat(),))
             self.new_observations[policy]+=1

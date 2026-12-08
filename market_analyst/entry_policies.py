@@ -16,6 +16,7 @@ class EntryPolicy:
 POLICIES = {
     "pullback_followthrough": EntryPolicy(),
     "baseline": EntryPolicy(),
+    "v4_pullback_context": EntryPolicy(),
     "chase_retest": EntryPolicy(),
     "pullback_ema_reclaim_body": EntryPolicy(),
     "retest_efficiency_quality": EntryPolicy(),
@@ -25,7 +26,7 @@ POLICIES = {
     "structural_stop": EntryPolicy(structural_stop=True),
     "combined": EntryPolicy(True, True, True, True),
 }
-LABELS = dict(chase_retest='Uzatma sonrasi bolge geri testi',pullback_ema_reclaim_body='Kucuk mumda EMA geri alimi',retest_efficiency_quality='Teyitli geri testte H1 verimliligi kalite notu',pullback_followthrough="Geri cekilmede iki kapanis teyidi",baseline="Mevcut kurallar",candle_confirmation="Fitil / mum teyidi",
+LABELS = dict(v4_pullback_context="V4 geri cekilme: H1 verimliligi yerine iki yonlu kapanis",chase_retest='Uzatma sonrasi bolge geri testi',pullback_ema_reclaim_body='Kucuk mumda EMA geri alimi',retest_efficiency_quality='Teyitli geri testte H1 verimliligi kalite notu',pullback_followthrough="Geri cekilmede iki kapanis teyidi",baseline="Mevcut kurallar",candle_confirmation="Fitil / mum teyidi",
               early_trigger="Erken tetikleyici",neutral_m15="Notr M15 toparlanmasi",
               structural_stop="Yapiya gore stop",combined="Dort degisiklik birlikte")
 
@@ -33,6 +34,8 @@ def experiment_evidence(policy):
     config = dict(asdict(POLICIES[policy]),parameters=dict(PARAMETERS))
     if policy in ("chase_retest", "pullback_ema_reclaim_body"):
         config["isolated_hypothesis_version"] = 1
+    if policy == "v4_pullback_context":
+        config["v4_pullback_context_revision"] = 1
     if policy == "retest_efficiency_quality":
         config["retest_efficiency_quality_version"] = 1
     if policy == "pullback_followthrough":
@@ -126,6 +129,16 @@ def apply_pattern(pattern, name, profile, histories, side, vol, policy):
         if last.low <= level <= last.high and close_position(last) >= .75:
             checks["candle_body"] = True
             proof["changes"]["candle_body"] = "EMA_RECLAIM_CLOSE_IN_DIRECTIONAL_QUARTILE"
+    if (policy == "v4_pullback_context" and name == "trend_pullback"
+            and [k for k,v in checks.items() if not v] == ["h1_efficiency"]):
+        # H1 direction and M15 alignment still have to pass. Replace only the
+        # efficiency test, and only when the closed bars show renewed impulse.
+        if (trend(h1)==trend(m15)==side and
+                all(side*(b.close-b.open)>0 and close_position(b)>=.65 for b in (previous,last))
+                and side*(last.close-previous.close)>.10*vol):
+            del checks["h1_efficiency"]
+            pattern["quality_warnings"]=["LOW_H1_EFFICIENCY"]
+            proof["changes"]["h1_efficiency"]="TWO_DIRECTIONAL_CLOSES_WITH_ALIGNED_H1_M15"
     pattern["entry_policy_evidence"]=proof
     return pattern
 
