@@ -202,7 +202,7 @@ def test_missing_native_m5_member_does_not_synthesize_m15(tmp_path):
     old=snapshot('BRENT',broken=Timeframe.M15)
     m5=old.series[Timeframe.M5]
     # The missing quarter starts at 14:45. Remove one of its three M5 members.
-    incomplete=tuple(b for b in m5.candles if b.timestamp != NOW.replace(hour=14,minute=50))
+    incomplete=tuple(b for b in m5.candles if b.timestamp != NOW.replace(hour=14,minute=45))
     old=replace(old,series={**old.series,Timeframe.M5:replace(m5,candles=incomplete)})
     fixed,result=repair_reference_snapshot(get_asset_profile('BRENT'),router,old,NOW,
                                            {'primary_network:energy':2})
