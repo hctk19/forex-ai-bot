@@ -103,7 +103,7 @@ def _entry_rows(ledger, path, policy, now):
 
 def report(db, path, now):
     from .entry_lab import ledger_path, lane_path
-    from .entry_policies import POLICIES
+    from .entry_policies import POLICIES, STRUCTURE_POLICY
     from .exit_trials import LOCK_POLICY, STALL_POLICY, loss_paths
     from .family_diagnostics import summary
     main=db.execute("""SELECT status,COUNT(*) FROM v3_paper_trades
@@ -136,6 +136,16 @@ def report(db, path, now):
             outcomes['mean_r']=summarize([row[2] for _,row in extras if row[4]=='CLOSED'])['mean_r']
             counts=Counter(group_for(symbol) for symbol,_ in extras)
             outcomes['groups']=dict(counts)
+            if policy==STRUCTURE_POLICY:
+                outcomes['status']='BY_FAMILY'
+                outcomes['by_family']={}
+                for group in ('forex','metals','energy','indices'):
+                    family=[row for symbol,row in extras if group_for(symbol)==group]
+                    measured=windows(family)
+                    outcomes['by_family'][group]=dict(
+                        added=len(family),status=measured['status'],
+                        closed=[measured[k]['closed'] for k in ('first','forward')],
+                        total_r=[measured[k]['total_r'] for k in ('first','forward')])
             result['entry'][policy]=outcomes
     result['main_since_start']=summarize([r[0] for r in db.execute("""SELECT net_r FROM v3_paper_trades
         WHERE opened_at>=? AND status='CLOSED' AND closed_at<=? ORDER BY closed_at,id""",
@@ -172,6 +182,11 @@ def report_lines(result):
     for title,section in [('EK GİRİŞLER','entry'),('AYNI GİRİŞTE ÇIKIŞLAR','exit')]:
         lines.append(title)
         for name,s in result[section].items():
+            if 'by_family' in s:
+                for family,m in s['by_family'].items():
+                    lines.append(f"{family} yapı deneyi: {m['status']} | ek {m['added']} | "
+                                 f"kapanış {m['closed'][0]}/{m['closed'][1]} | R {m['total_r']}")
+                continue
             a,b=s['first'],s['forward']
             label={'COLLECTING':'örnek bekliyor','REVIEW_ELIGIBLE':'incelemeye hazır',
                    'NOT_VALIDATED':'tekrar doğrulanmadı'}[s['status']]
