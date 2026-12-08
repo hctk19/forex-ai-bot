@@ -4,6 +4,7 @@ from hashlib import sha256
 import json
 
 VERSION = "entrylab_v1"
+STRUCTURE_POLICY = "v4_family_structure"
 PARAMETERS = dict(rejection_wick_fraction=.35,close_position_min=.65,zone_atr_tolerance=.2)
 
 @dataclass(frozen=True)
@@ -16,6 +17,7 @@ class EntryPolicy:
 POLICIES = {
     "pullback_followthrough": EntryPolicy(),
     "baseline": EntryPolicy(),
+    STRUCTURE_POLICY: EntryPolicy(structural_stop=True),
     "v4_pullback_context": EntryPolicy(),
     "chase_retest": EntryPolicy(),
     "pullback_ema_reclaim_body": EntryPolicy(),
@@ -26,7 +28,7 @@ POLICIES = {
     "structural_stop": EntryPolicy(structural_stop=True),
     "combined": EntryPolicy(True, True, True, True),
 }
-LABELS = dict(v4_pullback_context="V4 geri cekilme: H1 verimliligi yerine iki yonlu kapanis",chase_retest='Uzatma sonrasi bolge geri testi',pullback_ema_reclaim_body='Kucuk mumda EMA geri alimi',retest_efficiency_quality='Teyitli geri testte H1 verimliligi kalite notu',pullback_followthrough="Geri cekilmede iki kapanis teyidi",baseline="Mevcut kurallar",candle_confirmation="Fitil / mum teyidi",
+LABELS = dict(v4_family_structure="Dort aile, dort fiyat yapisi",v4_pullback_context="V4 geri cekilme: H1 verimliligi yerine iki yonlu kapanis",chase_retest='Uzatma sonrasi bolge geri testi',pullback_ema_reclaim_body='Kucuk mumda EMA geri alimi',retest_efficiency_quality='Teyitli geri testte H1 verimliligi kalite notu',pullback_followthrough="Geri cekilmede iki kapanis teyidi",baseline="Mevcut kurallar",candle_confirmation="Fitil / mum teyidi",
               early_trigger="Erken tetikleyici",neutral_m15="Notr M15 toparlanmasi",
               structural_stop="Yapiya gore stop",combined="Dort degisiklik birlikte")
 
@@ -34,6 +36,10 @@ def experiment_evidence(policy):
     config = dict(asdict(POLICIES[policy]),parameters=dict(PARAMETERS))
     if policy in ("chase_retest", "pullback_ema_reclaim_body"):
         config["isolated_hypothesis_version"] = 1
+    if policy == STRUCTURE_POLICY:
+        from .structure_entry import PARAMETERS as structure_parameters
+        config["family_structure_revision"] = 1
+        config["family_parameters"] = structure_parameters
     if policy == "v4_pullback_context":
         config["v4_pullback_context_revision"] = 1
     if policy == "retest_efficiency_quality":
