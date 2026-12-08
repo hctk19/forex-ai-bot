@@ -167,7 +167,7 @@ def report_lines(result):
     main=result['main_since_start']
     lines.append(f"Başlangıç UTC {result['started_at']} | ana PAPER {main['closed']} kapanış / {main['total_r']:.2f}R")
     if result['loss_paths']:
-        lines.append('Tüm geçmişte zarar türleri: '+', '.join(f\"{k}={v['count']}\" for k,v in result['loss_paths'].items()))
+        lines.append('Tüm geçmişte zarar türleri: '+', '.join(f"{k}={v['count']}" for k,v in result['loss_paths'].items()))
     lines.append(f"İlk dönem ve sonraki bağımsız dönem: {WINDOW_SIZE} kesin kapanış/dönem. Otomatik terfi yok.")
     for title,section in [('EK GİRİŞLER','entry'),('AYNI GİRİŞTE ÇIKIŞLAR','exit')]:
         lines.append(title)
