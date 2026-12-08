@@ -264,12 +264,18 @@ def propose(snapshot,*,now,entry_policy=None):
         body_ratio=abs(last.close-last.open)/(last.high-last.low or 1),
         extension_atr=extension)
     if not all(base_checks.values()):return _failure(p,"STRATEGY_EXPANSION_OR_CHASE",evidence)
+    from .entry_policies import STRUCTURE_POLICY
+    from .structure_entry import PLAYBOOKS, pattern as structure_pattern
     attempts=[]
-    for model in p.playbooks:
+    models=(PLAYBOOKS[p.group],) if entry_policy==STRUCTURE_POLICY else p.playbooks
+    for model in models:
         if entry_policy == "chase_retest" and model not in ("break_retest","opening_range"):
             continue
         for side in (1,-1):
-            pattern=_pattern(model,p,histories,side,vol,now,**(dict(entry_policy=entry_policy) if entry_policy is not None else {}))
+            if entry_policy==STRUCTURE_POLICY:
+                pattern=structure_pattern(p,histories,side,vol,now)
+            else:
+                pattern=_pattern(model,p,histories,side,vol,now,**(dict(entry_policy=entry_policy) if entry_policy is not None else {}))
             passed=all(pattern["checks"].values())
             failed=[k for k,v in pattern["checks"].items() if not v]
             attempts.append(dict(model=model,side=pattern["side"],passed=passed,
