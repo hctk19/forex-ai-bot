@@ -32,11 +32,11 @@ def repair(router,symbol,timeframe,native,limit,*,now=None):
     ig=router.ig;store=getattr(ig,'candle_store',None)
     if not isinstance(store,CommodityCandleStore) or not getattr(ig,'configured',False):return native,False
     def read_source():
-        m5=tuple(store.completed_candles(symbol,Timeframe.M5,limit*12+12,sources=IG_CANONICAL_SOURCES))
-        if timeframe!=Timeframe.H1:return m5
-        hourly=tuple(store.completed_candles(symbol,Timeframe.H1,limit,sources=IG_CANONICAL_SOURCES))
-        if recent_valid(hourly,3600,now):return hourly
-        return tuple(aggregate_complete_candles(m5,Timeframe.M5,Timeframe.H1,now=now))
+        direct=tuple(store.completed_candles(symbol,timeframe,limit,sources=IG_CANONICAL_SOURCES))
+        if timeframe==Timeframe.M5 or recent_valid(direct,seconds,now):return direct
+        factor=seconds//300
+        m5=tuple(store.completed_candles(symbol,Timeframe.M5,limit*factor+factor,sources=IG_CANONICAL_SOURCES))
+        return tuple(aggregate_complete_candles(m5,Timeframe.M5,timeframe,now=now))
     source=read_source()
     # At most eight bootstrap/repair HTTP calls per complete 48-symbol scan.
     # A symbol is fetched once per M5 boundary, shared by all three timeframes.
@@ -44,9 +44,7 @@ def repair(router,symbol,timeframe,native,limit,*,now=None):
     attempts=getattr(router,'_forex_repair_boundaries',None)
     if not isinstance(attempts,dict):attempts={};router._forex_repair_boundaries=attempts
     used=getattr(router,'_forex_repairs_this_scan',0)
-    wanted=(source if timeframe in {Timeframe.M5,Timeframe.H1} else
-            tuple(aggregate_complete_candles(source,Timeframe.M5,timeframe,now=now)))
-    if not recent_valid(wanted,seconds,now) and attempts.get((symbol,'1h' if timeframe==Timeframe.H1 else '5m'))!=expected and used<8:
+    if not recent_valid(source,seconds,now) and attempts.get((symbol,'1h' if timeframe==Timeframe.H1 else '5m'))!=expected and used<8:
         attempts[(symbol,'1h' if timeframe==Timeframe.H1 else '5m')]=expected;router._forex_repairs_this_scan=used+1
         try:
             if timeframe==Timeframe.H1:
@@ -56,10 +54,9 @@ def repair(router,symbol,timeframe,native,limit,*,now=None):
         except Exception as exc:
             LOG.warning('V3_FX_HISTORY_REPAIR_FAILED | symbol=%s | error_type=%s',symbol,type(exc).__name__)
         source=read_source()
-    recent=(source if timeframe in {Timeframe.M5,Timeframe.H1} else
-            tuple(aggregate_complete_candles(source,Timeframe.M5,timeframe,now=now)))
+    recent=source
     if not recent_valid(recent,seconds,now):
-        LOG.info('V3_FX_HISTORY_REPAIR | symbol=%s | timeframe=%s | result=WAIT | reason=CURRENT_CONTIGUOUS_IG_BARS_REQUIRED | m5_rows=%s | budget_used=%s',
+        LOG.info('V3_FX_HISTORY_REPAIR | symbol=%s | timeframe=%s | result=WAIT | reason=CURRENT_CONTIGUOUS_IG_BARS_REQUIRED | repair_rows=%s | budget_used=%s',
                  symbol,timeframe.value,len(source),getattr(router,'_forex_repairs_this_scan',0))
         return native,False
     by_stamp={b.timestamp:b for b in native}
