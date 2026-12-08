@@ -184,3 +184,39 @@ def test_all_non_fx_planners_can_admit_a_confirmed_setup_without_mocking_gates(s
     assert result['accepted'], result
     assert result['side']==side
     assert result['evidence']['net_rr']>=get_asset_profile(symbol).minimum_rr
+
+
+def test_brent_m15_uses_complete_native_ig_m5_even_with_exhausted_budget(tmp_path):
+    router,ig,_=provider(tmp_path)
+    old=snapshot('BRENT',broken=Timeframe.M15)
+    fixed,result=repair_reference_snapshot(get_asset_profile('BRENT'),router,old,NOW,
+                                           {'energy':2,'primary_network:energy':2})
+    assert result['status']=='REFRESHED'
+    assert result['repaired_timeframes']==['15m']
+    assert _validated(fixed,NOW)[1] is None
+    ig.repair_intraday_gap.assert_not_called()
+
+
+def test_missing_native_m5_member_does_not_synthesize_m15(tmp_path):
+    router,ig,_=provider(tmp_path)
+    old=snapshot('BRENT',broken=Timeframe.M15)
+    m5=old.series[Timeframe.M5]
+    # The missing quarter starts at 14:45. Remove one of its three M5 members.
+    incomplete=tuple(b for b in m5.candles if b.timestamp != NOW.replace(hour=14,minute=45))
+    old=replace(old,series={**old.series,Timeframe.M5:replace(m5,candles=incomplete)})
+    fixed,result=repair_reference_snapshot(get_asset_profile('BRENT'),router,old,NOW,
+                                           {'primary_network:energy':2})
+    assert fixed is old
+    assert result['remaining_error']=='STRATEGY_RECENT_DATA_GAP_15m'
+    ig.repair_intraday_gap.assert_not_called()
+
+
+def test_forex_uses_contiguous_direct_ig_m15_before_network(tmp_path,monkeypatch):
+    from market_analyst.forex_history import repair, recent_valid
+    router,ig,store=provider(tmp_path)
+    monkeypatch.setenv('V3_INSTRUMENT_STRATEGIES_ENABLED','true')
+    old=snapshot('EUR/USD',broken=Timeframe.M15).series[Timeframe.M15].candles
+    store.upsert('EUR/USD',Timeframe.M15,bars(Timeframe.M15),source='IG_REST')
+    fixed,repaired=repair(router,'EUR/USD',Timeframe.M15,old,64,now=NOW)
+    assert repaired and recent_valid(fixed,900,NOW)
+    ig.repair_intraday_gap.assert_not_called()

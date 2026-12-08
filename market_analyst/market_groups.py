@@ -98,9 +98,6 @@ def repair_reference_snapshot(profile, provider, snapshot, now, attempts):
         return snapshot, {'status':'NOT_NEEDED'}
     if group=='forex' or group=='unknown' or not hasattr(provider,'refresh_m5'):
         return snapshot, {'status':'REFRESH_NOT_AVAILABLE'}
-    if attempts.get(group,0)>=2:
-        return snapshot, {'status':'GROUP_REFRESH_BUDGET_WAIT'}
-    attempts[group] = attempts.get(group,0)+1
     from .commodity_store import CommodityCandleStore
     ig=getattr(provider,'ig',None)
     if isinstance(getattr(ig,'candle_store',None),CommodityCandleStore):
@@ -111,6 +108,9 @@ def repair_reference_snapshot(profile, provider, snapshot, now, attempts):
             return snapshot,dict(status='PRIMARY_REPAIR_FAILED',error_type=type(exc).__name__)
     if h.get('valid'):
         return snapshot,dict(status='PRIMARY_REPAIR_UNAVAILABLE')
+    if attempts.get(group,0)>=2:
+        return snapshot, {'status':'GROUP_REFRESH_BUDGET_WAIT'}
+    attempts[group] = attempts.get(group,0)+1
     try:
         expected = now.replace(second=0,microsecond=0)-timedelta(minutes=now.minute%5+5)
         result = provider.refresh_m5((profile.symbol,),expected)

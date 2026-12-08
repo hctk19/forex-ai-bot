@@ -62,7 +62,7 @@ def repair_snapshot(provider, snapshot, now, attempts, group):
         def join(rows):
             if not rows:
                 return None
-            rows = rows[-8:]
+            rows = rows[-96:]
             by_stamp = {b.timestamp:b for b in native}
             ratios = [b.close/by_stamp[b.timestamp].close for b in rows
                       if b.timestamp in by_stamp and by_stamp[b.timestamp].close > 0]
@@ -73,21 +73,30 @@ def repair_snapshot(provider, snapshot, now, attempts, group):
             if any(not isfinite(r) or abs(r*scale-1) > .02 for r in ratios):
                 return None
             by_stamp.update((b.timestamp,replace(b,open=b.open*scale,high=b.high*scale,
-                            low=b.low*scale,close=b.close*scale)) for b in rows)
+                            low=b.low*scale,close=b.close*scale)) for b in rows if b.timestamp not in by_stamp)
             bars = tuple(by_stamp[t] for t in sorted(by_stamp))[-max(32,len(native)):]
             candidate = replace(original,candles=bars,provider='ig_primary_history_repair',fetched_at=now)
             return candidate if series_health(candidate,snapshot.symbol,tf,now)['valid'] else None
-        candidate = join(source())
+        candidate = None
+        # The in-process IG snapshot can be ahead of the persisted candle store.
+        # Build M15 from exactly three verified closed M5 bars before using the API.
+        m5_series = updated.get(Timeframe.M5)
+        if tf == Timeframe.M15 and getattr(m5_series,'provider',None) in ('ig','ig_primary_history_repair'):
+            candidate = join(aggregate_complete_candles(m5_series.candles, Timeframe.M5, tf, now=now))
+        if candidate is None:
+            candidate = join(source())
         network_key = 'primary_network:' + group
-        if candidate is None and attempts.get(network_key,0) < 2:
+        fetch_key = ('primary_network_request',snapshot.symbol,'H1' if tf == Timeframe.H1 else 'M5')
+        if candidate is None and attempts.get(network_key,0) < 2 and not attempts.get(fetch_key):
             method = getattr(ig, 'repair_hourly_tail' if tf == Timeframe.H1 else 'repair_intraday_gap', None)
             if callable(method):
+                attempts[fetch_key] = True
                 attempts[network_key] = attempts.get(network_key,0)+1
                 try:
                     if tf == Timeframe.H1:
                         method(snapshot.symbol,limit=max(32,len(native)))
                     else:
-                        method(snapshot.symbol,limit=max(260,len(native)),minimum_points=12 if tf==Timeframe.M15 else 6)
+                        method(snapshot.symbol,limit=max(260,len(native)),minimum_points=12)
                 except Exception as exc:
                     LOG.warning('V3_PRIMARY_HISTORY_REQUEST_FAILED | symbol=%s | timeframe=%s | error_type=%s',
                                 snapshot.symbol,tf.value,type(exc).__name__)
