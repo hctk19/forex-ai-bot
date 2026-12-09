@@ -7,7 +7,7 @@ from .models import Timeframe
 SECONDS = {Timeframe.M5: 300, Timeframe.M15: 900, Timeframe.H1: 3600}
 
 
-def series_health(series, symbol, timeframe, now):
+def series_health(series, symbol, timeframe, now, *, collect_closed_stamps=False):
     seconds = SECONDS[timeframe]
     bars = tuple(getattr(series, 'candles', ()))[-96:]
     result = dict(available=bool(bars), fresh=False, valid=False,
@@ -53,6 +53,8 @@ def series_health(series, symbol, timeframe, now):
         stamps.append(bar.timestamp)
     if stamps != sorted(set(stamps)):
         return fail('STRATEGY_NON_MONOTONIC_HISTORY')
+    if collect_closed_stamps:
+        result["continuity_closed_stamps"] = [ts.isoformat() for ts in stamps[-24:]]
     if not result['fresh']:
         return fail('STRATEGY_STALE_' + timeframe.value)
     tail = bars[-6:] if timeframe == Timeframe.M5 else bars[-3:]
