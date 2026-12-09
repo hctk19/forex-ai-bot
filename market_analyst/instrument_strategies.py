@@ -137,7 +137,12 @@ def _pattern(name,p,histories,side,vol,now,entry_policy=None):
             del common["candle_body"]
             common["ema_wick_rejection_close"] = True
             info["entry_variant"] = "EMA_WICK_RECLAIM"
-        info.update(pullback_ema=fast,pullback_lookback=p.pullback_lookback)
+        info.update(pullback_ema=fast,pullback_lookback=p.pullback_lookback,
+                    check_measurements=dict(
+                        ema_reclaim=dict(value=side*(last.close-fast)/vol,operator=">",threshold=.05,unit="ATR"),
+                        trigger_structure=dict(value=dict(advance=advance,structure_holds=structure,
+                            signed_break=side*(last.close-(previous.high if side==1 else previous.low))),
+                            operator="ADVANCE_AND_BREAK_OR_HOLD",threshold=True,unit="predicate")))
     elif name in ("break_retest","opening_range"):
         opening=opening_range(p.symbol,m5,now) if name=="opening_range" else None
         if name=="opening_range":
@@ -263,6 +268,10 @@ def propose(snapshot,*,now,entry_policy=None):
         h1_trend=trend(h1),m15_trend=trend(m15),reference_candle_at=last.timestamp.isoformat(),
         body_ratio=abs(last.close-last.open)/(last.high-last.low or 1),
         extension_atr=extension)
+    evidence["base_checks"]=base_checks
+    evidence["check_measurements"]=dict(
+        bar_size=dict(value=bar_size,operator="<=",threshold=p.maximum_bar_atr,unit="ATR"),
+        extension=dict(value=extension,operator="<=",threshold=p.maximum_extension_atr,unit="ATR"))
     if not all(base_checks.values()):return _failure(p,"STRATEGY_EXPANSION_OR_CHASE",evidence)
     from .entry_policies import STRUCTURE_POLICY
     from .structure_entry import PLAYBOOKS, pattern as structure_pattern
@@ -282,6 +291,14 @@ def propose(snapshot,*,now,entry_policy=None):
                 setup_confirmed=passed,failed=failed,checks=dict(pattern["checks"]),
                 model_available=pattern.get("model_available",True),
                 model_status=pattern.get("model_status","ACTIVE")))
+            metrics=dict(pattern.get("check_measurements",{}))
+            if entry_policy in (None,"baseline") and "candle_body" in pattern["checks"]:
+                metrics["candle_body"]=dict(value=evidence["body_ratio"],operator=">=",threshold=p.minimum_body,unit="ratio")
+            if "h1_efficiency" in pattern["checks"]:
+                metrics["h1_efficiency"]=dict(value=evidence["h1_efficiency"],operator=">=",threshold=p.minimum_efficiency,unit="ratio")
+            if "h1_direction" in pattern["checks"]:
+                metrics["h1_direction"]=dict(value=evidence["h1_trend"],operator="==",threshold=side,unit="direction")
+            attempts[-1]["check_measurements"]=metrics
             if not passed:continue
             structural=(min(b.low for b in m5[-5:])-p.stop_buffer*vol if side==1 else
                         max(b.high for b in m5[-5:])+p.stop_buffer*vol)
@@ -293,6 +310,7 @@ def propose(snapshot,*,now,entry_policy=None):
             if distance>p.stop_ceiling*vol:
                 attempts[-1].update(passed=False,failed=["stop_ceiling"])
                 attempts[-1]["checks"]["stop_ceiling"]=False
+                metrics["stop_ceiling"]=dict(value=distance/vol,operator="<=",threshold=p.stop_ceiling,unit="ATR")
                 continue
             stop=last.close-side*distance
             targets=opposing_targets(histories,side,last.close)
@@ -309,6 +327,7 @@ def propose(snapshot,*,now,entry_policy=None):
                 attempts[-1].update(passed=False,failed=["net_rr"])
                 attempts[-1]["checks"]["net_rr"]=False
                 attempts[-1].update(net_rr=rr,minimum_rr=minimum)
+                metrics["net_rr"]=dict(value=rr,operator=">=",threshold=minimum,unit="R")
                 continue
             target_source = "NEAREST_CONFIRMED_M15_H1_PIVOT_OR_EXTREME"
             structural_target = targets[0]

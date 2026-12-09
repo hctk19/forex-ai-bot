@@ -36,6 +36,16 @@ def finalize_snapshot(snapshot, *, now, journal, calendar_batch=None,
     if instrument_mode and entry_policy is None:
         from ..input_replay import record
         record(snapshot,now)
+    def measure(result):
+        if journal is not None:
+            from ..phase1_measurement import record_evaluation
+            try:
+                record_evaluation(journal.path,proposal,result,now,entry_policy or 'main')
+            except (OSError,TypeError,ValueError,RuntimeError) as exc:
+                LOG.warning('PAPER_PHASE1_DECISION_WRITE_FAILED | type=%s',type(exc).__name__)
+            except Exception:
+                LOG.warning('PAPER_PHASE1_DECISION_WRITE_FAILED',exc_info=True)
+
     def wait(reason):
         result = dict(symbol=proposal['symbol'], side=proposal['side'], decision='WAIT',
                       blockers=[reason], findings=[], strategy_id=proposal['strategy_id'],
@@ -71,6 +81,7 @@ def finalize_snapshot(snapshot, *, now, journal, calendar_batch=None,
                     failed=a['failed'],model_status=a.get('model_status','ACTIVE'),
                     **({k:a[k] for k in ('net_rr','minimum_rr') if k in a})) for a in attempts],
                     allow_nan=False))
+        measure(result)
         return result
     if os.getenv('V3_REFERENCE_DEMO_ENABLED', 'false').lower() != 'true':
         return wait('FAMILY_REFERENCE_DEMO_REQUIRED')
@@ -230,6 +241,7 @@ def finalize_snapshot(snapshot, *, now, journal, calendar_batch=None,
     LOG.info('%s | symbol=%s | strategy=%s | setup=%s | result=%s | paper_opened=%s | blockers=%s',
              'V3_ENTRYLAB_DECISION' if entry_policy is not None else 'V3_FAMILY_DECISION',candidate.symbol, candidate.strategy_id, proposal['reason'], review['decision'],
              review['paper_opened'], ','.join(review['blockers']))
+    measure(review)
     return review
 
 
