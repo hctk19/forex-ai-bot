@@ -241,7 +241,8 @@ class PaperJournal:
             opened = cursor.rowcount == 1
             if opened:
                 from ..exit_trials import admit
-                admit(db,cursor.lastrowid,candidate,review,now)
+                from ..phase4_exit import enabled as phase4_enabled
+                admit(db,cursor.lastrowid,candidate,review,now,phase4=self.team_lab and phase4_enabled())
                 db.execute('INSERT INTO v3_paper_events(trade_id,at,event,detail) VALUES (?,?,?,?)',
                            (cursor.lastrowid, now.isoformat(), 'ACILIS', 'PAPER - broker emri gonderilmedi'))
                 if queue_notification:
@@ -294,7 +295,7 @@ class PaperJournal:
                      'Test bildirimi; broker emri yok' if sent else error))
         return summary
 
-    def observe(self, symbol, candles, now, *, bar_seconds=300, reconcile_quiet=False):
+    def observe(self, symbol, candles, now, *, bar_seconds=300, reconcile_quiet=False, candle_source=None):
         candles = tuple(candles)
         with closing(sqlite3.connect(self.path)) as db, db:
             db.row_factory = sqlite3.Row
@@ -403,7 +404,7 @@ class PaperJournal:
 
         from ..exit_trials import observe as observe_exit_trials
         with closing(sqlite3.connect(self.path)) as db,db:
-            observe_exit_trials(db,symbol,candles,now,bar_seconds)
+            observe_exit_trials(db,symbol,candles,now,bar_seconds,candle_source=candle_source)
         if self.team_lab:
             try:
                 from .lab import AgentLab
@@ -463,6 +464,10 @@ class PaperJournal:
             from ..family_diagnostics import summary as family_summary
             log.info('V3_FAMILY_FUNNEL | %s',json.dumps(family_summary(db,datetime.now(UTC)),allow_nan=False))
             log.info('V3_MATCHED_EXIT_TRIALS | %s',json.dumps(trials,allow_nan=False))
+            from .. import phase4_exit
+            if self.team_lab and phase4_exit.enabled():
+                evidence=phase4_exit.report(db)
+                log.info('PAPER_PHASE4_MATCHED | %s',json.dumps(evidence,allow_nan=False))
             from ..v4_validation import report as v4_report
             try:
                 evidence=v4_report(db,self.path,datetime.now(UTC))
