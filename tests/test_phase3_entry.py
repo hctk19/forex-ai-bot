@@ -47,6 +47,9 @@ def test_one_closed_event_per_family_uses_quality_as_evidence(symbol, monkeypatc
     assert result["evidence"]["quality"]["m5_body"]["pass"] is False
     assert result["evidence"]["quality"]["m15_alignment"]["pass"] is False
     assert result["evidence"]["stop_invalidation"]
+    if symbol == "XAU/USD":
+        assert result["evidence"]["quality"]["h1_efficiency"]["comparison"] == "<="
+        assert result["evidence"]["quality"]["h1_efficiency"]["pass"] is False
 
 
 def proposal():
