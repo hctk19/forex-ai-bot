@@ -93,7 +93,7 @@ def record_evaluation(path, proposal, review, now, policy):
             decision = review["decision"] if selected or not candidate_id else "WAIT"
             opened = int(selected and review.get("paper_opened",False))
             key = _digest(now.isoformat(),policy,candidate_id,review["symbol"],model,side)
-            db.execute("INSERT OR IGNORE INTO m1_evaluations VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            db.execute("INSERT OR IGNORE INTO m1_evaluations VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                        (key,now.isoformat(),review["symbol"],policy,candidate_id,bar,model,side,
                         decision,opened,_json(reasons),_json(trace)))
 
