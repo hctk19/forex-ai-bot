@@ -75,3 +75,29 @@ def test_measurement_does_not_change_entry_stop_targets_or_paper_result(tmp_path
             if flag=="true":
                 assert db.execute("SELECT outcome FROM m1_path_event").fetchone()==("SL",)
     assert rows[0]==rows[1]
+
+
+def test_ig_history_fetch_is_bounded_and_only_uses_executable_side():
+    from collections import Counter
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from market_analyst.phase1_backfill import ig_archive
+    with sqlite3.connect(':memory:') as db:
+        db.execute("""CREATE TABLE v3_paper_trades(id,status,net_r,mfe_r,mae_r,excursion_bars,
+            opened_at,closed_at,symbol,side,entry)""")
+        for trade_id in (1,2,3):
+            db.execute("INSERT INTO v3_paper_trades VALUES(?,'AMBIGUOUS',NULL,NULL,NULL,0,?,?,'EUR/USD','BUY',100)",
+                       (trade_id,NOW.isoformat(),(NOW+timedelta(minutes=5)).isoformat()))
+        prices=dict(snapshotTimeUTC=NOW.isoformat(),**{k+"Price":{"bid":100,"ask":100.2}
+                    for k in ("open","high","low","close")})
+        provider=SimpleNamespace(environment="DEMO",configured=True,_history_offset_minutes=0,
+            _historical_network_permitted=Mock(return_value=True),
+            _bootstrap_network_permitted=Mock(return_value=True),
+            discover_market=Mock(return_value=SimpleNamespace(ig_epic="demo")),
+            _metrics=Counter(),_request=Mock(return_value={"prices":[prices]}))
+        evidence=ig_archive(db,provider,limit=35)
+        assert evidence["requests"]==provider._request.call_count==2
+        assert all("resolution=MINUTE" in args.args[1] for args in provider._request.call_args_list)
+        assert evidence["trades"]["1"]["bars"][0]["open"]==100
+        picked=ig_archive(db,provider,limit=35,trade_id=3)
+        assert set(picked["trades"])=={"3"}
