@@ -95,10 +95,13 @@ def plan(snapshot, now):
     body = abs(bar.close - bar.open) / (bar.high - bar.low or 1)
     h1_eff = efficiency(h1)
     m15_side = trend(m15)
+    reversal = profile.group == "metals"
+    efficiency_threshold = profile.maximum_reversal_efficiency if reversal else profile.minimum_efficiency
+    efficiency_pass = h1_eff <= efficiency_threshold if reversal else h1_eff >= efficiency_threshold
     checks = {
         "m5_body": {"value": body, "threshold": profile.minimum_body, "pass": body >= profile.minimum_body},
-        "h1_efficiency": {"value": h1_eff, "threshold": profile.minimum_efficiency,
-                          "pass": h1_eff >= profile.minimum_efficiency},
+        "h1_efficiency": {"value": h1_eff, "threshold": efficiency_threshold,
+                          "comparison": "<=" if reversal else ">=", "pass": efficiency_pass},
         "m15_alignment": {"value": m15_side, "threshold": side, "pass": bool(side and m15_side == side)},
         "h1_direction": {"value": trend(h1), "threshold": side, "pass": bool(side and trend(h1) == side)},
     }
