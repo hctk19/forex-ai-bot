@@ -132,6 +132,8 @@ def reason_text(reasons):
     return 'Ajan kontrolu: '+', '.join(blocker_codes(reasons)) if reasons else 'Beklemede; uygun yon/kurulum olusmadi.'
 
 def coverage_payload(profiles, pending, unavailable, now):
+    from .candle_continuity import enabled
+    continuity_enabled = enabled()
     by_symbol = {x['profile'].symbol:x for x in pending}
     groups = {g:dict(scanned=0,analysed=0,directional=0,paper_opened=0,data_issues=0,blockers={}) for g in GROUPS}
     assets = {}
@@ -144,6 +146,8 @@ def coverage_payload(profiles, pending, unavailable, now):
         if item is None:
             code = 'DATA_UNAVAILABLE' if symbol in unavailable else 'ANALYSIS_NOT_RECORDED'
             row = dict(group=group,stage='data_or_analysis',blockers=[code],health={})
+            if continuity_enabled and symbol in unavailable:
+                row["data_unavailable_cause"] = unavailable[symbol]
         else:
             analysis = item['analysis']
             stat['analysed'] += 1
@@ -169,6 +173,16 @@ def coverage_payload(profiles, pending, unavailable, now):
                        group_policy=final.get('group_policy',{}),
                        agent_findings=[dict(agent=f.get('agent'),passed=f.get('passed'),reason=f.get('reason'))
                                        for f in final.get('findings',())])
+            if continuity_enabled:
+                from .candle_health import series_health
+                evaluated_at = item.get("now") or now
+                row["data_evaluated_at"] = evaluated_at.isoformat()
+                snapshot = item.get("snapshot")
+                row["candle_continuity_health"] = {
+                    tf.value: series_health(getattr(snapshot, "series", {}).get(tf), symbol, tf,
+                                            evaluated_at, collect_closed_stamps=True)
+                    for tf in (Timeframe.M5, Timeframe.M15)
+                }
         if (row.get('integrity_error') or not all(row['health'].get(tf,{}).get('valid') is True
                 for tf in ('5m','15m','1h'))):
             stat['data_issues'] += 1

@@ -56,9 +56,12 @@ def _state(provider,symbol,now):
 
 def enrich(payload,provider,now):
     from .scan_availability import cached_status, record
+    from . import candle_continuity
+    continuity_enabled = candle_continuity.enabled()
     import sqlite3
     counts=Counter()
     samples=[]
+    candle_samples=[]
     for symbol,row in payload.get('assets',{}).items():
         health=row.get('health') or {}
         ready=(not row.get('integrity_error') and all(health.get(tf,{}).get('available') is True
@@ -79,6 +82,21 @@ def enrich(payload,provider,now):
         elif status in {"CLOSED","EDITS_ONLY","ON_AUCTION","ON_AUCTION_NO_EDITS"}:
             sample = "CLOSED"
         samples.append((symbol,sample))
+        if continuity_enabled:
+            market = {"READY": "OPEN", "MISSED": "OPEN", "CLOSED": "CLOSED"}.get(sample, "UNKNOWN")
+            ig = getattr(provider, "ig", None) or provider
+            quote = getattr(getattr(ig, "_paper_quote_cache", None), "quotes", {}).get(symbol, {})
+            evidence = broker or {"source": "IG_EXISTING_BATCH", "checked_at": quote.get("received_at")}
+            evaluated_at = datetime.fromisoformat(row["data_evaluated_at"]) if row.get("data_evaluated_at") else now
+            try:
+                checked_at = datetime.fromisoformat(evidence["checked_at"])
+                if abs((checked_at - evaluated_at).total_seconds()) > 120:
+                    market = "UNKNOWN"
+            except (KeyError, TypeError, ValueError):
+                market = "UNKNOWN"
+            candle_health = row.pop("candle_continuity_health", {})
+            candle_samples.append((symbol, market, candle_health, evidence, row.get("repair") or {},
+                                   evaluated_at, row.get("data_unavailable_cause")))
         counts[state]+=1
         LOG.info('V3_ASSET_DATA_HEALTH | %s',json.dumps(dict(symbol=symbol,state=state,
                  timeframes=health,broker=broker,integrity_error=row.get('integrity_error'),blockers=row.get('blockers',[])),allow_nan=False))
@@ -95,6 +113,22 @@ def enrich(payload,provider,now):
             LOG.info('V3_OPEN_SCAN_AVAILABILITY | %s',json.dumps(payload['availability_24h']))
         except sqlite3.Error as exc:
             LOG.warning('V3_AVAILABILITY_STORAGE_FAILED | reason=%s',type(exc).__name__)
+    if path and continuity_enabled:
+        try:
+            candle_continuity.record(path, candle_samples, now)
+            day = now.astimezone(candle_continuity.ISTANBUL).date().isoformat()
+            payload["candle_continuity"] = candle_continuity.daily(path, day)
+            payload["candle_continuity_day"] = day
+            report_rows = payload["candle_continuity"]
+            metrics = [metric for frames in report_rows.values() for metric in frames.values()]
+            LOG.info("PAPER_CANDLE_CONTINUITY | %s", json.dumps(dict(
+                day=day, symbols=len(report_rows), tested_open=sum(m["tested_open"] for m in metrics),
+                missing=sum(m["missing_first_check"] for m in metrics),
+                recovered=sum(m["recovered"] for m in metrics),
+                market_unknown=sum(m["market_unknown"] for m in metrics),
+                data_unverified=sum(m["data_unverified"] for m in metrics))))
+        except sqlite3.Error as exc:
+            LOG.warning("PAPER_CANDLE_CONTINUITY_STORAGE_FAILED | reason=%s", type(exc).__name__)
     payload['data_coverage']=summary
     LOG.info('V3_SCAN_HEALTH | %s',json.dumps(summary,allow_nan=False))
     return payload
@@ -115,6 +149,14 @@ def report(payload,now):
             recovery = a.get('last_recovery_seconds')
             if recovery is not None:
                 lines.append(f"  Doğrulanmış veri toparlanması: {recovery // 60} dk | örnek={a.get('recoveries',0)}")
+        for tf, metric in payload.get("candle_continuity", {}).get(symbol, {}).items():
+            total = metric["tested_open"]
+            pct = metric["continuity_pct"]
+            pct_text = f"%{pct:.1f}" if pct is not None else "ölçülemedi"
+            lines.append(f"  {tf} mum sürekliliği ({payload['candle_continuity_day']} TSİ): {pct_text}"
+                         f" | ilk kontrolde {metric['present_first_check']}/{total}"
+                         f" | eksik={metric['missing_first_check']} | sonradan gelen={metric['recovered']}"
+                         f" | kapalı={metric['broker_closed']} | teyitsiz={metric['market_unknown'] + metric['data_unverified']}")
         if failures:lines.append('  Veri engeli: '+'; '.join(failures))
         if row.get('integrity_error'):lines.append('  Butunluk: '+row['integrity_error'])
         if b:lines.append(f"  Broker={b.get('status')} | kontrol UTC={b.get('checked_at','dogrulanmadi')}")
