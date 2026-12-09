@@ -154,6 +154,10 @@ class PaperJournal:
             from ..instrument_journal import initialize as initialize_instruments
             initialize_instruments(db)
             position_coach.initialize(db)
+            from .. import phase1_measurement as measurement
+            if measurement.enabled():
+                with measurement.isolated(db):
+                    measurement.initialize(db)
             db.execute("""CREATE TABLE IF NOT EXISTS v3_learning_decisions(
                 symbol TEXT,side TEXT,strategy TEXT,bar TEXT,fill_model TEXT,
                 lesson TEXT,decision TEXT,PRIMARY KEY(symbol,side,strategy,bar,fill_model))""")
@@ -240,6 +244,9 @@ class PaperJournal:
                  candidate.estimated_slippage + candidate.extra_cost_price_units, int(candidate.costs_verified)))
             opened = cursor.rowcount == 1
             if opened:
+                from ..phase1_measurement import entry as measure_entry
+                measure_entry(db,cursor.lastrowid,now,entry,candidate.stop,candidate.side,
+                              candidate.estimated_slippage+candidate.extra_cost_price_units,audit)
                 from ..exit_trials import admit
                 admit(db,cursor.lastrowid,candidate,review,now)
                 db.execute('INSERT INTO v3_paper_events(trade_id,at,event,detail) VALUES (?,?,?,?)',
@@ -295,6 +302,7 @@ class PaperJournal:
         return summary
 
     def observe(self, symbol, candles, now, *, bar_seconds=300, reconcile_quiet=False):
+        from ..phase1_measurement import path_event
         candles = tuple(candles)
         with closing(sqlite3.connect(self.path)) as db, db:
             db.row_factory = sqlite3.Row
@@ -340,6 +348,7 @@ class PaperJournal:
                                    (row['id'],at,'AMBIGUOUS','QUIET_PERIOD_PRICE_PATH_MISSING'))
                         db.execute("UPDATE v3_exit_trials SET status='AMBIGUOUS',closed_at=?,exit_reason=? WHERE trade_id=? AND status='OPEN'",
                                    (at,'QUIET_PERIOD_PRICE_PATH_MISSING',row['id']))
+                        path_event(db,row['id'],expected,bar.timestamp,None,None,'GAP')
                         position_coach.update(db,row,'AMBIGUOUS',at,None,mfe,mae,measured,None,partial)
                         break
                     expected=bar.timestamp+timedelta(seconds=bar_seconds)
@@ -377,18 +386,24 @@ class PaperJournal:
                     measurement_since = measurement_since or bar.timestamp.isoformat()
                     # Price excursions from wholly observed bars before terminal exit.
                     # Never infer whether a terminal bar's high/low occurred before the exit.
+                    measured_favorable=measured_adverse=None
                     if status == active_status and risk > 0:
                         favorable = (bar.high-row['entry']) if direction == 1 else (row['entry']-bar.low)
                         adverse = (row['entry']-bar.low) if direction == 1 else (bar.high-row['entry'])
                         mfe = max(mfe or 0.0, favorable/risk, 0.0)
                         mae = max(mae or 0.0, adverse/risk, 0.0)
                         measured += 1
+                        measured_favorable=max(favorable/risk,0)
+                        measured_adverse=max(adverse/risk,0)
                     db.execute('UPDATE v3_paper_trades SET mfe_r=?,mae_r=?,observed_bars=?,excursion_bars=?,measurement_since=? WHERE id=?',
                                (mfe,mae,observed,measured,measurement_since,row['id']))
                     db.execute('''UPDATE v3_paper_trades SET stop=?,partial=?,status=?,net_r=?,last_bar=?,closed_at=? WHERE id=?''',
                                (stop, int(partial), status, result, bar.timestamp.isoformat(),
                                 (bar.timestamp + timedelta(seconds=bar_seconds)).isoformat() if status != active_status else None, row['id']))
-                    closed_bar_at = (bar.timestamp + timedelta(seconds=bar_seconds)).isoformat()
+                    bar_end = bar.timestamp + timedelta(seconds=bar_seconds)
+                    path_event(db,row['id'],bar.timestamp,bar_end,measured_favorable,measured_adverse,
+                               'AMBIGUOUS' if status=='AMBIGUOUS' else exit_reason if exit_reason else 'TP1_PARTIAL' if partial!=was_partial else 'OBSERVED')
+                    closed_bar_at = bar_end.isoformat()
                     close_r = ((direction * (bar.close - row['entry']) - friction) / risk
                                if status == active_status and risk > 0 else None)
                     position_coach.update(db, row, status, closed_bar_at, result, mfe, mae,
@@ -470,6 +485,16 @@ class PaperJournal:
             except sqlite3.OperationalError as exc:
                 log.warning('V4_REPORT_UNAVAILABLE | reason=%s',type(exc).__name__)
             log.info('V3_OUTCOME_COUNTS | %s',json.dumps(stats,allow_nan=False))
+            from .. import phase1_measurement as measurement
+            if measurement.enabled():
+                try:
+                    moment=datetime.now(UTC)
+                    with db:
+                        measurement.prune(db,moment)
+                    evidence=measurement.report(db,moment-timedelta(hours=24))
+                    log.info('PAPER_PHASE1_MEASUREMENT | %s',json.dumps(evidence,allow_nan=False))
+                except sqlite3.Error as exc:
+                    log.warning('PAPER_PHASE1_REPORT_UNAVAILABLE | type=%s',type(exc).__name__)
             rows=db.execute("SELECT * FROM v3_paper_trades WHERE status='CLOSED' AND net_r<0 ORDER BY id DESC LIMIT 6").fetchall()
             signature=tuple((r['id'],r['net_r']) for r in rows)
             if signature!=self._last_diagnostic_signature:
