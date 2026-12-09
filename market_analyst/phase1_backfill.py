@@ -88,15 +88,15 @@ def replay(trade, archive):
             "measured_bars":len(records)}
 
 
-def candidates(db, limit):
+def candidates(db, limit, trade_id=None):
     db.row_factory=sqlite3.Row
     return db.execute("""SELECT * FROM v3_paper_trades
-        WHERE status='AMBIGUOUS' OR (status='CLOSED' AND net_r<0 AND
-            (COALESCE(excursion_bars,0)=0 OR mfe_r IS NULL OR mae_r IS NULL))
-        ORDER BY id LIMIT ?""",(limit,)).fetchall()
+        WHERE (? IS NULL OR id=?) AND (status='AMBIGUOUS' OR (status='CLOSED' AND net_r<0 AND
+            (COALESCE(excursion_bars,0)=0 OR mfe_r IS NULL OR mae_r IS NULL)))
+        ORDER BY (status='AMBIGUOUS') DESC,id LIMIT ?""",(trade_id,trade_id,limit)).fetchall()
 
 
-def ig_archive(db, provider, *, limit, max_requests=2):
+def ig_archive(db, provider, *, limit, max_requests=2, trade_id=None):
     """Fetch only bounded DEMO M1 windows using the provider's existing budgets."""
     from .ig_provider import IGUnavailable, _is_historical_allowance_error, _parse_timestamp
     from .models import Timeframe
@@ -107,7 +107,7 @@ def ig_archive(db, provider, *, limit, max_requests=2):
         raise ValueError("Configured IG DEMO access is required")
     requests=0
     trades={}
-    for row in candidates(db,limit):
+    for row in candidates(db,limit,trade_id):
         if requests>=max_requests:
             break
         if not row["closed_at"]:
@@ -157,7 +157,7 @@ def ig_archive(db, provider, *, limit, max_requests=2):
     return dict(source="IG DEMO /prices V3 MINUTE",requests=requests,trades=trades)
 
 
-def reconcile(db, archive, limit=35):
+def reconcile(db, archive, limit=35, *, trade_id=None):
     if not 1<=limit<=35:
         raise ValueError("limit must be 1..35")
     source=archive.get("source")
@@ -165,7 +165,7 @@ def reconcile(db, archive, limit=35):
         raise ValueError("archive provenance is required")
     db.row_factory=sqlite3.Row
     initialize(db)
-    trades=candidates(db,limit)
+    trades=candidates(db,limit,trade_id)
     output=[]
     for row in trades:
         data=archive.get("trades",{}).get(str(row["id"]))
@@ -183,16 +183,17 @@ def main():
     parser.add_argument("archive",type=Path,nargs="?")
     parser.add_argument("--ig",action="store_true",help="Explicitly fetch up to two bounded IG DEMO windows")
     parser.add_argument("--limit",type=int,default=35)
+    parser.add_argument("--trade-id",type=int)
     args=parser.parse_args()
     if args.ig == bool(args.archive):
         parser.error("specify exactly one of archive or --ig")
     with closing(sqlite3.connect(args.database.resolve().as_uri()+"?mode=rw",uri=True)) as db,db:
         if args.ig:
             from .ig_provider import IGMarketDataProvider
-            archive=ig_archive(db,IGMarketDataProvider(environment="DEMO"),limit=args.limit)
+            archive=ig_archive(db,IGMarketDataProvider(environment="DEMO"),limit=args.limit,trade_id=args.trade_id)
         else:
             archive=json.loads(args.archive.read_text(encoding="utf-8"))
-        result=reconcile(db,archive,args.limit)
+        result=reconcile(db,archive,args.limit,trade_id=args.trade_id)
     print(json.dumps(result,indent=2,ensure_ascii=False))
 
 
