@@ -475,7 +475,9 @@ def _scan_once_impl(
                 try:
                     from .paper_costs import capture_quote
                     paper_journal.record_quote_evidence(capture_quote(provider,snapshot,now,clock=lambda:datetime.now(UTC)),now)
-                    paper_journal.observe(profile.symbol, snapshot.get(Timeframe.M5).candles, now, reconcile_quiet=True)
+                    m5_series = snapshot.get(Timeframe.M5)
+                    paper_journal.observe(profile.symbol, m5_series.candles, now,
+                                          reconcile_quiet=True, candle_source=m5_series.provider)
                 except Exception:
                     LOG.exception('V3_PAPER_OBSERVATION_FAILED | symbol=%s', profile.symbol)
             confirmed_setup_watches = _observe_setup_watches(
