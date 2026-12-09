@@ -121,3 +121,16 @@ def test_scan_integration_uses_asset_clock_and_reuses_verified_quote(tmp_path, m
     assert result["candle_continuity"][symbol]["5m"]["present_first_check"] == 1
     assert "candle_continuity_health" not in result["assets"][symbol]
     assert any("5m mum sürekliliği" in line for line in report(result, at(7, 8)))
+
+
+def test_market_status_survives_price_batch_failure_with_original_timestamp():
+    from market_analyst.scan_health import _continuity_market
+
+    symbol = "GBP/SEK"
+    broker = dict(status="TRADEABLE", checked_at=at(7, 7).isoformat(), source="IG_EXISTING_BATCH")
+    provider = SimpleNamespace(_paper_quote_cache=SimpleNamespace(quotes={}),
+                               _scan_market_states={symbol: broker})
+    assert _continuity_market(provider, symbol, {}, at(7, 6)) == ("OPEN", broker)
+    assert _continuity_market(provider, symbol, {}, at(7, 10)) == ("UNKNOWN", {})
+    closed = dict(status="CLOSED", checked_at=at(7, 8).isoformat(), source="IG_MARKET_DETAIL_V3")
+    assert _continuity_market(provider, symbol, closed, at(7, 8)) == ("CLOSED", closed)
