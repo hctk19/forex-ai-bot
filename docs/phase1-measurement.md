@@ -43,8 +43,10 @@ python -m market_analyst.phase1_backfill /path/to/paper.db /path/to/ig-m1.json -
 ```
 
 Arşiv grupları işlem kimliği, sembol, yön ve fiyat tarafı içerir. Alış
-pozisyonunun çıkışı için BID, satış için ASK M1 mumları gerekir. Bu
-komut broker API'sine çağrı yapmaz. En fazla 35 işlem seçer, özgün
+pozisyonunun çıkışı için BID, satış için ASK M1 mumları gerekir. Arşiv modu broker API'sine çağrı yapmaz. Alternatif olarak
+`--ig --trade-id 55` belirli bir kayıt için IG DEMO M1 sorgular. Bir
+çalıştırmada en fazla iki pencere ve pencere başına en fazla 180 fiyat
+noktası istenir. Mevcut IG tarihçe bütçesi ve devre kesicisi uygulanır. En fazla 35 işlem seçer, özgün
 defteri korur ve çözüm kanıtını ayrı tabloya yazar. Sıra kesin değilse
 sonuç belirsiz kalır. İşlem açılışının ilk kısmı eksikse kapsam kısmi
 kalır. Kademeli hedefe dokunulduğunda güvenilir geçiş sırası yoksa
