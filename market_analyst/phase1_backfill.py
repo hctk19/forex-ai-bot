@@ -7,11 +7,12 @@ executable price side. No synthetic spread or OHLC ordering is imposed.
 """
 from argparse import ArgumentParser
 from contextlib import closing
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 import json
 from math import isfinite
 from pathlib import Path
 import sqlite3
+from urllib.parse import quote, urlencode
 
 from .phase1_measurement import _digest, initialize, path_summary
 
@@ -87,6 +88,75 @@ def replay(trade, archive):
             "measured_bars":len(records)}
 
 
+def candidates(db, limit):
+    db.row_factory=sqlite3.Row
+    return db.execute("""SELECT * FROM v3_paper_trades
+        WHERE status='AMBIGUOUS' OR (status='CLOSED' AND net_r<0 AND
+            (COALESCE(excursion_bars,0)=0 OR mfe_r IS NULL OR mae_r IS NULL))
+        ORDER BY id LIMIT ?""",(limit,)).fetchall()
+
+
+def ig_archive(db, provider, *, limit, max_requests=2):
+    """Fetch only bounded DEMO M1 windows using the provider's existing budgets."""
+    from .ig_provider import IGUnavailable, _is_historical_allowance_error, _parse_timestamp
+    from .models import Timeframe
+
+    if not 1<=max_requests<=2 or not 1<=limit<=35:
+        raise ValueError("M1 request bounds exceeded")
+    if provider.environment!="DEMO" or not provider.configured:
+        raise ValueError("Configured IG DEMO access is required")
+    requests=0
+    trades={}
+    for row in candidates(db,limit):
+        if requests>=max_requests:
+            break
+        if not row["closed_at"]:
+            continue
+        start=datetime.fromisoformat(row["opened_at"]).astimezone(UTC)
+        end=datetime.fromisoformat(row["closed_at"]).astimezone(UTC)
+        points=int((end-start).total_seconds()//60)+2
+        if points<2 or points>180:
+            continue
+        symbol=row["symbol"]
+        if not (provider._historical_network_permitted(symbol,Timeframe.M5)
+                and provider._bootstrap_network_permitted(points,gap_repair=True)):
+            break
+        market=provider.discover_market(symbol)
+        if market is None:
+            continue
+        shift=timedelta(minutes=provider._history_offset_minutes or 0)
+        params={"resolution":"MINUTE","pageSize":points,"pageNumber":1,
+                "from":(start+shift).strftime("%Y-%m-%dT%H:%M:%S"),
+                "to":(end+shift).strftime("%Y-%m-%dT%H:%M:%S")}
+        requests+=1
+        provider._metrics["historical_requests"]+=1
+        provider._metrics["historical_points_requested"]+=points
+        try:
+            payload=provider._request("GET","/prices/"+quote(market.ig_epic,safe="")+"?"+urlencode(params),version="3")
+        except IGUnavailable as exc:
+            if _is_historical_allowance_error(exc.error_code):
+                provider._open_historical_circuit()
+            break
+        side="bid" if row["side"]=="BUY" else "ask"
+        bars=[]
+        for item in payload.get("prices",()) or ():
+            try:
+                stamp=_parse_timestamp(item.get("snapshotTimeUTC"))
+                if not stamp or stamp < start or stamp+STEP>end:
+                    continue
+                prices={k:item[k+"Price"][side] for k in ("open","high","low","close")}
+            except (KeyError,TypeError,AttributeError):
+                continue
+            # Missing broker price-side data are not replaced by mid or another side.
+            if all(type(v) in (int,float) and isfinite(v) and v>0 for v in prices.values()):
+                bars.append(dict(at=stamp.isoformat(),**prices))
+        # Refuse any unverified historical-to-ledger price scale.
+        if bars and abs(bars[0]["open"]/row["entry"]-1)>.02:
+            continue
+        trades[str(row["id"])]=dict(symbol=symbol,side=row["side"],price_side=side.upper(),bars=bars)
+    return dict(source="IG DEMO /prices V3 MINUTE",requests=requests,trades=trades)
+
+
 def reconcile(db, archive, limit=35):
     if not 1<=limit<=35:
         raise ValueError("limit must be 1..35")
@@ -95,10 +165,7 @@ def reconcile(db, archive, limit=35):
         raise ValueError("archive provenance is required")
     db.row_factory=sqlite3.Row
     initialize(db)
-    trades=db.execute("""SELECT * FROM v3_paper_trades
-        WHERE status='AMBIGUOUS' OR (status='CLOSED' AND net_r<0 AND
-            (COALESCE(excursion_bars,0)=0 OR mfe_r IS NULL OR mae_r IS NULL))
-        ORDER BY id LIMIT ?""",(limit,)).fetchall()
+    trades=candidates(db,limit)
     output=[]
     for row in trades:
         data=archive.get("trades",{}).get(str(row["id"]))
@@ -113,11 +180,19 @@ def reconcile(db, archive, limit=35):
 def main():
     parser=ArgumentParser(description=__doc__)
     parser.add_argument("database",type=Path)
-    parser.add_argument("archive",type=Path)
+    parser.add_argument("archive",type=Path,nargs="?")
+    parser.add_argument("--ig",action="store_true",help="Explicitly fetch up to two bounded IG DEMO windows")
     parser.add_argument("--limit",type=int,default=35)
     args=parser.parse_args()
+    if args.ig == bool(args.archive):
+        parser.error("specify exactly one of archive or --ig")
     with closing(sqlite3.connect(args.database.resolve().as_uri()+"?mode=rw",uri=True)) as db,db:
-        result=reconcile(db,json.loads(args.archive.read_text(encoding="utf-8")),args.limit)
+        if args.ig:
+            from .ig_provider import IGMarketDataProvider
+            archive=ig_archive(db,IGMarketDataProvider(environment="DEMO"),limit=args.limit)
+        else:
+            archive=json.loads(args.archive.read_text(encoding="utf-8"))
+        result=reconcile(db,archive,args.limit)
     print(json.dumps(result,indent=2,ensure_ascii=False))
 
 
