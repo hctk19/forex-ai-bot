@@ -119,6 +119,14 @@ def enrich(payload,provider,now):
             day = now.astimezone(candle_continuity.ISTANBUL).date().isoformat()
             payload["candle_continuity"] = candle_continuity.daily(path, day)
             payload["candle_continuity_day"] = day
+            report_rows = payload["candle_continuity"]
+            metrics = [metric for frames in report_rows.values() for metric in frames.values()]
+            LOG.info("PAPER_CANDLE_CONTINUITY | %s", json.dumps(dict(
+                day=day, symbols=len(report_rows), tested_open=sum(m["tested_open"] for m in metrics),
+                missing=sum(m["missing_first_check"] for m in metrics),
+                recovered=sum(m["recovered"] for m in metrics),
+                market_unknown=sum(m["market_unknown"] for m in metrics),
+                data_unverified=sum(m["data_unverified"] for m in metrics))))
         except sqlite3.Error as exc:
             LOG.warning("PAPER_CANDLE_CONTINUITY_STORAGE_FAILED | reason=%s", type(exc).__name__)
     payload['data_coverage']=summary
