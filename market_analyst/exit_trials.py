@@ -3,6 +3,7 @@ from datetime import datetime,timedelta
 import json
 from math import isfinite
 from .paper_statistics import summarize
+from . import phase4_exit
 
 POLICIES=('baseline','partial_1r','breakeven_1r')
 
@@ -13,6 +14,7 @@ LOCK_POLICY = 'lock_half_r_after_1_5r'
 
 
 def initialize(db):
+    phase4_exit.initialize(db)
     db.execute("""CREATE TABLE IF NOT EXISTS v3_exit_trials (
         trade_id INTEGER, policy TEXT, symbol TEXT, side TEXT, opened_at TEXT,
         entry REAL, initial_stop REAL, stop REAL, tp1 REAL, tp2 REAL,
@@ -29,7 +31,7 @@ def initialize(db):
             db.execute(f'ALTER TABLE v3_exit_trials ADD COLUMN {name} {definition}')
 
 
-def admit(db,trade_id,candidate,review,now):
+def admit(db,trade_id,candidate,review,now,*,phase4=False):
     if not candidate.strategy_id.startswith(('family_v2_','instrument_v1_')):
         return
     entry=next(f['metrics']['entry_reference'] for f in review['findings'] if f['agent']=='risk_manager')
@@ -37,7 +39,10 @@ def admit(db,trade_id,candidate,review,now):
     risk=abs(entry-candidate.stop)+friction
     if not isfinite(risk) or risk<=0:
         return
-    quote=review.get('entry_audit',{}).get('cost_evidence',{})
+    audit=review.get('entry_audit',{})
+    if phase4:
+        phase4_exit.admit(db,trade_id,now,audit)
+    quote=audit.get('cost_evidence',{})
     half=quote.get('spread',0)/2 if quote.get('applied') else 0
     side=1 if candidate.side=='BUY' else -1
     for policy in (*POLICIES, LOCK_POLICY, 'atr_trail', STALL_POLICY):
@@ -55,9 +60,11 @@ def admit(db,trade_id,candidate,review,now):
             (trade_id,policy,candidate.symbol,candidate.side,now.isoformat(),entry,candidate.stop,
              candidate.stop,tp1,tp2,friction,risk,half,candidate.atr))
 
-def observe(db,symbol,candles,now,bar_seconds):
+def observe(db,symbol,candles,now,bar_seconds,*,candle_source=None):
     db.row_factory=__import__('sqlite3').Row
-    rows=db.execute("SELECT * FROM v3_exit_trials WHERE symbol=? AND status='OPEN'",(symbol,)).fetchall()
+    rows=db.execute("""SELECT t.*,c.trade_id AS phase4_id,c.source AS phase4_source
+                       FROM v3_exit_trials t LEFT JOIN phase4_exit_cohort c ON t.trade_id=c.trade_id
+                       WHERE t.symbol=? AND t.status='OPEN'""",(symbol,)).fetchall()
     stamps=[b.timestamp for b in candles]
     if stamps!=sorted(set(stamps)):
         return
@@ -69,6 +76,13 @@ def observe(db,symbol,candles,now,bar_seconds):
             if (bar.timestamp<opened or bar.timestamp+timedelta(seconds=bar_seconds)>now
                     or row['last_bar'] and bar.timestamp<=datetime.fromisoformat(row['last_bar'])):
                 continue
+            if row['phase4_id'] is not None:
+                issue = phase4_exit.path_issue(row, bar.timestamp, opened, bar_seconds, candle_source)
+                if issue:
+                    db.execute("""UPDATE v3_exit_trials SET status='AMBIGUOUS',closed_at=?,
+                                  exit_reason=? WHERE trade_id=? AND policy=?""",
+                               (now.isoformat(),issue,row['trade_id'],row['policy']))
+                    break
             # Candle sources are mid OHLC; observed entry half-spread is an explicit
             # constant EXIT spread assumption, never a measured future spread.
             offset=-side*row['half_spread']
@@ -128,6 +142,10 @@ def observe(db,symbol,candles,now,bar_seconds):
                 if side*(close-row['entry']) >= row['risk']+row['friction']:
                     level=close-side*1.5*row['entry_atr']
                     row['stop']=max(row['stop'],level) if side==1 else min(row['stop'],level)
+            if row['phase4_id'] is not None and row['policy']=='baseline' and status=='OPEN':
+                favorable=high if side==1 else low
+                phase4_exit.observe_baseline_bar(db,row['trade_id'],
+                    (side*(favorable-row['entry'])-row['friction'])/row['risk'])
             row['last_bar']=bar.timestamp.isoformat()
             closed=(bar.timestamp+timedelta(seconds=bar_seconds)).isoformat() if status!='OPEN' else None
             db.execute("""UPDATE v3_exit_trials SET stop=?,partial=?,realized_r=?,protected=?,
