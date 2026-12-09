@@ -872,7 +872,18 @@ def _paper_only_finalization(pending, counts, quality_counts, *, provider=None,
     from .market_groups import interleave_candidates, group_for
     directional = approved = 0
     entry_lab = None
+    phase3_lab = None
     from .agents.runtime import PaperJournal
+    if (isinstance(journal, PaperJournal) and journal.team_lab
+            and os.getenv("V3_INSTRUMENT_STRATEGIES_ENABLED", "false").lower() == "true"
+            and os.getenv("V3_REFERENCE_DEMO_ENABLED", "false").lower() == "true"):
+        try:
+            from .phase3_entry import enabled as phase3_enabled
+            if phase3_enabled():
+                from .phase3_lab import Phase3Lab
+                phase3_lab = Phase3Lab(journal.path)
+        except Exception:
+            LOG.exception("PAPER_PHASE3_INITIALIZATION_FAILED")
     if (os.getenv("V3_INSTRUMENT_STRATEGIES_ENABLED","false").lower()=="true"
             and os.getenv("V3_ENTRY_EXPERIMENTS_ENABLED","true").lower()=="true"
             and isinstance(journal,PaperJournal) and journal.team_lab):
@@ -910,6 +921,11 @@ def _paper_only_finalization(pending, counts, quality_counts, *, provider=None,
                 if journal is not None:
                     journal.record_review(result, datetime.now(UTC))
                 LOG.exception("V3_FAMILY_EVALUATION_FAILED | symbol=%s", analysis.asset)
+            if phase3_lab is not None:
+                try:
+                    phase3_lab.evaluate(item.get("snapshot"), result, provider, datetime.now(UTC))
+                except Exception:
+                    LOG.exception("PAPER_PHASE3_SYMBOL_FAILED | symbol=%s", analysis.asset)
             if entry_lab is not None:
                 try:
                     entry_lab.evaluate(item.get("snapshot"),now=datetime.now(UTC),provider=provider,
@@ -948,6 +964,11 @@ def _paper_only_finalization(pending, counts, quality_counts, *, provider=None,
             LOG.info("V3_ENTRYLAB_SCAN | %s",json.dumps(entry_lab.report(datetime.now(UTC)),allow_nan=False))
         except Exception:
             LOG.exception("V3_ENTRYLAB_REPORT_FAILED")
+    if phase3_lab is not None:
+        try:
+            LOG.info("PAPER_PHASE3_SCAN | %s", json.dumps(phase3_lab.report(datetime.now(UTC)), allow_nan=False))
+        except Exception:
+            LOG.exception("PAPER_PHASE3_REPORT_FAILED")
     delivery = {"attempted": 0, "sent": 0, "failed": 0}
     if journal is not None and os.getenv("V2_TELEGRAM_ENABLED", "false").lower() == "true":
         try:
