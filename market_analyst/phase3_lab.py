@@ -1,0 +1,153 @@
+"""Paired forward observations and isolated paper trades for the Phase 3 hypothesis."""
+from collections import Counter
+from contextlib import closing
+from datetime import UTC, timedelta
+import json
+import logging
+from pathlib import Path
+import sqlite3
+
+from .agents.runtime import PaperJournal, timestamp
+from .candle_health import series_health
+from .entry_policies import STRUCTURE_POLICY
+from .instrument_strategies import propose
+from .models import Timeframe
+from .phase3_entry import VERSION, execute, observed_quote, plan
+
+LOG = logging.getLogger(__name__)
+M5 = timedelta(minutes=5)
+
+
+class Phase3Lab:
+    def __init__(self, parent_path):
+        self.path = Path(parent_path).with_name(VERSION + ".sqlite3")
+        self.journal = PaperJournal(self.path, team_lab=False)
+        self.scan = Counter()
+        with closing(sqlite3.connect(self.path, timeout=5)) as db, db:
+            db.execute("""CREATE TABLE IF NOT EXISTS phase3_pairs (
+                candidate_id TEXT PRIMARY KEY, symbol TEXT NOT NULL, family TEXT,
+                candle_at TEXT NOT NULL, seen_at TEXT NOT NULL, baseline_open INTEGER,
+                shadow_state TEXT NOT NULL, trade_id INTEGER, evidence TEXT NOT NULL)""")
+            db.execute("CREATE INDEX IF NOT EXISTS phase3_pairs_seen ON phase3_pairs(seen_at)")
+
+    def evaluate(self, snapshot, baseline, provider, now):
+        series = getattr(snapshot, "series", {}).get(Timeframe.M5)
+        bars = tuple(getattr(series, "candles", ()))
+        if not bars or bars[-1].timestamp.utcoffset() is None:
+            self.scan["unkeyed_data"] += 1
+            return
+        symbol = snapshot.symbol
+        candle_at = bars[-1].timestamp.astimezone(UTC).isoformat()
+        candidate_id = f"{VERSION}:{symbol}:{candle_at}"
+        # Consume only new full, valid bars and never resolve a trade over a missing path.
+        health = series_health(series, symbol, Timeframe.M5, now, collect_closed_stamps=True)
+        if health.get("continuity_closed_stamps"):
+            self._observe(symbol, series.provider, bars, now)
+        old_evidence = baseline.get("strategy_evidence") or {}
+        base = dict(side=baseline.get("side"), decision=baseline.get("decision"),
+                    opened=baseline.get("paper_opened"), blockers=baseline.get("blockers", []),
+                    strategy=baseline.get("strategy_id"), checks=old_evidence.get("checks", {}))
+        if "FAMILY_EVALUATION_FAILED" in base["blockers"]:
+            base["opened"] = None
+        with closing(sqlite3.connect(self.path, timeout=5)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            prior = db.execute("""SELECT baseline_open,shadow_state FROM phase3_pairs
+                                  WHERE candidate_id=?""", (candidate_id,)).fetchone()
+            prior_open = prior[0] if prior else None
+            combined = 1 if prior_open == 1 or base["opened"] is True else (
+                0 if prior_open == 0 or base["opened"] is False else None)
+            if prior and prior[1] not in {"WAIT_QUOTE", "VETO_RETRY_DATA"}:
+                if combined != prior_open:
+                    db.execute("UPDATE phase3_pairs SET baseline_open=? WHERE candidate_id=?",
+                               (combined, candidate_id))
+                    LOG.info("PAPER_PHASE3_BASELINE_UPDATE | %s",
+                             json.dumps(dict(candidate_id=candidate_id, baseline=base)))
+                return
+            proposal = plan(snapshot, now)
+            shadow = proposal
+            trade = None
+            quote = {}
+            if proposal["state"] == "TRIGGERED":
+                quote = observed_quote(provider, snapshot, now)
+                shadow, trade = execute(proposal, symbol, quote)
+            elif proposal["reason"].startswith(("STRATEGY_STALE_", "STRATEGY_RECENT_DATA_GAP_",
+                                                "STRATEGY_HISTORY_INSUFFICIENT_")):
+                shadow = dict(proposal, state="VETO_RETRY_DATA")
+
+            # #79 is recorded at the planner boundary; the main baseline is the actual decision.
+            v4 = propose(snapshot, now=now, entry_policy=STRUCTURE_POLICY)
+            v4_ev = v4["evidence"]
+            comparison = dict(candidate_id=candidate_id, version=VERSION, symbol=symbol,
+                              family=v4["group"], at=now.isoformat(), candle_at=candle_at,
+                              baseline=base, shadow=shadow, v4_planner=dict(accepted=v4["accepted"],
+                                side=v4["side"], reason=v4["reason"], checks=v4_ev.get("checks", {})))
+            detail = json.dumps(comparison, allow_nan=False)
+            trade_id = None
+            if trade is not None:
+                costs = dict(quote, applied=True, fill_model="OBSERVED_SPREAD")
+                audit = dict(cost_evidence=costs, source=series.provider, candidate_id=candidate_id)
+                review = json.dumps(dict(strategy_id=VERSION, entry_audit=audit), allow_nan=False)
+                trade_id = db.execute("""INSERT INTO v3_paper_trades
+                    (symbol,side,opened_at,entry,original_stop,stop,tp1,review_json,friction,costs_verified,status)
+                    VALUES(?,?,?,?,?,?,?,?,?,0,'TRACKING')""",
+                    (symbol, trade.side, now.isoformat(), trade.entry, trade.stop, trade.stop,
+                     trade.target, review, trade.estimated_slippage)).lastrowid
+                db.execute("INSERT INTO v3_paper_events(trade_id,at,event,detail) VALUES(?,?,?,?)",
+                           (trade_id, now.isoformat(), "SHADOW_OPEN", candidate_id))
+            db.execute("""INSERT INTO phase3_pairs VALUES(?,?,?,?,?,?,?,?,?)
+                        ON CONFLICT(candidate_id) DO UPDATE SET
+                        seen_at=excluded.seen_at,baseline_open=excluded.baseline_open,
+                        shadow_state=excluded.shadow_state,trade_id=excluded.trade_id,evidence=excluded.evidence""",
+                       (candidate_id, symbol, v4["group"], candle_at, now.isoformat(), combined,
+                        shadow["state"], trade_id, detail))
+        self.scan[shadow["state"]] += 1
+        LOG.info("PAPER_PHASE3_PAIR | %s", detail)
+
+    def _observe(self, symbol, provider, bars, now):
+        with closing(sqlite3.connect(self.path, timeout=5)) as db, db:
+            rows = db.execute("""SELECT id,opened_at,last_bar,review_json FROM v3_paper_trades
+                                WHERE symbol=? AND status IN ('OPEN','TRACKING')""", (symbol,)).fetchall()
+            if not rows:
+                return
+            stamps = {b.timestamp for b in bars if b.timestamp + M5 <= now}
+            if not stamps:
+                return
+            newest = max(stamps)
+            for trade_id, opened, last_bar, raw_review in rows:
+                opened_at = timestamp(opened)
+                expected = timestamp(last_bar) + M5 if last_bar else opened_at.replace(
+                    minute=opened_at.minute // 5 * 5, second=0, microsecond=0)
+                if not last_bar and expected < opened_at:
+                    expected += M5
+                if expected > newest:
+                    continue
+                same_source = json.loads(raw_review)["entry_audit"]["source"] == provider
+                span = int((newest - expected) / M5) + 1
+                complete = span <= len(stamps) and all(expected + i * M5 in stamps for i in range(span))
+                if same_source and complete:
+                    continue
+                reason = "SHADOW_PRICE_PATH_GAP" if same_source else "SHADOW_PRICE_SOURCE_CHANGED"
+                db.execute("UPDATE v3_paper_trades SET status='AMBIGUOUS',closed_at=? WHERE id=?",
+                           (now.isoformat(), trade_id))
+                db.execute("INSERT INTO v3_paper_events(trade_id,at,event,detail) VALUES(?,?,?,?)",
+                           (trade_id, now.isoformat(), "AMBIGUOUS", reason))
+        self.journal.observe(symbol, bars, now, bar_seconds=300, reconcile_quiet=True)
+
+    def report(self, now):
+        with closing(sqlite3.connect(self.path, timeout=5)) as db, db:
+            db.execute("DELETE FROM phase3_pairs WHERE trade_id IS NULL AND seen_at<?",
+                       ((now - timedelta(days=7)).isoformat(),))
+            rows = db.execute("""SELECT p.family, COUNT(t.id),
+                SUM(p.baseline_open=0), SUM(p.baseline_open IS NULL),
+                SUM(p.baseline_open=0 AND t.status='CLOSED'),
+                AVG(CASE WHEN p.baseline_open=0 AND t.status='CLOSED' THEN t.net_r END),
+                SUM(p.baseline_open=0 AND t.status='AMBIGUOUS')
+                FROM phase3_pairs p JOIN v3_paper_trades t ON p.trade_id=t.id GROUP BY p.family""")
+            families = {}
+            for family, trades, extra, unknown, closed, mean, ambiguous in rows:
+                families[family] = dict(shadow_opened=trades, extra=extra or 0, baseline_unknown=unknown or 0,
+                                        extra_closed=closed or 0, extra_mean_r=mean,
+                                        extra_ambiguous=ambiguous or 0)
+            pairs = db.execute("SELECT COUNT(*) FROM phase3_pairs").fetchone()[0]
+        return dict(version=VERSION, scan=dict(self.scan), retained_pairs=pairs,
+                    families=families, promotion=False)
