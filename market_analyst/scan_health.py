@@ -54,6 +54,33 @@ def _state(provider,symbol,now):
         LOG.warning('V3_MARKET_STATE_CHECK_FAILED | symbol=%s | error_type=%s',symbol,type(exc).__name__)
         return dict(status='UNKNOWN')
 
+def _continuity_market(provider, symbol, broker, evaluated_at):
+    """Reuse verified market status even if a quote retry cleared the price cache."""
+    ig = getattr(provider, "ig", None) or provider
+    quote = getattr(getattr(ig, "_paper_quote_cache", None), "quotes", {}).get(symbol, {})
+    saved = (getattr(ig, "_scan_market_states", None) or {}).get(symbol, {})
+    live = dict(status=quote.get("market_status"), source="IG_EXISTING_BATCH",
+                checked_at=quote.get("received_at"))
+    best_age = 121
+    best = ("UNKNOWN", {})
+    for evidence in (live, saved, broker):
+        status = evidence.get("status")
+        if status in {"TRADEABLE", "DEAL_NO_EDIT"}:
+            market = "OPEN"
+        elif status in {"CLOSED", "EDITS_ONLY", "ON_AUCTION", "ON_AUCTION_NO_EDITS"}:
+            market = "CLOSED"
+        else:
+            continue
+        try:
+            age = abs((datetime.fromisoformat(evidence["checked_at"]) - evaluated_at).total_seconds())
+        except (KeyError, TypeError, ValueError):
+            continue
+        if age <= 120 and age < best_age:
+            best_age = age
+            best = (market, evidence)
+    return best
+
+
 def enrich(payload,provider,now):
     from .scan_availability import cached_status, record
     from . import candle_continuity
@@ -83,17 +110,8 @@ def enrich(payload,provider,now):
             sample = "CLOSED"
         samples.append((symbol,sample))
         if continuity_enabled:
-            market = {"READY": "OPEN", "MISSED": "OPEN", "CLOSED": "CLOSED"}.get(sample, "UNKNOWN")
-            ig = getattr(provider, "ig", None) or provider
-            quote = getattr(getattr(ig, "_paper_quote_cache", None), "quotes", {}).get(symbol, {})
-            evidence = broker or {"source": "IG_EXISTING_BATCH", "checked_at": quote.get("received_at")}
             evaluated_at = datetime.fromisoformat(row["data_evaluated_at"]) if row.get("data_evaluated_at") else now
-            try:
-                checked_at = datetime.fromisoformat(evidence["checked_at"])
-                if abs((checked_at - evaluated_at).total_seconds()) > 120:
-                    market = "UNKNOWN"
-            except (KeyError, TypeError, ValueError):
-                market = "UNKNOWN"
+            market, evidence = _continuity_market(provider, symbol, broker, evaluated_at)
             candle_health = row.pop("candle_continuity_health", {})
             candle_samples.append((symbol, market, candle_health, evidence, row.get("repair") or {},
                                    evaluated_at, row.get("data_unavailable_cause")))
