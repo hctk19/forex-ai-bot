@@ -708,6 +708,13 @@ def _scan_once_impl(
             counts["DATA_UNAVAILABLE"] += 1
             cause = _data_unavailable_cause(exc)
             unavailable_causes[profile.symbol] = cause
+            if paper_journal is not None:
+                from .phase1_measurement import record_evaluation
+                try:
+                    record_evaluation(paper_journal.path,{"side":"WAIT"},
+                        dict(symbol=profile.symbol,decision="WAIT",blockers=[cause]),datetime.now(UTC),"main")
+                except Exception:
+                    LOG.warning("PAPER_PHASE1_DATA_VETO_WRITE_FAILED | symbol=%s",profile.symbol)
             LOG.warning("%s skipped | data unavailable | root_cause=%s | detail=%s", profile.symbol, cause, exc)
         except Exception as exc:
             counts["ERROR"] += 1
