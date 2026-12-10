@@ -148,15 +148,18 @@ def _shadow(path, start, cutoff):
 def _candidates(pairs):
     if not pairs:
         return dict(coverage="NO_RECORDED_CANDIDATES", unique_candidates=None,
-                    baseline_veto_candidates=None, baseline_vetoes=None,
+                    baseline_veto_candidates=None, baseline_vetoes=None, baseline_failed_checks=None,
                     shadow_veto_candidates=None, shadow_vetoes=None, shadow_outcomes=None)
-    baseline_vetoes, shadow_vetoes, states = Counter(), Counter(), Counter()
+    baseline_vetoes, shadow_vetoes, states, failed_checks = Counter(), Counter(), Counter(), Counter()
     baseline_count = shadow_count = 0
     for row in pairs:
         evidence = json.loads(row["evidence"])
         if row["baseline_open"] == 0:
-            reasons = set(evidence.get("baseline", {}).get("blockers") or ())
+            baseline = evidence.get("baseline", {})
+            reasons = set(baseline.get("blockers") or ())
             baseline_vetoes.update(reasons)
+            failed_checks.update(key for key, passed in (baseline.get("checks") or {}).items()
+                                 if passed is False)
             baseline_count += bool(reasons)
         state = row["shadow_state"]
         states[state] += 1
@@ -165,6 +168,7 @@ def _candidates(pairs):
             shadow_vetoes[evidence["shadow"]["reason"]] += 1
     return dict(coverage="RECORDED_CANDIDATES", unique_candidates=len(pairs),
                 baseline_veto_candidates=baseline_count, baseline_vetoes=dict(baseline_vetoes),
+                baseline_failed_checks=dict(failed_checks),
                 shadow_veto_candidates=shadow_count, shadow_vetoes=dict(shadow_vetoes),
                 shadow_outcomes=dict(states))
 
