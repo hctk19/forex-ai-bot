@@ -80,7 +80,8 @@ def test_daily_counts_paired_shadow_and_istanbul_closures(tmp_path):
     with sqlite3.connect(shadow) as db:
         db.execute("""CREATE TABLE phase3_pairs(candidate_id PRIMARY KEY, family,baseline_open,shadow_state,
                     evidence,candle_at,seen_at,trade_id)""")
-        detail = json.dumps({"baseline":{"blockers":["A", "A", "B"]}, "shadow":{"reason":"RISK"}})
+        detail = json.dumps({"baseline":{"blockers":["A", "A", "B"],
+                             "checks":{"m5_body":False,"mtf_alignment":True}}, "shadow":{"reason":"RISK"}})
         insert_trade(db, 1, "EUR/USD", opened, opened+STEP, .5, None, None, 0)
         insert_trade(db, 2, "EUR/USD", opened, opened+STEP, .9, None, None, 0)
         for i, baseline, state, trade_id in ((1,0,"SHADOW_OPEN",1),(2,1,"SHADOW_OPEN",2),(3,0,"VETO",None)):
@@ -96,6 +97,7 @@ def test_daily_counts_paired_shadow_and_istanbul_closures(tmp_path):
     assert report["candidates"]["unique_candidates"] == 3
     assert report["candidates"]["baseline_vetoes"] == {"A":2,"B":2}
     assert report["candidates"]["shadow_vetoes"] == {"RISK":1}
+    assert report["candidates"]["baseline_failed_checks"] == {"m5_body":2}
     assert report["extra_shadow"]["opened"] == 1
     assert report["extra_shadow"]["mean_r"] == .5
     assert report["entry_validation"]["first"]["trade_ids"] == [1]
