@@ -30,7 +30,10 @@ def enabled():
 def _stamp(raw):
     if not raw:
         return None
-    stamp = datetime.fromisoformat(raw)
+    try:
+        stamp = datetime.fromisoformat(raw)
+    except (TypeError, ValueError):
+        return None
     return stamp if stamp.utcoffset() is not None else None
 
 
@@ -134,7 +137,7 @@ def _shadow(path, start, cutoff):
         pairs = db.execute("""SELECT family, baseline_open, shadow_state, evidence, candle_at, seen_at
             FROM phase3_pairs WHERE candle_at>=? AND candle_at<?""",
             ((start-STEP).isoformat(), (cutoff-STEP).isoformat())).fetchall()
-        pairs = [p for p in pairs if _stamp(p["seen_at"]) < cutoff]
+        pairs = [p for p in pairs if _in_day(_stamp(p["seen_at"]), start, cutoff)]
         extras = _trades(db, "JOIN phase3_pairs p ON p.trade_id=t.id AND p.baseline_open=0")
         unknown = db.execute("""SELECT COUNT(*) FROM phase3_pairs
             WHERE trade_id IS NOT NULL AND baseline_open IS NULL AND seen_at>=? AND seen_at<?""",
