@@ -1,0 +1,146 @@
+"""Scheduled PAPER summaries over the existing Telegram transport."""
+from collections import Counter
+from contextlib import closing
+from datetime import UTC, datetime, time, timedelta
+import json
+import logging
+import os
+from pathlib import Path
+import sqlite3
+from zoneinfo import ZoneInfo
+
+from .quiet_hours import quiet_seconds
+
+LOG = logging.getLogger(__name__)
+ISTANBUL = ZoneInfo("Europe/Istanbul")
+FLAG = "PAPER_REPORTS_TELEGRAM_ENABLED"
+FOUR_HOURS = timedelta(hours=4)
+
+
+def enabled():
+    return all(os.getenv(key, "").lower() == "true"
+               for key in (FLAG, "V2_TELEGRAM_ENABLED"))
+
+
+def _previous_weekday(day):
+    day -= timedelta(days=1)
+    while day.weekday() >= 5:
+        day -= timedelta(days=1)
+    return day
+
+
+def _last_window(local):
+    boundary = local.replace(hour=local.hour // 4 * 4, minute=0, second=0, microsecond=0)
+    start = boundary - FOUR_HOURS
+    if start.weekday() >= 5:
+        start = datetime.combine(_previous_weekday(local.date()), time(20), ISTANBUL)
+    return start, start + FOUR_HOURS
+
+
+def _r(value):
+    return f"{value:+.2f}R" if value is not None else "—"
+
+
+def _stop(metric):
+    if not metric["measured"]:
+        return "ölçülemeyen=" + str(metric["unknown"])
+    return f"{metric['stops']}/{metric['measured']} | ölçülemeyen={metric['unknown']}"
+
+
+def _daily_text(report):
+    paper, extra, candidates = (report[k] for k in ("paper", "extra_shadow", "candidates"))
+    sample = report["entry_validation"]
+    pf = f"{paper['profit_factor']:.2f}" if paper["profit_factor"] is not None else "—"
+    lines = [f"📋 PAPER günlük rapor · {report['day']} TSİ",
+             f"Aday: {candidates['unique_candidates'] if candidates['unique_candidates'] is not None else 'veri yok'}",
+             f"Ana paper: {paper['opened']} açılış, {paper['closed']} kesin kapanış | {_r(paper['total_r'])}",
+             f"Kâr faktörü: {pf} | Maksimum düşüş: {paper['max_drawdown_r']:.2f}R | Belirsiz: {paper['ambiguous']}",
+             f"İlk 15 dk stop (M5): {_stop(paper['early_stop_m5'])}",
+             f"Ek gölge: {extra['opened']} açılış, {extra['closed']} kesin kapanış | ortalama {_r(extra['mean_r'])}",
+             f"Gölge doğrulama: {sample['first']['closed']}/20 + {sample['forward']['closed']}/20"]
+    names = dict(forex="Forex", indices="Endeks", energy="Enerji", metals="Metal")
+    for key, row in report.get("families", {}).items():
+        a, m, x = (row[k] for k in ("candidates", "paper", "extra_shadow"))
+        if a["unique_candidates"] is None and not any((m["opened"], m["closed"], x["opened"], x["closed"])):
+            continue
+        lines.append(f"{names.get(key, key)} | aday {a['unique_candidates'] if a['unique_candidates'] is not None else '—'}"
+                     f" | ana {m['opened']} açılış, {_r(m['total_r'])} | ek {x['opened']} açılış")
+    for label, key in (("Ana veto", "baseline_vetoes"), ("Gölge veto", "shadow_vetoes")):
+        if candidates.get(key):
+            parts = ", ".join(f"{reason} ×{count}" for reason, count in Counter(candidates[key]).most_common(4))
+            lines.append(f"{label}: {parts}")
+    return "\n".join(lines)
+
+
+def _shadow_text(path, start, end):
+    from .phase3_entry import VERSION
+    shadow = Path(path).with_name(VERSION + ".sqlite3").resolve()
+    lines = [f"🔎 Gölge PAPER · {start:%d.%m %H:%M}–{end:%d.%m %H:%M} TSİ"]
+    if not shadow.is_file():
+        return "\n".join(lines + ["Bu aralık için gölge kayıtlarına ulaşılamadı."])
+    bounds = (start.astimezone(UTC).isoformat(), end.astimezone(UTC).isoformat())
+    with closing(sqlite3.connect(shadow.as_uri()+"?mode=ro", uri=True, timeout=3)) as db:
+        rows = db.execute("""SELECT t.id,t.symbol,t.side,t.opened_at,t.closed_at,t.status,t.net_r,
+                                  t.entry,t.original_stop,t.tp1,p.baseline_open
+            FROM v3_paper_trades t JOIN phase3_pairs p ON p.trade_id=t.id
+            WHERE (t.opened_at>=? AND t.opened_at<?) OR (t.closed_at>=? AND t.closed_at<?)
+            ORDER BY t.opened_at,t.id""", (*bounds, *bounds)).fetchall()
+        candidates = db.execute("""SELECT COUNT(*) FROM phase3_pairs
+                 WHERE seen_at>=? AND seen_at<?""", bounds).fetchone()[0]
+    events = []
+    opens = closes = ambiguous = 0
+    for tid, symbol, side, opened, closed, status, result, entry, stop, target, baseline in rows:
+        if bounds[0] <= opened < bounds[1]:
+            opens += 1
+            label = {0: "ek aday", 1: "ana paper da açtı"}.get(baseline, "ana karar teyitsiz")
+            events.append((opened, f"#{tid} {symbol} {side} açıldı ({label})"
+                           f" | giriş {entry:.7g} | SL {stop:.7g} | TP {target:.7g}"))
+        if closed and bounds[0] <= closed < bounds[1]:
+            definite = status == "CLOSED" and result is not None
+            closes += definite
+            ambiguous += not definite
+            events.append((closed, f"#{tid} {symbol} {side} "
+                           + (f"kapandı | {_r(result)}" if definite else "belirsiz kapanış")))
+    lines.append(f"{candidates} kayıtlı aday | {opens} açılış | {closes} kesin kapanış | {ambiguous} belirsiz")
+    for stamp, event in sorted(events):
+        local = datetime.fromisoformat(stamp).astimezone(ISTANBUL)
+        lines.append(f"{local:%H:%M} {event}")
+    return "\n".join(lines)
+
+
+def _claim_and_deliver(db, key, now, build, notify):
+    if db.execute("SELECT 1 FROM paper_report_telegram WHERE report_key=?", (key,)).fetchone():
+        return
+    message = build()
+    with db:
+        claimed = db.execute("INSERT OR IGNORE INTO paper_report_telegram VALUES(?,?,'SENDING')",
+                             (key, now.isoformat())).rowcount
+    if not claimed:
+        return
+    delivered = False
+    try:
+        delivered = notify(message, symbol="PAPER_REPORT", decision="PAPER_REPORT") is True
+    except Exception:
+        LOG.exception("PAPER_REPORT_TELEGRAM_EXCEPTION | key=%s", key)
+    with db:
+        db.execute("UPDATE paper_report_telegram SET status=? WHERE report_key=?",
+                   ("SENT" if delivered else "UNCONFIRMED", key))
+    LOG.info("PAPER_REPORT_TELEGRAM | key=%s | sent=%s", key, delivered)
+
+
+def publish(path, now, notify):
+    """One summary per finished window and one archived daily report per date."""
+    if not enabled() or quiet_seconds(now):
+        return
+    local = now.astimezone(ISTANBUL)
+    start, end = _last_window(local)
+    day = _previous_weekday(local.date()).isoformat()
+    with closing(sqlite3.connect(path, timeout=5)) as db:
+        db.execute("""CREATE TABLE IF NOT EXISTS paper_report_telegram (
+            report_key TEXT PRIMARY KEY, attempted_at TEXT NOT NULL, status TEXT NOT NULL)""")
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='phase5_daily_reports'").fetchone():
+            row = db.execute("""SELECT payload FROM phase5_daily_reports
+                              WHERE kind='FINAL' AND day=?""", (day,)).fetchone()
+            if row:
+                _claim_and_deliver(db, "DAILY:"+day, now, lambda: _daily_text(json.loads(row[0])), notify)
+        _claim_and_deliver(db, "SHADOW:"+start.isoformat(), now, lambda: _shadow_text(path, start, end), notify)

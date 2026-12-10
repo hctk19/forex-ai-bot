@@ -862,6 +862,12 @@ def _scan_once_impl(
         except Exception:
             LOG.exception("PAPER_PHASE5_DAILY_FAILED")
         try:
+            from . import paper_report_telegram
+            if getattr(paper_journal, "team_lab", False):
+                paper_report_telegram.publish(paper_journal.path, datetime.now(UTC), _notify)
+        except Exception:
+            LOG.exception("PAPER_REPORT_TELEGRAM_FAILED")
+        try:
             LOG.info('V3_PAPER_PERFORMANCE | %s', json.dumps(paper_journal.metrics(), allow_nan=False))
             paper_journal.log_diagnostics()
             LOG.info('V3_POSITION_NOTEBOOK | path=%s', paper_journal.export_notebook())
