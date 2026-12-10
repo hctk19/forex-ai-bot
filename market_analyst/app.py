@@ -856,6 +856,12 @@ def _scan_once_impl(
         LOG.info("DATA_UNAVAILABLE_ROOT_CAUSES | %s", json.dumps(unavailable_causes, ensure_ascii=False, sort_keys=True))
     if paper_journal is not None:
         try:
+            from . import phase5_daily
+            if getattr(paper_journal, "team_lab", False) and phase5_daily.enabled():
+                phase5_daily.publish(paper_journal.path, datetime.now(UTC))
+        except Exception:
+            LOG.exception("PAPER_PHASE5_DAILY_FAILED")
+        try:
             LOG.info('V3_PAPER_PERFORMANCE | %s', json.dumps(paper_journal.metrics(), allow_nan=False))
             paper_journal.log_diagnostics()
             LOG.info('V3_POSITION_NOTEBOOK | path=%s', paper_journal.export_notebook())
