@@ -76,7 +76,8 @@ def _chase_retest_checks(bars, breakout_index, side, level, profile):
                 and all(side*(bar.close-level)>0 for bar in bars[breakout_index+1:]))
 
 
-def _pattern(name,p,histories,side,vol,now,entry_policy=None):
+def _pattern(name,p,histories,side,vol,now,entry_policy=None,prior_chase_skips=frozenset()):
+    from .scarcity import RETEST, confirmed_retest_checks
     from .models import Timeframe
     m5,m15,h1=(histories[tf] for tf in (Timeframe.M5,Timeframe.M15,Timeframe.H1))
     last,previous=m5[-1],m5[-2]
@@ -154,7 +155,7 @@ def _pattern(name,p,histories,side,vol,now,entry_policy=None):
         # arbitrary exactly-three-bar choreography, or accept a failed hold.
         # A closed retest bar can also confirm beyond the preceding bar's extreme.
         # A closed opening-range retest may itself confirm the break.
-        same_bar_retest = name == "break_retest" or entry_policy in (None, "chase_retest")
+        same_bar_retest = name == "break_retest" or entry_policy in (None, "chase_retest", RETEST)
         latest_break = len(m5) - (2 if same_bar_retest else 3)
         for break_index in range(latest_break,max(p.breakout_lookback,len(m5)-p.pullback_lookback-3)-1,-1):
             old=m5[break_index-p.breakout_lookback:break_index]
@@ -170,7 +171,7 @@ def _pattern(name,p,histories,side,vol,now,entry_policy=None):
                 touched=(level-.6*vol<=b.low<=level+.2*vol if side==1 else
                          level-.2*vol<=b.high<=level+.6*vol)
                 held=all(side*(x.close-level)>0 for x in m5[i:-1])
-                if name == "opening_range" and i == len(m5)-1 and retests and entry_policy != "chase_retest":
+                if name == "opening_range" and i == len(m5)-1 and retests and entry_policy not in ("chase_retest", RETEST):
                     continue
                 if name == "opening_range" and i == len(m5)-1:
                     # Require the final bar to open on the broken side and
@@ -184,6 +185,8 @@ def _pattern(name,p,histories,side,vol,now,entry_policy=None):
             if entry_policy == "chase_retest":
                 pattern_checks.update(_chase_retest_checks(m5, break_index, side, level, p))
                 pattern_checks["fresh_exact_retest"] &= bool(retests) and retests[-1] == len(m5)-1
+            if entry_policy == RETEST:
+                pattern_checks.update(confirmed_retest_checks(m5, break_index, side, level, opening, prior_chase_skips))
             candidates.append((sum(not v for v in pattern_checks.values()),pattern_checks,level,
                                break_index,retests[-1] if retests else None))
         if not candidates:
@@ -227,8 +230,9 @@ def _pattern(name,p,histories,side,vol,now,entry_policy=None):
         info=apply_pattern(info,name,p,histories,side,vol,entry_policy)
     return info
 
-def propose(snapshot,*,now,entry_policy=None):
+def propose(snapshot,*,now,entry_policy=None,prior_chase_skips=frozenset()):
     from .models import Timeframe
+    from .scarcity import RETEST
     symbol=getattr(snapshot,"symbol",None)
     try:p=get_profile(symbol)
     except KeyError:
@@ -269,13 +273,16 @@ def propose(snapshot,*,now,entry_policy=None):
     attempts=[]
     models=(PLAYBOOKS[p.group],) if entry_policy==STRUCTURE_POLICY else p.playbooks
     for model in models:
-        if entry_policy == "chase_retest" and model not in ("break_retest","opening_range"):
+        if entry_policy in ("chase_retest", RETEST) and model not in ("break_retest","opening_range"):
             continue
         for side in (1,-1):
             if entry_policy==STRUCTURE_POLICY:
                 pattern=structure_pattern(p,histories,side,vol,now)
             else:
-                pattern=_pattern(model,p,histories,side,vol,now,**(dict(entry_policy=entry_policy) if entry_policy is not None else {}))
+                options = dict(entry_policy=entry_policy) if entry_policy is not None else {}
+                if entry_policy == RETEST:
+                    options["prior_chase_skips"] = prior_chase_skips
+                pattern=_pattern(model,p,histories,side,vol,now,**options)
             passed=all(pattern["checks"].values())
             failed=[k for k,v in pattern["checks"].items() if not v]
             attempts.append(dict(model=model,side=pattern["side"],passed=passed,
