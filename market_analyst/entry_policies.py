@@ -2,6 +2,7 @@
 from dataclasses import asdict, dataclass
 from hashlib import sha256
 import json
+from .scarcity import RETEST
 
 VERSION = "entrylab_v1"
 STRUCTURE_POLICY = "v4_family_structure"
@@ -20,6 +21,7 @@ POLICIES = {
     STRUCTURE_POLICY: EntryPolicy(structural_stop=True),
     "v4_pullback_context": EntryPolicy(),
     "chase_retest": EntryPolicy(),
+    RETEST: EntryPolicy(),
     "pullback_ema_reclaim_body": EntryPolicy(),
     "retest_efficiency_quality": EntryPolicy(),
     "candle_confirmation": EntryPolicy(candle_confirmation=True),
@@ -28,7 +30,7 @@ POLICIES = {
     "structural_stop": EntryPolicy(structural_stop=True),
     "combined": EntryPolicy(True, True, True, True),
 }
-LABELS = dict(v4_family_structure="Dort aile, dort fiyat yapisi",v4_pullback_context="V4 geri cekilme: H1 verimliligi yerine iki yonlu kapanis",chase_retest='Uzatma sonrasi bolge geri testi',pullback_ema_reclaim_body='Kucuk mumda EMA geri alimi',retest_efficiency_quality='Teyitli geri testte H1 verimliligi kalite notu',pullback_followthrough="Geri cekilmede iki kapanis teyidi",baseline="Mevcut kurallar",candle_confirmation="Fitil / mum teyidi",
+LABELS = dict(confirmed_chase_retest="Teyitli kırılım sonrası kotasyonlu ilk geri test", v4_family_structure="Dort aile, dort fiyat yapisi",v4_pullback_context="V4 geri cekilme: H1 verimliligi yerine iki yonlu kapanis",chase_retest='Uzatma sonrasi bolge geri testi',pullback_ema_reclaim_body='Kucuk mumda EMA geri alimi',retest_efficiency_quality='Teyitli geri testte H1 verimliligi kalite notu',pullback_followthrough="Geri cekilmede iki kapanis teyidi",baseline="Mevcut kurallar",candle_confirmation="Fitil / mum teyidi",
               early_trigger="Erken tetikleyici",neutral_m15="Notr M15 toparlanmasi",
               structural_stop="Yapiya gore stop",combined="Dort degisiklik birlikte")
 
@@ -36,6 +38,10 @@ def experiment_evidence(policy):
     config = dict(asdict(POLICIES[policy]),parameters=dict(PARAMETERS))
     if policy in ("chase_retest", "pullback_ema_reclaim_body"):
         config["isolated_hypothesis_version"] = 1
+    if policy == RETEST:
+        from .scarcity import MAX_WAIT_BARS
+        config["confirmed_retest"] = dict(max_wait_bars=MAX_WAIT_BARS, prior_baseline_chase_skip=True,
+                                        first_retest_only=True, quote_after_close=True)
     if policy == STRUCTURE_POLICY:
         from .structure_entry import PARAMETERS as structure_parameters
         config["family_structure_revision"] = 1
