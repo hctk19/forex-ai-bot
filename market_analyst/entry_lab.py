@@ -200,6 +200,8 @@ def read_report(parent_path,*,now=None):
                 immediate_total_r=sum(x for x,y in paired), retest_total_r=sum(y for x,y in paired),
                 horizon_m5=24, wait_m5=6, exit_rule="FIRST_TP1_OR_SL_OR_HORIZON", no_fill_r=0)
         for policy in POLICIES:
+            if policy == RETEST and not lane_path(parent_path, policy).exists():
+                continue
             observed,opened,errors=db.execute(
                 "SELECT COUNT(*),COALESCE(SUM(opened),0),COALESCE(SUM(decision='ERROR'),0) "
                 "FROM entry_observations WHERE policy=? AND at>=?",(policy,since)).fetchone()
