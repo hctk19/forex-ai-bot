@@ -45,7 +45,7 @@ def interleave_candidates(pending):
     return result
 
 
-def refresh_scan_order(profiles, now):
+def refresh_scan_order(profiles, now, *, repair_priority=None):
     """Rotate non-FX retry priority; all profiles still receive full analysis."""
     buckets = {group:[] for group in GROUPS+('unknown',)}
     for profile in profiles:
@@ -56,7 +56,13 @@ def refresh_scan_order(profiles, now):
         items = buckets[group]
         if items:
             offset = (slot*(8 if group=='forex' else 2)) % len(items)
-            buckets[group] = items[offset:]+items[:offset]
+            rotated = items[offset:]+items[:offset]
+            if repair_priority:
+                lead = max(rotated, key=lambda item: repair_priority.get(item.symbol, 0))
+                if lead.symbol in repair_priority:
+                    rotated.remove(lead)
+                    rotated.insert(0, lead)
+            buckets[group] = rotated
     queues = [deque(items) for items in buckets.values()]
     result = []
     while any(queues):
