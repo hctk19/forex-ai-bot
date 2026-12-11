@@ -10,6 +10,7 @@ from .agents.runtime import PaperJournal, relevant_calendar_events
 from .entry_policies import VERSION, POLICIES, LABELS
 from .models import Timeframe
 from . import retest_study
+from .scarcity import RETEST, earlier_chase_skips, enabled as scarcity_enabled
 
 LOG=logging.getLogger(__name__)
 
@@ -57,7 +58,8 @@ class EntryLab:
     def __init__(self,parent_path):
         self.parent_path=Path(parent_path)
         self.path=ledger_path(parent_path)
-        self.journals={p:ExperimentJournal(parent_path,p) for p in POLICIES}
+        self.journals={p:ExperimentJournal(parent_path,p) for p in POLICIES
+                       if p != RETEST or scarcity_enabled()}
         self.evaluated_symbols=set()
         self.new_observations=Counter()
         with closing(sqlite3.connect(self.path)) as db,db:
@@ -89,7 +91,9 @@ class EntryLab:
             existing={p for (p,) in db.execute(
                 "SELECT policy FROM entry_observations WHERE symbol=? AND candle_at=?",
                 (symbol,candle_at))}
-        pending=[p for p in POLICIES if p not in existing]
+            prior_skips = (earlier_chase_skips(db, symbol, bars[-1].timestamp)
+                           if RETEST in self.journals and RETEST not in existing else frozenset())
+        pending=[p for p in self.journals if p not in existing]
         series_provider = snapshot.get(Timeframe.M5).provider
         if symbol in retest_study.SYMBOLS:
             with closing(sqlite3.connect(self.path)) as db, db:
@@ -106,10 +110,16 @@ class EntryLab:
                     LOG.info("V3_RETEST_PAIR | symbol=%s | baseline_id=%s | %s", symbol, tid, outcome)
         if not pending:return
         from .v4_validation import initialize as initialize_v4, record_additional
-        proposals={p:propose(snapshot,now=now,entry_policy=p) for p in pending}
+        proposals={p:propose(snapshot,now=now,entry_policy=p,
+                             **({"prior_chase_skips": prior_skips} if p == RETEST else {}))
+                   for p in pending}
         # One immutable cached quote for all lanes; never spend extra REST budget.
         observed=(capture_quote(provider,snapshot,now,allow_http=False)
-                  if provider is not None and any(p["accepted"] for p in proposals.values()) else None)
+                  if provider is not None and any(p["accepted"] for name,p in proposals.items() if name != RETEST) else None)
+        retest_quote = observed
+        if provider is not None and RETEST in proposals and proposals[RETEST]["accepted"]:
+            from .phase3_entry import observed_quote
+            retest_quote = observed_quote(provider, snapshot, now)
         with closing(sqlite3.connect(self.path)) as db,db:
             initialize_v4(db,now)
         for policy in pending:
@@ -121,11 +131,17 @@ class EntryLab:
                     related_events=relevant_calendar_events(symbol,calendar_batch or ()),
                     news_sources_verified=news_sources_verified,
                     instrument_mode=True,news_context=news_context,
-                    entry_policy=policy,quote_evidence=observed)
+                    entry_policy=policy,quote_evidence=retest_quote if policy == RETEST else observed,
+                    **({"prior_chase_skips": prior_skips} if policy == RETEST else {}))
             except Exception:
                 LOG.exception("V3_ENTRYLAB_EVALUATION_FAILED | policy=%s | symbol=%s",policy,symbol)
                 result=dict(side="WAIT",decision="ERROR",paper_opened=False,
                             blockers=["ENTRYLAB_EVALUATION_FAILED"])
+            if policy == RETEST and set(result.get("blockers", [])) & {
+                "ENTRYLAB_REALTIME_QUOTE_REQUIRED", "ENTRYLAB_QUOTE_STALE_OR_UNVERIFIED",
+                "ENTRYLAB_POST_RETEST_QUOTE_REQUIRED",
+            }:
+                continue  # Allow a quote retry while this same retest candle remains current.
             with closing(sqlite3.connect(self.path)) as db,db:
                 db.execute("INSERT OR IGNORE INTO entry_observations VALUES(?,?,?,?,?,?,?,?,?)",
                     (policy,symbol,candle_at,now.isoformat(),result["side"],result["decision"],
@@ -151,7 +167,7 @@ class EntryLab:
 
     def report(self,now):
         report=read_report(self.parent_path,now=now)
-        report["scan"]=dict(symbols=len(self.evaluated_symbols),lanes=len(POLICIES),
+        report["scan"]=dict(symbols=len(self.evaluated_symbols),lanes=len(self.journals),
                             new_observations=dict(self.new_observations))
         return report
 
@@ -184,6 +200,8 @@ def read_report(parent_path,*,now=None):
                 immediate_total_r=sum(x for x,y in paired), retest_total_r=sum(y for x,y in paired),
                 horizon_m5=24, wait_m5=6, exit_rule="FIRST_TP1_OR_SL_OR_HORIZON", no_fill_r=0)
         for policy in POLICIES:
+            if policy == RETEST and not lane_path(parent_path, policy).exists():
+                continue
             observed,opened,errors=db.execute(
                 "SELECT COUNT(*),COALESCE(SUM(opened),0),COALESCE(SUM(decision='ERROR'),0) "
                 "FROM entry_observations WHERE policy=? AND at>=?",(policy,since)).fetchone()

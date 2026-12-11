@@ -443,7 +443,15 @@ def _scan_once_impl(
     pending_analyses: list[dict[str, object]] = []
     group_refresh_attempts = {}
     from .market_groups import refresh_scan_order
-    scan_profiles = profiles if final_ai_enabled else refresh_scan_order(profiles, scan_started_at)
+    from .scarcity import enabled as scarcity_enabled, repair_streaks
+    if not final_ai_enabled and paper_journal is not None and scarcity_enabled():
+        priority = repair_streaks(provider, scan_started_at)
+        scan_profiles = refresh_scan_order(profiles, scan_started_at, repair_priority=priority)
+        LOG.info("PAPER_REPAIR_PRIORITY | %s", json.dumps(dict(
+            eligible_miss_streaks=priority,
+            first_symbols=[p.symbol for p in scan_profiles[:8]]), allow_nan=False))
+    else:
+        scan_profiles = profiles if final_ai_enabled else refresh_scan_order(profiles, scan_started_at)
     if paper_journal is not None and not final_ai_enabled:
         from .paper_quotes import prepare_quotes
         prepare_quotes(provider,tuple(profile.symbol for profile in profiles))

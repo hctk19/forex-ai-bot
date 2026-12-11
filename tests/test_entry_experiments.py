@@ -291,7 +291,8 @@ class ForwardEntryLab(unittest.TestCase):
         proof["entry_experiment"]=dict(proof["entry_experiment"],fingerprint="changed")
         self.assertFalse(evaluate(replace(c,strategy_evidence=proof)).passed)
 
-    def test_all_48_assets_reach_all_six_lanes(self):
+    @patch.dict(os.environ, {"PAPER_SCARCITY_EXPERIMENTS_ENABLED": "true"})
+    def test_all_48_assets_reach_all_enabled_lanes(self):
         with tempfile.TemporaryDirectory() as tmp:
             lab=EntryLab(Path(tmp)/"main.db")
             for symbol in PROFILES:

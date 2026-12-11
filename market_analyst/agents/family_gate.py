@@ -4,7 +4,7 @@ import hashlib
 import json
 import os
 from math import isfinite
-from datetime import datetime
+from datetime import datetime, timedelta
 from .core import Candidate
 from .family_entry import capture_entry_context
 from .runtime import calendar_clearance
@@ -18,7 +18,7 @@ LOG = logging.getLogger(__name__)
 def finalize_snapshot(snapshot, *, now, journal, calendar_batch=None,
                       related_events=(), news_sources_verified=False, provider=None, quote_clock=None,
                       instrument_mode=False, news_context=None,
-                      entry_policy=None, quote_evidence=None):
+                      entry_policy=None, quote_evidence=None, prior_chase_skips=frozenset()):
     planner=propose
     if instrument_mode:
         from ..instrument_strategies import propose as planner
@@ -27,8 +27,10 @@ def finalize_snapshot(snapshot, *, now, journal, calendar_batch=None,
         if (not instrument_mode or not isinstance(journal,ExperimentJournal)
                 or journal.entry_experiment_policy!=entry_policy):
             raise ValueError("ENTRY_EXPERIMENT_ISOLATION_REQUIRED")
+        from ..scarcity import RETEST
         base_planner=planner
-        planner=lambda data,*,now:base_planner(data,now=now,entry_policy=entry_policy)
+        options = {"prior_chase_skips": prior_chase_skips} if entry_policy == RETEST else {}
+        planner=lambda data,*,now:base_planner(data,now=now,entry_policy=entry_policy,**options)
     elif quote_evidence is not None:
         raise ValueError("SHARED_QUOTE_REQUIRES_ENTRY_EXPERIMENT")
     proposal = planner(snapshot, now=now)
@@ -88,6 +90,9 @@ def finalize_snapshot(snapshot, *, now, journal, calendar_batch=None,
             if not 0<=(now-quote_at).total_seconds()<=30:raise ValueError()
         except (KeyError,TypeError,ValueError):
             return wait('ENTRYLAB_QUOTE_STALE_OR_UNVERIFIED')
+        if (entry_policy == RETEST
+                and quote_at < snapshot.get(Timeframe.M5).candles[-1].timestamp + timedelta(minutes=5)):
+            return wait('ENTRYLAB_POST_RETEST_QUOTE_REQUIRED')
     try:
         equity = float(os.getenv('V3_DEMO_EQUITY', '1000'))
     except (ValueError, TypeError):
