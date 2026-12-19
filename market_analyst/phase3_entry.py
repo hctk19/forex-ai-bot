@@ -219,4 +219,9 @@ def execute(proposal, symbol, quote):
         return wait("MAXIMUM_RISK_INPUT_UNVERIFIED", ev), None
     if min_loss is not None and min_loss > risk.metrics["risk_budget"]:
         return wait("MINIMUM_CONTRACT_STOP_EXCEEDS_PAPER_BUDGET", ev), None
+    # A second decision on the identical fill, recorded before any outcome.
+    # Keep the control open so rejected opportunities remain measurable.
+    limit = group_policy(symbol)["maximum_spread_to_stop"]
+    ratio = (quote["ask"] - quote["bid"]) / distance
+    ev["spread_stop_v1"] = dict(ratio=ratio, limit=limit, keep=0 <= ratio <= limit)
     return wait("ADMITTED", ev, state="SHADOW_OPEN", side=proposal["side"]), candidate
