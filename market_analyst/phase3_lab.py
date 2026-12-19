@@ -7,6 +7,7 @@ import logging
 from pathlib import Path
 import sqlite3
 
+from . import phase3_path
 from .agents.runtime import PaperJournal, timestamp
 from .candle_health import series_health
 from .entry_policies import STRUCTURE_POLICY
@@ -29,6 +30,7 @@ class Phase3Lab:
                 candle_at TEXT NOT NULL, seen_at TEXT NOT NULL, baseline_open INTEGER,
                 shadow_state TEXT NOT NULL, trade_id INTEGER, evidence TEXT NOT NULL)""")
             db.execute("CREATE INDEX IF NOT EXISTS phase3_pairs_seen ON phase3_pairs(seen_at)")
+            phase3_path.run(db, phase3_path.initialize)
 
     def evaluate(self, snapshot, baseline, provider, now):
         series = getattr(snapshot, "series", {}).get(Timeframe.M5)
@@ -94,6 +96,7 @@ class Phase3Lab:
                      trade.target, review, trade.estimated_slippage)).lastrowid
                 db.execute("INSERT INTO v3_paper_events(trade_id,at,event,detail) VALUES(?,?,?,?)",
                            (trade_id, now.isoformat(), "SHADOW_OPEN", candidate_id))
+                phase3_path.run(db, phase3_path.admit, trade_id)
             db.execute("""INSERT INTO phase3_pairs VALUES(?,?,?,?,?,?,?,?,?)
                         ON CONFLICT(candidate_id) DO UPDATE SET
                         seen_at=excluded.seen_at,baseline_open=excluded.baseline_open,
@@ -105,6 +108,7 @@ class Phase3Lab:
 
     def _observe(self, symbol, provider, bars, now):
         with closing(sqlite3.connect(self.path, timeout=5)) as db, db:
+            phase3_path.run(db, phase3_path.observe, symbol, provider, bars, now)
             rows = db.execute("""SELECT id,opened_at,last_bar,review_json FROM v3_paper_trades
                                 WHERE symbol=? AND status IN ('OPEN','TRACKING')""", (symbol,)).fetchall()
             if not rows:
@@ -148,6 +152,7 @@ class Phase3Lab:
                 families[family] = dict(shadow_opened=trades, extra=extra or 0, baseline_unknown=unknown or 0,
                                         extra_closed=closed or 0, extra_mean_r=mean,
                                         extra_ambiguous=ambiguous or 0)
+            phase3_path.run(db, phase3_path.report)
             pairs = db.execute("SELECT COUNT(*) FROM phase3_pairs").fetchone()[0]
         return dict(version=VERSION, scan=dict(self.scan), retained_pairs=pairs,
                     families=families, promotion=False)
