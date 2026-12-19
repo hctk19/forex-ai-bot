@@ -74,3 +74,18 @@ def test_unconfirmed_send_is_not_automatically_duplicated(tmp_path):
             reports._claim_and_deliver(db, "DAILY:example", now, lambda: "example", notify)
         assert calls == ["example"]
         assert db.execute("SELECT status FROM paper_report_telegram").fetchone()[0] == "UNCONFIRMED"
+
+
+def test_daily_shows_failed_validation_and_separate_forward_spread_sample():
+    data = {"day": "2026-12-21", "candidates": {"unique_candidates": 4},
+            "paper": {"opened": 0, "closed": 0, "total_r": 0, "profit_factor": None,
+                      "max_drawdown_r": 0, "ambiguous": 0, "early_stop_m5": {"measured": 0, "unknown": 0}},
+            "extra_shadow": {"opened": 2, "closed": 1, "mean_r": -1},
+            "entry_validation": {"first": {"closed": 20, "total_r": -12},
+                                 "forward": {"closed": 20, "total_r": -3}, "status": "CRITERIA_NOT_MET"},
+            "spread_stop_v1": {"keep": {"opened": 1, "closed": 0, "mean_r": None},
+                               "skip": {"opened": 1, "closed": 1, "mean_r": -1},
+                               "validation": {"status": "INSUFFICIENT_SAMPLE"}}}
+    message = reports._daily_text(data)
+    assert "bağımsız 20/20 -3.00R" in message and "ölçütü sağlanmadı" in message
+    assert "elenecek 1 kapanış ort. -1.00R" in message and "yetersiz örneklem" in message

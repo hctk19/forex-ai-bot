@@ -125,3 +125,13 @@ def test_flag_defaults_off(monkeypatch):
     assert not entry.enabled()
     monkeypatch.setenv(entry.FLAG, "true")
     assert entry.enabled()
+
+
+def test_shadow_spread_trial_does_not_block_control(monkeypatch):
+    monkeypatch.delenv("V3_PAPER_USD_TICK_SPECS", raising=False)
+    monkeypatch.setenv("V3_DEMO_EQUITY", "1000")
+    for limit, expected in (("0.15", True), ("0.01", False)):
+        monkeypatch.setenv("V3_GROUP_FOREX_MAX_SPREAD_TO_STOP", limit)
+        result, trade = entry.execute(proposal(), "EUR/USD", quote_at(NOW))
+        assert trade and result["state"] == "SHADOW_OPEN"
+        assert result["evidence"]["spread_stop_v1"]["keep"] is expected

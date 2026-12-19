@@ -109,19 +109,53 @@ class QuotaAnalysisSplit:
         cached=getattr(self.yf,"cached_candles",None)
         if not callable(cached):return
         from .market_groups import group_for
-        from .forex_history import repair
+        from .forex_history import repair, complete_yahoo_hourly
+        from .scarcity import enabled, repair_streaks
+        prioritize = (enabled()
+                      and os.getenv("V3_INSTRUMENT_STRATEGIES_ENABLED", "false").lower() == "true"
+                      and os.getenv("V3_SHADOW_AGENTS_ENABLED", "true").lower() == "true"
+                      and os.getenv("FINAL_AI_APPROVAL_ENABLED", "true").lower() != "true")
         symbols=sorted(s for s in policies if group_for(s)=="forex")
         if not symbols:return
         offset=(int(self.clock().timestamp())//300*8)%len(symbols)
         symbols=symbols[offset:]+symbols[:offset]
+        # This queue runs before the analyst's per-symbol scan order. Rank
+        # actual repair candidates here, before the shared IG cap can be spent.
+        priority = repair_streaks(self.parent, self.clock()) if prioritize else {}
+        local, verified = [], []
+        def needing_repair():
+            for symbol in symbols:
+                if prioritize and symbol in self.active_td:
+                    # Only symbols admitted after td_series and IG quote validation.
+                    verified.append(symbol)
+                    continue
+                status=getattr(getattr(self.parent.ig,"_paper_quote_cache",None),"quotes",{}).get(symbol,{})
+                if status.get("market_status") in {"CLOSED","EDITS_ONLY","ON_AUCTION","ON_AUCTION_NO_EDITS"}:
+                    continue
+                native=cached(symbol,Timeframe.H1,260,allow_stale=True)
+                if not native or recent_valid(native,3600,self.clock()):continue
+                if prioritize:
+                    # Match the Yahoo reader's exact H1 recovery check without
+                    # writing the cache or issuing requests during scheduling.
+                    m5 = cached(symbol, Timeframe.M5, 260, allow_stale=True) or ()
+                    _, recovered = complete_yahoo_hourly(symbol, native, m5, self.clock())
+                    if recovered:
+                        local.append(symbol)
+                        continue
+                yield symbol, tuple(native)
+        candidates = needing_repair()
+        if prioritize:
+            candidates = list(candidates)
+            if candidates:
+                lead = max(candidates, key=lambda pair: priority.get(pair[0], 0))
+                if lead[0] in priority:
+                    candidates.remove(lead)
+                    candidates.insert(0, lead)
+            LOG.info("PAPER_FX_H1_QUEUE | first=%s | active_td_skipped=%s | complete_m5_skipped=%s",
+                     ",".join(s for s, _ in candidates[:8]), ",".join(verified), ",".join(local))
         before=getattr(self.parent,"_forex_repairs_this_scan",0);ready=[]
-        for symbol in symbols:
-            status=getattr(getattr(self.parent.ig,"_paper_quote_cache",None),"quotes",{}).get(symbol,{})
-            if status.get("market_status") in {"CLOSED","EDITS_ONLY","ON_AUCTION","ON_AUCTION_NO_EDITS"}:
-                continue
-            native=cached(symbol,Timeframe.H1,260,allow_stale=True)
-            if not native or recent_valid(native,3600,self.clock()):continue
-            _,ok=repair(self.parent,symbol,Timeframe.H1,tuple(native),260,now=self.clock())
+        for symbol, native in candidates:
+            _,ok=repair(self.parent,symbol,Timeframe.H1,native,260,now=self.clock())
             if ok:ready.append(symbol)
         LOG.info("V3_FX_H1_PREWARM | extra_downloads=0 | repair_budget_max=8 | repairs_used=%s | ready=%s",
                  getattr(self.parent,"_forex_repairs_this_scan",0)-before,",".join(ready))

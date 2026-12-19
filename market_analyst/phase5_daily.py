@@ -77,7 +77,7 @@ def review_windows(records, *, paired=False):
 
 def _trades(db, trade_join=""):
     return [dict(row) for row in db.execute(f"""
-        SELECT t.id,t.symbol,t.opened_at,t.closed_at,t.status,t.net_r,t.last_bar,
+        SELECT {"p.evidence AS pair_detail," if trade_join else ""} t.id,t.symbol,t.opened_at,t.closed_at,t.status,t.net_r,t.last_bar,
                t.observed_bars,t.measurement_since,
                (SELECT detail FROM v3_paper_events e WHERE e.trade_id=t.id AND e.event='CLOSED'
                 ORDER BY e.id DESC LIMIT 1) AS exit_detail
@@ -123,6 +123,38 @@ def _trade_day(trades, start, cutoff):
                 ambiguous=sum(t["status"] == "AMBIGUOUS" for t in closed_today),
                 early_stop_m5=dict(stops=stop["stop"], measured=measured, unknown=stop["unknown"],
                                    rate=stop["stop"] / measured if measured else None))
+
+
+def _spread_trial(extras, cutoff):
+    """Only decisions saved at entry belong to this version. Never classify old fills."""
+    groups = {"keep": [], "skip": []}
+    opened = Counter()
+    ambiguous = Counter()
+    for t in extras:
+        start, end = _stamp(t["opened_at"]), _stamp(t["closed_at"])
+        if not start or start >= cutoff:
+            continue
+        try:
+            trial = json.loads(t["pair_detail"])["shadow"]["evidence"]["spread_stop_v1"]
+            decision = trial["keep"]
+            if type(decision) is not bool:
+                continue
+        except (ValueError, KeyError, TypeError):
+            continue
+        key = "keep" if decision else "skip"
+        opened[key] += 1
+        if not end or not start <= end < cutoff:
+            continue
+        if t["status"] == "AMBIGUOUS":
+            ambiguous[key] += 1
+        elif t["status"] == "CLOSED" and _finite(t["net_r"]):
+            groups[key].append((t["id"], start, end, t["net_r"], None))
+    result = {"automatic_promotion": False, "validation": review_windows(groups["keep"])}
+    for key, records in groups.items():
+        total = sum(row[3] for row in records)
+        result[key] = dict(opened=opened[key], closed=len(records), ambiguous=ambiguous[key],
+                           total_r=total, mean_r=total/len(records) if records else None)
+    return result
 
 
 def _shadow(path, start, cutoff):
@@ -206,6 +238,7 @@ def daily_report(db, path, day, now):
                 complete=now >= end, window_size=WINDOW_SIZE, automatic_promotion=False,
                 candidates=_candidates(pairs), paper=_trade_day(main, start, cutoff),
                 extra_shadow=_trade_day(extras, start, cutoff), shadow_baseline_unknown=unpaired_shadow,
+                spread_stop_v1=_spread_trial(extras, cutoff),
                 entry_validation=review_windows(closed_extras), exit_validation=_exit_windows(db, cutoff),
                 families={family: dict(
                     candidates=_candidates([p for p in pairs or () if (p["family"] or "unknown") == family]),
