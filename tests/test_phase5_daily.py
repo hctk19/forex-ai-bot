@@ -132,3 +132,17 @@ def test_publish_is_restart_safe_and_skips_weekend(tmp_path, caplog):
     assert [(r[0],r[1]) for r in rows] == [("2026-12-11","FINAL"),("2026-12-14","PREVIEW")]
     assert json.loads(rows[0][2])["candidates"]["unique_candidates"] is None
     assert json.loads(rows[1][2])["complete"] is False
+
+
+def test_spread_comparison_uses_only_forward_decisions_and_known_results():
+    def trade(i, keep, status="CLOSED", end=NOW-STEP):
+        detail = {"shadow": {"evidence": {"spread_stop_v1": {"keep": keep}}}}
+        return dict(id=i, status=status, net_r=i, opened_at=(NOW-2*STEP).isoformat(),
+                    closed_at=end.isoformat(), pair_detail=json.dumps(detail) if keep is not None else "{}")
+    sample = [trade(1, True), trade(2, False), trade(3, None), trade(4, True, "AMBIGUOUS"),
+              trade(5, False, end=NOW), trade(6, "false")]
+    r = daily._spread_trial(sample, NOW)
+    assert r["keep"] == dict(opened=2, closed=1, ambiguous=1, total_r=1, mean_r=1)
+    assert r["skip"] == dict(opened=2, closed=1, ambiguous=0, total_r=2, mean_r=2)
+    assert r["validation"]["first"]["trade_ids"] == [1]
+    assert r["validation"]["status"] == "INSUFFICIENT_SAMPLE"
