@@ -57,7 +57,12 @@ def _daily_text(report):
              f"Kâr faktörü: {pf} | Maksimum düşüş: {paper['max_drawdown_r']:.2f}R | Belirsiz: {paper['ambiguous']}",
              f"İlk 15 dk stop (M5): {_stop(paper['early_stop_m5'])}",
              f"Ek gölge: {extra['opened']} açılış, {extra['closed']} kesin kapanış | ortalama {_r(extra['mean_r'])}",
-             f"Gölge doğrulama: {sample['first']['closed']}/20 + {sample['forward']['closed']}/20"]
+             f"Gölge doğrulama | ilk {sample['first']['closed']}/20 {_r(sample['first'].get('total_r'))}"
+             f" | bağımsız {sample['forward']['closed']}/20 {_r(sample['forward'].get('total_r'))}"]
+    if sample.get("status") == "CRITERIA_NOT_MET":
+        lines.append("Gölge giriş ölçütü sağlanmadı.")
+    elif sample.get("status") != "REVIEW_ELIGIBLE":
+        lines.append("Gölge giriş için yetersiz örneklem.")
     trial = report.get("spread_stop_v1")
     if trial and any(trial[k]["opened"] for k in ("keep", "skip")):
         kept, skipped = trial["keep"], trial["skip"]
