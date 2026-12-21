@@ -7,7 +7,7 @@ import logging
 from pathlib import Path
 import sqlite3
 
-from . import phase3_path
+from . import phase3_path, v51
 from .agents.runtime import PaperJournal, timestamp
 from .candle_health import series_health
 from .entry_policies import STRUCTURE_POLICY
@@ -31,6 +31,7 @@ class Phase3Lab:
                 shadow_state TEXT NOT NULL, trade_id INTEGER, evidence TEXT NOT NULL)""")
             db.execute("CREATE INDEX IF NOT EXISTS phase3_pairs_seen ON phase3_pairs(seen_at)")
             phase3_path.run(db, phase3_path.initialize)
+            phase3_path.run(db, v51.initialize)
 
     def evaluate(self, snapshot, baseline, provider, now):
         series = getattr(snapshot, "series", {}).get(Timeframe.M5)
@@ -97,6 +98,8 @@ class Phase3Lab:
                 db.execute("INSERT INTO v3_paper_events(trade_id,at,event,detail) VALUES(?,?,?,?)",
                            (trade_id, now.isoformat(), "SHADOW_OPEN", candidate_id))
                 phase3_path.run(db, phase3_path.admit, trade_id)
+                phase3_path.run(db, v51.admit, trade_id, trade,
+                                shadow.get("evidence", {}).get("spread_stop_v1", {}))
             db.execute("""INSERT INTO phase3_pairs VALUES(?,?,?,?,?,?,?,?,?)
                         ON CONFLICT(candidate_id) DO UPDATE SET
                         seen_at=excluded.seen_at,baseline_open=excluded.baseline_open,
@@ -153,6 +156,7 @@ class Phase3Lab:
                                         extra_closed=closed or 0, extra_mean_r=mean,
                                         extra_ambiguous=ambiguous or 0)
             phase3_path.run(db, phase3_path.report)
+            v51.snapshot(db, now, emit=True)
             pairs = db.execute("SELECT COUNT(*) FROM phase3_pairs").fetchone()[0]
         return dict(version=VERSION, scan=dict(self.scan), retained_pairs=pairs,
                     families=families, promotion=False)
