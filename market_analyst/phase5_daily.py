@@ -10,6 +10,7 @@ from pathlib import Path
 import sqlite3
 from zoneinfo import ZoneInfo
 
+from . import v51
 from .market_groups import group_for
 from .paper_statistics import summarize
 from .phase4_exit import ARMS
@@ -161,11 +162,11 @@ def _shadow(path, start, cutoff):
     from .phase3_entry import VERSION as phase3_version
     shadow = Path(path).with_name(phase3_version + ".sqlite3").resolve()
     if not shadow.exists():
-        return None, [], 0
+        return None, [], 0, None
     with closing(sqlite3.connect(shadow.as_uri() + "?mode=ro", uri=True, timeout=3)) as db:
         db.row_factory = sqlite3.Row
         if not _exists(db, "phase3_pairs"):
-            return None, [], 0
+            return None, [], 0, None
         pairs = db.execute("""SELECT family, baseline_open, shadow_state, evidence, candle_at, seen_at
             FROM phase3_pairs WHERE candle_at>=? AND candle_at<?""",
             ((start-STEP).isoformat(), (cutoff-STEP).isoformat())).fetchall()
@@ -174,7 +175,8 @@ def _shadow(path, start, cutoff):
         unknown = db.execute("""SELECT COUNT(*) FROM phase3_pairs
             WHERE trade_id IS NOT NULL AND baseline_open IS NULL AND seen_at>=? AND seen_at<?""",
             (start.isoformat(), cutoff.isoformat())).fetchone()[0]
-    return pairs, extras, unknown
+        trial = v51.snapshot(db, cutoff)
+    return pairs, extras, unknown, trial
 
 
 def _candidates(pairs):
@@ -227,7 +229,7 @@ def daily_report(db, path, day, now):
     cutoff = min(end, now)
     db.row_factory = sqlite3.Row
     main = _trades(db)
-    pairs, extras, unpaired_shadow = _shadow(path, start, cutoff)
+    pairs, extras, unpaired_shadow, trial = _shadow(path, start, cutoff)
     closed_extras = []
     for trade in extras:
         opened, closed = _stamp(trade["opened_at"]), _stamp(trade["closed_at"])
@@ -238,7 +240,7 @@ def daily_report(db, path, day, now):
                 complete=now >= end, window_size=WINDOW_SIZE, automatic_promotion=False,
                 candidates=_candidates(pairs), paper=_trade_day(main, start, cutoff),
                 extra_shadow=_trade_day(extras, start, cutoff), shadow_baseline_unknown=unpaired_shadow,
-                spread_stop_v1=_spread_trial(extras, cutoff),
+                spread_stop_v1=_spread_trial(extras, cutoff), v51=trial,
                 entry_validation=review_windows(closed_extras), exit_validation=_exit_windows(db, cutoff),
                 families={family: dict(
                     candidates=_candidates([p for p in pairs or () if (p["family"] or "unknown") == family]),
@@ -271,6 +273,10 @@ def publish(path, now):
                 inserted = db.execute("INSERT OR IGNORE INTO phase5_daily_reports VALUES(?,?,?,?)",
                                       (day.isoformat(), kind, now.isoformat(), detail)).rowcount
             if inserted:
+                trial = report.pop("v51", None)
+                if trial:
+                    LOG.info("PAPER_V51_DAILY | %s", json.dumps(
+                        dict(day=day.isoformat(), kind=kind, **trial), allow_nan=False))
                 validations = {key: report.pop(key) for key in ("entry_validation", "exit_validation")}
                 LOG.info("PAPER_PHASE5_DAILY | %s", json.dumps(dict(report, kind=kind), allow_nan=False))
                 LOG.info("PAPER_PHASE5_VALIDATION | %s", json.dumps(

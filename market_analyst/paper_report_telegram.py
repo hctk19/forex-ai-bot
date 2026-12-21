@@ -47,6 +47,27 @@ def _stop(metric):
     return f"{metric['stops']}/{metric['measured']} | ölçülemeyen={metric['unknown']}"
 
 
+def _v51_lines(trial):
+    counts, selected = trial["counts"], trial["eligible"]
+    hold = selected["independent"]
+    rate = f"%{hold['win_rate_pct']:.1f}" if hold["n"] else "—"
+    pf = f"{hold['profit_factor']:.2f}" if hold["profit_factor"] is not None else "—"
+    status = ("yetersiz örneklem" if selected["insufficient_sample"] else
+              ("gözlenen oran %70 üstü" if selected["observed_goal_met"] else "oran hedefi karşılanmadı"))
+    return [
+        f"V5.1 gölge · birikimli | {counts.get('enrolled', 0)} giriş, "
+        f"{counts.get('spread_ok', 0)} spread uygun, {counts.get('eligible', 0)} ikisi de uygun",
+        f"0,01 lot risk bilinmiyor {trial['risk'].get('UNKNOWN', 0)} | "
+        f"tüm girişlerde belirsiz {counts.get('unresolved', 0)}",
+        f"Kontrol {trial['control']['n']} kapanış ort. {_r(trial['control']['mean_r'])} | "
+        f"spread {trial['spread']['n']} ort. {_r(trial['spread']['mean_r'])}",
+        f"Risk ve spread uygun {selected['n']} kapanış ort. {_r(selected['mean_r'])} | "
+        f"ana sisteme ek {trial['extra']['n']} ort. {_r(trial['extra']['mean_r'])}",
+        f"İlk {selected['first']['n']}/20 + {selected['forward']['n']}/20 | "
+        f"bağımsız {hold['n']}/100, {rate}, ort. {_r(hold['mean_r'])}, KF {pf} | {status}",
+    ]
+
+
 def _daily_text(report):
     paper, extra, candidates = (report[k] for k in ("paper", "extra_shadow", "candidates"))
     sample = report["entry_validation"]
@@ -71,6 +92,9 @@ def _daily_text(report):
                  "REVIEW_ELIGIBLE": "incelemeye hazır"}[verdict]
         lines.append(f"Gölge spread/stop · birikimli | geçen {kept['closed']} kapanış ort. {_r(kept['mean_r'])}"
                      f" | elenecek {skipped['closed']} kapanış ort. {_r(skipped['mean_r'])} | {label}")
+    trial = report.get("v51")
+    if trial:
+        lines.extend(_v51_lines(trial))
     names = dict(forex="Forex", indices="Endeks", energy="Enerji", metals="Metal")
     for key, row in report.get("families", {}).items():
         a, m, x = (row[k] for k in ("candidates", "paper", "extra_shadow"))
