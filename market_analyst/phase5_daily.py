@@ -273,6 +273,10 @@ def publish(path, now):
                 inserted = db.execute("INSERT OR IGNORE INTO phase5_daily_reports VALUES(?,?,?,?)",
                                       (day.isoformat(), kind, now.isoformat(), detail)).rowcount
             if inserted:
+                trial = report.pop("v51", None)
+                if trial:
+                    LOG.info("PAPER_V51_DAILY | %s", json.dumps(
+                        dict(day=day.isoformat(), kind=kind, **trial), allow_nan=False))
                 validations = {key: report.pop(key) for key in ("entry_validation", "exit_validation")}
                 LOG.info("PAPER_PHASE5_DAILY | %s", json.dumps(dict(report, kind=kind), allow_nan=False))
                 LOG.info("PAPER_PHASE5_VALIDATION | %s", json.dumps(
