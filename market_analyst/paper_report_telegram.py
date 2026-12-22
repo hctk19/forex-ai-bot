@@ -136,6 +136,20 @@ def _forward_lines(db, bounds):
     return lines + ["V5 deneyleri ayrı izlenir, aynı girişler örtüşebilir. Örneklem sınırlı."]
 
 
+def _risk_label(raw):
+    try:
+        risk = json.loads(raw)["risk"]
+        public = risk.get("scenario")
+        amounts = public or risk
+        label = "IG tahmini, onaysız" if public else "demo modeli"
+        if amounts.get("stop_usd") is None or amounts.get("target_usd") is None:
+            return " | 0,01 lot USD bilinmiyor"
+        return (f" | 0,01 lot {label} SL −${amounts['stop_usd']:.2f}"
+                f" TP +${amounts['target_usd']:.2f}")
+    except (TypeError, ValueError, KeyError, AttributeError):
+        return " | 0,01 lot USD bilinmiyor"
+
+
 def _shadow_text(path, start, end):
     from .phase3_entry import VERSION
     shadow = Path(path).with_name(VERSION + ".sqlite3").resolve()
@@ -151,7 +165,13 @@ def _shadow_text(path, start, end):
             ORDER BY t.opened_at,t.id""", (*bounds, *bounds)).fetchall()
         candidates = db.execute("""SELECT COUNT(*) FROM phase3_pairs
                  WHERE seen_at>=? AND seen_at<?""", bounds).fetchone()[0]
+        labels = {}
         try:
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name='v51_paper'").fetchone():
+                labels = {tid:_risk_label(raw) for tid,raw in db.execute("""
+                    SELECT v.trade_id,v.payload FROM v51_paper v
+                    JOIN v3_paper_trades t ON t.id=v.trade_id
+                    WHERE t.opened_at>=? AND t.opened_at<?""", bounds)}
             forward_lines = _forward_lines(db, bounds)
         except (sqlite3.Error, KeyError, ValueError, TypeError):
             LOG.exception("PAPER_V5_WINDOW_REPORT_ERROR")
@@ -163,7 +183,7 @@ def _shadow_text(path, start, end):
             opens += 1
             label = {0: "ek aday", 1: "ana paper da açtı"}.get(baseline, "ana karar teyitsiz")
             events.append((opened, f"#{tid} {symbol} {side} açıldı ({label})"
-                           f" | giriş {entry:.7g} | SL {stop:.7g} | TP {target:.7g}"))
+                           f" | giriş {entry:.7g} | SL {stop:.7g} | TP {target:.7g}{labels.get(tid, '')}"))
         if closed and bounds[0] <= closed < bounds[1]:
             definite = status == "CLOSED" and result is not None
             closes += definite
