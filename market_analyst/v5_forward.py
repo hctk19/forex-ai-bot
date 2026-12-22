@@ -136,7 +136,7 @@ def simulate(db, lane, key, proposal, symbol, regime_name, source, quote, now):
                            trade.estimated_slippage, trade.equity)
     risk = v51_reference.supplement(db, trade, risk, quote["quote_at"])
     spread = result["evidence"]["spread_stop_v1"]
-    payload = dict(side=trade.side, entry=trade.entry, original_stop=trade.stop, tp1=trade.target,
+    payload = dict(atr=proposal.get('atr'), side=trade.side, entry=trade.entry, original_stop=trade.stop, tp1=trade.target,
                    friction=trade.estimated_slippage, spread=quote["spread"], quote_at=quote["quote_at"],
                    bid=quote["bid"], ask=quote["ask"], risk=risk, spread_ok=spread["keep"],
                    eligible=spread["keep"] and risk["status"]=="PASS", evidence=result["evidence"])

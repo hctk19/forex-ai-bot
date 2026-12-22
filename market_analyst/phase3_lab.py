@@ -7,7 +7,7 @@ import logging
 from pathlib import Path
 import sqlite3
 
-from . import phase3_path, v51, v51_reference, v5_forward as forward
+from . import v5_fund, phase3_path, v51, v51_reference, v5_forward as forward
 from .agents.runtime import PaperJournal, timestamp
 from .candle_health import series_health
 from .entry_policies import STRUCTURE_POLICY
@@ -24,6 +24,7 @@ class Phase3Lab:
         self.path = Path(parent_path).with_name(VERSION + ".sqlite3")
         self.journal = PaperJournal(self.path, team_lab=False)
         self.scan = Counter()
+        self.fund_feeds = {}
         with closing(sqlite3.connect(self.path, timeout=5)) as db, db:
             db.execute("""CREATE TABLE IF NOT EXISTS phase3_pairs (
                 candidate_id TEXT PRIMARY KEY, symbol TEXT NOT NULL, family TEXT,
@@ -33,6 +34,7 @@ class Phase3Lab:
             phase3_path.run(db, phase3_path.initialize)
             phase3_path.run(db, v51.initialize)
             phase3_path.run(db, forward.initialize)
+            self.watermark = phase3_path.run(db, v5_fund.initialize)
 
     def evaluate(self, snapshot, baseline, provider, now):
         series = getattr(snapshot, "series", {}).get(Timeframe.M5)
@@ -46,6 +48,7 @@ class Phase3Lab:
         # Consume only new full, valid bars and never resolve a trade over a missing path.
         health = series_health(series, symbol, Timeframe.M5, now, collect_closed_stamps=True)
         if health.get("continuity_closed_stamps"):
+            self.fund_feeds[symbol] = (series.provider, bars[-96:])
             self._observe(symbol, series.provider, bars, now)
         old_evidence = baseline.get("strategy_evidence") or {}
         base = dict(side=baseline.get("side"), decision=baseline.get("decision"),
@@ -169,6 +172,7 @@ class Phase3Lab:
             phase3_path.run(db, phase3_path.report)
             v51.snapshot(db, now, emit=True)
             phase3_path.run(db, forward.report)
+            phase3_path.run(db, v5_fund.finish, self.fund_feeds, now, self.watermark)
             pairs = db.execute("SELECT COUNT(*) FROM phase3_pairs").fetchone()[0]
         return dict(version=VERSION, scan=dict(self.scan), retained_pairs=pairs,
                     families=families, promotion=False)

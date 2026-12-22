@@ -68,6 +68,29 @@ def _v51_lines(trial):
     ]
 
 
+def fund_lines(report):
+    lines=[]
+    for key,title in (("fund","Gün"),("fund_week","Hafta Pzt–Cum")):
+        row=report.get(key)
+        if not row:
+            continue
+        lines.append(f"V5.7 gölge · {title} | {row['opened']} açılış | {row['ambiguous']} belirsiz"
+                     f" | USD bilinmeyen {row['risk'].get('UNKNOWN',0)}")
+        for name,label in (("control","V5.3"),("model","Portföy R"),("qualified","Risk onaylı"),("warned","Uyarılı")):
+            m=row[name]
+            lines.append(f"{label} n={m['n']} " + (_r(m["total_r"]) if m["n"] else "—"))
+        m=row["model"]
+        profit=f"{m['profit_factor']:.2f}" if m["profit_factor"] is not None else "—"
+        lines.append(f"Portföy PF {profit} | düşüş {m['max_drawdown_r']:.2f}R | "
+                     f"birikimli 20/20/100 " + "/".join(map(str,m["validation"])))
+        parts=[f"{k} n={a['n']} {_r(a['delta_r'])}" for k,a in row["paired"].items() if a["n"]]
+        if parts:
+            lines.append("Eşleşmiş toplam fark " + " · ".join(parts))
+        lines.append(f"Stop sonrası dönüş {row['post'].get('RECLAIMED_ENTRY',0)}/"
+                     f"{sum(v for k,v in row['post'].items() if k!='UNKNOWN')} | karar için yetersiz örneklem")
+    return lines
+
+
 def _daily_text(report):
     paper, extra, candidates = (report[k] for k in ("paper", "extra_shadow", "candidates"))
     sample = report["entry_validation"]
@@ -106,6 +129,7 @@ def _daily_text(report):
         if candidates.get(key):
             parts = ", ".join(f"{reason} ×{count}" for reason, count in Counter(candidates[key]).most_common(4))
             lines.append(f"{label}: {parts}")
+    lines.extend(fund_lines(report))
     return "\n".join(lines)
 
 
