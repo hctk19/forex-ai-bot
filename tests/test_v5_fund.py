@@ -20,7 +20,7 @@ def bar(i,h=100.2,l=99.8,c=100.):
 
 def test_arm_order_and_return():
     path=p.initial(T,trade,1)
-    bars=[bar(0,101.6,c=101.55),bar(1,l=98.9)]
+    bars=[bar(0,101.6,c=101.55),Candle(timestamp=T+D,open=101.55,high=101.6,low=98.9,close=100.)]
     p.advance(path,trade,T,"a","a",bars,T+2*D)
     arms=path["arms"]
     assert [arms[k]["net_r"] for k in ("half","breakeven","lock","extend")]==[0,0,.5,-1]
@@ -81,8 +81,8 @@ def test_db_and_periods(tmp_path,monkeypatch):
     db=sqlite3.connect(tmp_path/(VERSION+".sqlite3"))
     f.initialize(db)
     mark=fund.initialize(db)
-    db.execute("""INSERT INTO v5_forward(lane,symbol,regime,opened,source,payload,status)
-                VALUES(?,?,?,?,?,?,'TRACKING')""",(f.SETUP,"A","UP",T.isoformat(),"a",json.dumps(trade)))
+    db.execute("""INSERT INTO v5_forward(lane,symbol,regime,opened,source,payload,next_bar,status)
+                VALUES(?,?,?,?,?,?,?,'TRACKING')""",(f.SETUP,"A","UP",T.isoformat(),"a",json.dumps(trade),T.isoformat()))
     fund.finish(db,{},T,mark)
     fund.finish(db,{},T,mark)
     record,=fund.records(db)
