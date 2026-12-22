@@ -7,7 +7,7 @@ import logging
 from pathlib import Path
 import sqlite3
 
-from . import phase3_path, v51
+from . import phase3_path, v51, v5_forward as forward
 from .agents.runtime import PaperJournal, timestamp
 from .candle_health import series_health
 from .entry_policies import STRUCTURE_POLICY
@@ -32,6 +32,7 @@ class Phase3Lab:
             db.execute("CREATE INDEX IF NOT EXISTS phase3_pairs_seen ON phase3_pairs(seen_at)")
             phase3_path.run(db, phase3_path.initialize)
             phase3_path.run(db, v51.initialize)
+            phase3_path.run(db, forward.initialize)
 
     def evaluate(self, snapshot, baseline, provider, now):
         series = getattr(snapshot, "series", {}).get(Timeframe.M5)
@@ -65,6 +66,9 @@ class Phase3Lab:
                                (combined, candidate_id))
                     LOG.info("PAPER_PHASE3_BASELINE_UPDATE | %s",
                              json.dumps(dict(candidate_id=candidate_id, baseline=base)))
+                phase3_path.run(db, forward.evaluate, candidate_id, snapshot, provider, now,
+                                combined, dict(reason=prior[1]), {})
+                phase3_path.run(db, forward.sync, candidate_id, combined, prior[1])
                 return
             proposal = plan(snapshot, now)
             shadow = proposal
@@ -106,12 +110,16 @@ class Phase3Lab:
                         shadow_state=excluded.shadow_state,trade_id=excluded.trade_id,evidence=excluded.evidence""",
                        (candidate_id, symbol, v4["group"], candle_at, now.isoformat(), combined,
                         shadow["state"], trade_id, detail))
+            phase3_path.run(db, forward.evaluate, candidate_id, snapshot, provider, now,
+                            combined, shadow, quote)
+            phase3_path.run(db, forward.sync, candidate_id, combined, shadow["state"])
         self.scan[shadow["state"]] += 1
         LOG.info("PAPER_PHASE3_PAIR | %s", detail)
 
     def _observe(self, symbol, provider, bars, now):
         with closing(sqlite3.connect(self.path, timeout=5)) as db, db:
             phase3_path.run(db, phase3_path.observe, symbol, provider, bars, now)
+            phase3_path.run(db, forward.observe, symbol, provider, bars, now)
             rows = db.execute("""SELECT id,opened_at,last_bar,review_json FROM v3_paper_trades
                                 WHERE symbol=? AND status IN ('OPEN','TRACKING')""", (symbol,)).fetchall()
             if not rows:
@@ -157,6 +165,7 @@ class Phase3Lab:
                                         extra_ambiguous=ambiguous or 0)
             phase3_path.run(db, phase3_path.report)
             v51.snapshot(db, now, emit=True)
+            phase3_path.run(db, forward.report)
             pairs = db.execute("SELECT COUNT(*) FROM phase3_pairs").fetchone()[0]
         return dict(version=VERSION, scan=dict(self.scan), retained_pairs=pairs,
                     families=families, promotion=False)
