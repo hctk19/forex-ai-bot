@@ -116,3 +116,14 @@ def test_factor_and_stop_gap():
     path=p.initial(T,trade,1.)
     p.advance(path,trade,T,"a","a",[Candle(timestamp=T,open=98.,low=97.,high=99.,close=98.)],T+D)
     assert path["arms"]["lock"]["net_r"]==-2
+
+
+def test_scan_integration(tmp_path,monkeypatch,caplog):
+    from market_analyst.phase3_lab import Phase3Lab
+    monkeypatch.setenv("PAPER_PHASE3_PATH_AUDIT_ENABLED","true")
+    monkeypatch.setenv("PAPER_V5_FUND_ENABLED","true")
+    lab=Phase3Lab(tmp_path/"main.sqlite3")
+    assert lab.watermark==0
+    with caplog.at_level("INFO", logger=fund.__name__):
+        lab.report(T)
+    assert "PAPER_V5_FUND |" in caplog.text
