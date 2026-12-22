@@ -249,6 +249,22 @@ def daily_report(db, path, day, now):
                     for family in FAMILIES})
 
 
+def fund_periods(path, day):
+    from . import v5_fund
+    from .phase3_entry import VERSION
+    shadow = Path(path).with_name(VERSION + ".sqlite3").resolve()
+    if not shadow.exists() or not v5_fund.enabled():
+        return {}
+    with closing(sqlite3.connect(shadow.as_uri()+"?mode=ro",uri=True,timeout=3)) as db:
+        if not _exists(db,"v5_fund_v1"):
+            return {}
+        start,end=_bounds(day)
+        result={"fund":v5_fund.summary(db,start,end)}
+        if day.weekday()==4:
+            result["fund_week"]=v5_fund.summary(db,start-timedelta(days=4),end)
+        return result
+
+
 def publish(path, now):
     """Archive ended Istanbul weekdays and publish one current-day startup preview."""
     today = now.astimezone(ISTANBUL).date()
@@ -268,6 +284,11 @@ def publish(path, now):
             if db.execute("SELECT 1 FROM phase5_daily_reports WHERE day=? AND kind=?", (day.isoformat(), kind)).fetchone():
                 continue
             report = daily_report(db, path, day, now)
+            if kind=="FINAL":
+                try:
+                    report.update(fund_periods(path,day))
+                except Exception:
+                    LOG.exception("PAPER_V5_PERIOD_ERROR")
             detail = json.dumps(dict(report, kind=kind), allow_nan=False)
             with db:
                 inserted = db.execute("INSERT OR IGNORE INTO phase5_daily_reports VALUES(?,?,?,?)",
