@@ -33,15 +33,15 @@ def wait(reason, evidence, *, state="VETO", **values):
     return dict(state=state, reason=reason, evidence=evidence, **values)
 
 
-def _breakout_context(bars, opening):
+def _breakout_context(bars, opening, *, parameters=PARAMETERS):
     start = (datetime.fromisoformat(opening["session_start"]) + timedelta(minutes=30)
              if opening is not None else None)
-    for back in range(1, PARAMETERS["breakout_bars"] + 1):
+    for back in range(1, parameters["breakout_bars"] + 1):
         index = len(bars) - 1 - back
         previous, breakout = bars[index - 1:index + 1]
         if start is not None and breakout.timestamp < start:
             break
-        before = bars[index - PARAMETERS["energy_range_bars"]:index]
+        before = bars[index - parameters["energy_range_bars"]:index]
         high = opening["high"] if opening is not None else max(bar.high for bar in before)
         low = opening["low"] if opening is not None else min(bar.low for bar in before)
         for side, level in ((1, high), (-1, low)):
@@ -50,7 +50,7 @@ def _breakout_context(bars, opening):
     return 0, None, None
 
 
-def _context(profile, histories, now):
+def _context(profile, histories, now, *, parameters=PARAMETERS):
     m5, m15, h1 = (histories[tf] for tf in (Timeframe.M5, Timeframe.M15, Timeframe.H1))
     bar = m5[-1]
     group = profile.group
@@ -58,11 +58,11 @@ def _context(profile, histories, now):
         # The level and directional context must already exist when the trigger bar opens.
         prior_m15 = [b.close for b in m15 if b.timestamp + timedelta(minutes=15) <= bar.timestamp]
         prior_h1 = [b for b in h1 if b.timestamp + timedelta(hours=1) <= bar.timestamp]
-        return trend(prior_h1), ema(prior_m15, 8), None
+        return trend(prior_h1), ema(prior_m15, parameters.get("ema_period", 8)), None
     if group == "metals":
         prior = [b for b in m15 if b.timestamp + timedelta(minutes=15) <= bar.timestamp]
-        low = min(b.low for b in prior[-PARAMETERS["metals_range_bars"]:])
-        high = max(b.high for b in prior[-PARAMETERS["metals_range_bars"]:])
+        low = min(b.low for b in prior[-parameters["metals_range_bars"]:])
+        high = max(b.high for b in prior[-parameters["metals_range_bars"]:])
         if bar.low < low < bar.close < high and bar.high <= high:
             return 1, low, None
         if bar.high > high > bar.close > low and bar.low >= low:
@@ -76,10 +76,10 @@ def _context(profile, histories, now):
         opening = opening_range(profile.symbol, m5, now)
         if opening is None:
             return 0, None, "OPENING_RANGE_CANDLES_MISSING"
-    return _breakout_context(m5, opening)
+    return _breakout_context(m5, opening, parameters=parameters)
 
 
-def plan(snapshot, now):
+def plan(snapshot, now, *, context_parameters=None):
     histories, error = _validated(snapshot, now)
     if error:
         return wait(error, {})
@@ -91,7 +91,8 @@ def plan(snapshot, now):
     vol = atr(m5)
     if not isfinite(vol) or vol <= 0:
         return wait("INVALID_STOP_VOLATILITY", {})
-    side, level, context_at = _context(profile, histories, now)
+    side, level, context_at = (_context(profile, histories, now) if context_parameters is None else
+                                   _context(profile, histories, now, parameters=context_parameters))
     body = abs(bar.close - bar.open) / (bar.high - bar.low or 1)
     h1_eff = efficiency(h1)
     m15_side = trend(m15)
