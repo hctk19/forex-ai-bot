@@ -6,7 +6,7 @@ import logging
 import math
 import os
 
-from . import phase3_path, v51_risk, v51_stats
+from . import phase3_path, v51_risk, v51_stats, v51_reference
 
 LOG = logging.getLogger(__name__)
 VERSION = "v51_paper"
@@ -23,7 +23,7 @@ def initialize(db):
             risk_status TEXT NOT NULL, payload TEXT NOT NULL)""")
 
 
-def admit(db, tid, trade, spread):
+def admit(db, tid, trade, spread, quote_at=None):
     if not enabled():
         return
     # The action is called inside phase3_path.run's savepoint. No retroactive enrollment.
@@ -35,6 +35,8 @@ def admit(db, tid, trade, spread):
     ok = 0 <= ratio <= limit
     risk = v51_risk.assess(trade.symbol, trade.side, trade.entry, trade.stop, trade.target,
                            trade.estimated_slippage, trade.equity)
+    if quote_at:
+        risk = v51_reference.supplement(db, trade, risk, quote_at)
     payload = json.dumps(dict(version=VERSION, trade_id=tid, symbol=trade.symbol,
                               entry=trade.entry, stop=trade.stop, target=trade.target,
                               side=trade.side, spread_ratio=ratio, spread_limit=limit,
@@ -55,10 +57,10 @@ def report(db, cutoff):
     risk_counts = Counter()
     missing = Counter()
     rows = db.execute("""SELECT v.trade_id, t.symbol, t.opened_at, v.spread_ok, v.risk_status,
-            a.status, a.decision_at, a.net_r, p.baseline_open
+            a.status, a.decision_at, a.net_r, p.baseline_open, v.payload
         FROM v51_paper v JOIN v3_paper_trades t ON t.id=v.trade_id
         JOIN phase3_path_v1 a ON a.trade_id=t.id JOIN phase3_pairs p ON p.trade_id=t.id""")
-    for tid, symbol, raw, spread, risk, state, decision, result, base in rows:
+    for tid, symbol, raw, spread, risk, state, decision, result, base, payload in rows:
         opened = datetime.fromisoformat(raw)
         if opened >= cutoff:
             continue
@@ -66,6 +68,9 @@ def report(db, cutoff):
         risk_counts[risk] += 1
         if risk == "UNKNOWN":
             missing[symbol] += 1
+            scenario = json.loads(payload)["risk"].get("scenario", {})
+            if "stop_usd" in scenario:
+                counts["public_usd_estimates"] += 1
         selected = bool(spread and risk == "PASS")
         counts["spread_ok"] += int(spread)
         counts["eligible"] += int(selected)

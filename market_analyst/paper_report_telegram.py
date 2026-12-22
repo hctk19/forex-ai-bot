@@ -58,7 +58,7 @@ def _v51_lines(trial):
         f"V5.1 gölge · birikimli | {counts.get('enrolled', 0)} giriş, "
         f"{counts.get('spread_ok', 0)} spread uygun, {counts.get('eligible', 0)} ikisi de uygun",
         f"0,01 lot risk bilinmiyor {trial['risk'].get('UNKNOWN', 0)} | "
-        f"tüm girişlerde belirsiz {counts.get('unresolved', 0)}",
+        f"bunlardan USD tahmini {counts.get('public_usd_estimates', 0)} | tüm girişlerde belirsiz {counts.get('unresolved', 0)}",
         f"Kontrol {trial['control']['n']} kapanış ort. {_r(trial['control']['mean_r'])} | "
         f"spread {trial['spread']['n']} ort. {_r(trial['spread']['mean_r'])}",
         f"Risk ve spread uygun {selected['n']} kapanış ort. {_r(selected['mean_r'])} | "
@@ -110,11 +110,11 @@ def _daily_text(report):
 
 
 def _forward_lines(db, bounds):
-    from .v5_forward import WATCH, PROFILE
+    from .v5_forward import WATCH, PROFILE, SETUP
     if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='v5_forward'").fetchone():
         return []
     lines = []
-    for lane, title in ((WATCH, "V5.2 geri test"), (PROFILE, "V5.3 enstrüman")):
+    for lane, title in ((WATCH, "V5.2 geri test"), (PROFILE, "V5.3 pencere"), (SETUP, "V5.3 giriş")):
         opened = unknown = ambiguous = 0
         results = []
         for start, end, state, net, raw in db.execute("""
@@ -128,10 +128,26 @@ def _forward_lines(db, bounds):
                     results.append(net)
                 else:
                     ambiguous += 1
+        if lane == SETUP and not (opened or results or ambiguous):
+            continue
         total = _r(sum(results)) if results else "—"
         lines.append(f"{title} | {opened} açılış, {unknown} risk bilinmiyor | "
                      f"{len(results)} kesin, {total} | {ambiguous} belirsiz")
     return lines + ["V5 deneyleri ayrı izlenir, aynı girişler örtüşebilir. Örneklem sınırlı."]
+
+
+def _risk_label(raw):
+    try:
+        risk = json.loads(raw)["risk"]
+        public = risk.get("scenario")
+        amounts = public or risk
+        label = "IG tahmini, onaysız" if public else "demo modeli"
+        if amounts.get("stop_usd") is None or amounts.get("target_usd") is None:
+            return " | 0,01 lot USD bilinmiyor"
+        return (f" | 0,01 lot {label} SL −${amounts['stop_usd']:.2f}"
+                f" TP +${amounts['target_usd']:.2f}")
+    except (TypeError, ValueError, KeyError, AttributeError):
+        return " | 0,01 lot USD bilinmiyor"
 
 
 def _shadow_text(path, start, end):
@@ -149,7 +165,13 @@ def _shadow_text(path, start, end):
             ORDER BY t.opened_at,t.id""", (*bounds, *bounds)).fetchall()
         candidates = db.execute("""SELECT COUNT(*) FROM phase3_pairs
                  WHERE seen_at>=? AND seen_at<?""", bounds).fetchone()[0]
+        labels = {}
         try:
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name='v51_paper'").fetchone():
+                labels = {tid:_risk_label(raw) for tid,raw in db.execute("""
+                    SELECT v.trade_id,v.payload FROM v51_paper v
+                    JOIN v3_paper_trades t ON t.id=v.trade_id
+                    WHERE t.opened_at>=? AND t.opened_at<?""", bounds)}
             forward_lines = _forward_lines(db, bounds)
         except (sqlite3.Error, KeyError, ValueError, TypeError):
             LOG.exception("PAPER_V5_WINDOW_REPORT_ERROR")
@@ -161,7 +183,7 @@ def _shadow_text(path, start, end):
             opens += 1
             label = {0: "ek aday", 1: "ana paper da açtı"}.get(baseline, "ana karar teyitsiz")
             events.append((opened, f"#{tid} {symbol} {side} açıldı ({label})"
-                           f" | giriş {entry:.7g} | SL {stop:.7g} | TP {target:.7g}"))
+                           f" | giriş {entry:.7g} | SL {stop:.7g} | TP {target:.7g}{labels.get(tid, '')}"))
         if closed and bounds[0] <= closed < bounds[1]:
             definite = status == "CLOSED" and result is not None
             closes += definite

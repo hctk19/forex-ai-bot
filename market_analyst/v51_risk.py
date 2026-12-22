@@ -28,7 +28,7 @@ def _amount(value):
     return converted
 
 
-def assess(symbol, side, entry, stop, target, friction, equity):
+def assess(symbol, side, entry, stop, target, friction, equity, *, override=None):
     """Check an executable quote fill and a single target against 0.5% of USD equity.
 
     Spread is already reflected in the entry. Friction is an additional simulated
@@ -57,7 +57,7 @@ def assess(symbol, side, entry, stop, target, friction, equity):
         return finish("REJECT", "INVALID_STOP_OR_NET_REWARD")
 
     try:
-        specs = json.loads(os.getenv(SPEC_KEY, "{}"))
+        specs = json.loads(os.getenv(SPEC_KEY, "{}")) if override is None else {symbol:override}
         if not isinstance(specs, dict):
             raise ValueError
         if symbol not in specs:

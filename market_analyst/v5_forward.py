@@ -5,7 +5,7 @@ import json
 import logging
 import os
 
-from . import phase3_entry as control, phase3_path, v51_risk, v51_stats
+from . import phase3_entry as control, phase3_path, v51_risk, v51_stats, v51_reference, v53_setup
 from .family_strategies import _validated, atr, efficiency, trend, weekly_pause, opening_range_window
 from .instrument_profiles import get_profile
 from .models import Timeframe
@@ -16,9 +16,12 @@ LOG = logging.getLogger(__name__)
 STEP = timedelta(minutes=5)
 WATCH = "v52_retest_v1"
 PROFILE = "v53_window_v1"
+SETUP = "v53_setup_v2"
 
 
 def enabled(lane):
+    if lane == SETUP:
+        return enabled(PROFILE) and os.getenv("PAPER_V53_SETUP_ENABLED","true").lower() in {"1","true"}
     key = "PAPER_V52_ENABLED" if lane == WATCH else "PAPER_V53_ENABLED"
     return os.getenv(key, "true").lower() in {"true", "1"}
 
@@ -131,6 +134,7 @@ def simulate(db, lane, key, proposal, symbol, regime_name, source, quote, now):
         return result["reason"]
     risk = v51_risk.assess(symbol, trade.side, trade.entry, trade.stop, trade.target,
                            trade.estimated_slippage, trade.equity)
+    risk = v51_reference.supplement(db, trade, risk, quote["quote_at"])
     spread = result["evidence"]["spread_stop_v1"]
     payload = dict(side=trade.side, entry=trade.entry, original_stop=trade.stop, tp1=trade.target,
                    friction=trade.estimated_slippage, spread=quote["spread"], quote_at=quote["quote_at"],
@@ -211,7 +215,15 @@ def evaluate(db, key, snapshot, provider, now, base, shadow, quote):
             quote = control.observed_quote(provider, snapshot, now)
         decisions["profile"] = simulate(db, PROFILE, key, variant, symbol, current, source, quote, now)
         decisions["window"] = {name:length}
-    pending = [name for name in ("watch","profile")
+    if (enabled(SETUP) and Timeframe.M15 in histories
+            and (retry is None or "setup" in retry)):
+        variant = v53_setup.plan(profile, histories, now)
+        if variant["state"] == "TRIGGERED" and not quote:
+            quote = control.observed_quote(provider, snapshot, now)
+        decisions["setup"] = simulate(db, SETUP, key, variant, symbol, current, source, quote, now)
+        decisions["rule"] = v53_setup.rule(profile)
+        decisions["setup_evidence"] = variant["evidence"]
+    pending = [name for name in ("watch","profile","setup")
                if decisions.get(name) == "FRESH_POST_CLOSE_IG_QUOTE_REQUIRED"]
     if shadow.get("state") == "WAIT_QUOTE":
         pending.append("watch")
@@ -228,7 +240,7 @@ def sync(db, key, base, state):
 def report(db):
     result = dict(automatic_promotion=False,
                   watching=db.execute("SELECT COUNT(*) FROM v52_watch").fetchone()[0])
-    for lane in (WATCH, PROFILE):
+    for lane in (WATCH, PROFILE, SETUP):
         counts, closed, extra, qualified = Counter(), [], [], []
         rows = db.execute("""SELECT t.id,t.opened,t.closed,t.net_r,t.status,t.payload,
             t.base_open,t.phase3_state,t.regime,t.symbol FROM v5_forward t WHERE t.lane=?""", (lane,))
@@ -237,6 +249,8 @@ def report(db):
             counts[state] += 1
             info = json.loads(payload)
             counts["risk_"+info["risk"]["status"]] += 1
+            if "stop_usd" in info["risk"].get("scenario", {}):
+                counts["public_usd_estimates"] += 1
             if state != "CLOSED":
                 continue
             row = (tid, datetime.fromisoformat(opened), datetime.fromisoformat(end), value)

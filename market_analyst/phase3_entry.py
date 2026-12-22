@@ -128,6 +128,11 @@ def plan(snapshot, now, *, context_parameters=None):
         missing = context_at == "OPENING_RANGE_CANDLES_MISSING"
         return wait(str(context_at) if missing else "WAIT_FOR_CONTEXT_OR_CLOSED_RETEST",
                     evidence, state="VETO" if missing else "NO_TRIGGER")
+    return finish(histories, profile, side, level, vol, evidence)
+
+
+def finish(histories, profile, side, level, vol, evidence, *, reason="CLOSED_RETEST"):
+    bar = histories[Timeframe.M5][-1]
     stop = ((min(bar.low, level) if side == 1 else max(bar.high, level))
             - side * profile.stop_buffer * vol)
     if stop <= 0 or side * (bar.close - stop) <= 0:
@@ -135,7 +140,7 @@ def plan(snapshot, now, *, context_parameters=None):
     targets = opposing_targets(histories, side, bar.close)
     if not targets:
         return wait("NO_STRUCTURAL_REWARD", evidence)
-    return dict(state="TRIGGERED", reason="CLOSED_RETEST", evidence=evidence,
+    return dict(state="TRIGGERED", reason=reason, evidence=evidence,
                 side="BUY" if side == 1 else "SELL", stop=stop, target=targets[0],
                 reference=bar.close, atr=vol, ready_at=bar.timestamp + timedelta(minutes=5))
 
