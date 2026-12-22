@@ -7,7 +7,7 @@ import logging
 from pathlib import Path
 import sqlite3
 
-from . import phase3_path, v51, v5_forward as forward
+from . import phase3_path, v51, v51_reference, v5_forward as forward
 from .agents.runtime import PaperJournal, timestamp
 from .candle_health import series_health
 from .entry_policies import STRUCTURE_POLICY
@@ -55,6 +55,9 @@ class Phase3Lab:
             base["opened"] = None
         with closing(sqlite3.connect(self.path, timeout=5)) as db, db:
             db.execute("BEGIN IMMEDIATE")
+            if symbol in {"USD/JPY","USD/CHF","USD/CAD","USD/NOK","USD/SEK",
+                          "AUD/USD","GBP/USD","EUR/USD","NZD/USD"} and health.get("valid") and v51.enabled():
+                phase3_path.run(db, v51_reference.capture, provider, snapshot, now)
             prior = db.execute("""SELECT baseline_open,shadow_state FROM phase3_pairs
                                   WHERE candidate_id=?""", (candidate_id,)).fetchone()
             prior_open = prior[0] if prior else None
@@ -103,7 +106,7 @@ class Phase3Lab:
                            (trade_id, now.isoformat(), "SHADOW_OPEN", candidate_id))
                 phase3_path.run(db, phase3_path.admit, trade_id)
                 phase3_path.run(db, v51.admit, trade_id, trade,
-                                shadow.get("evidence", {}).get("spread_stop_v1", {}))
+                                shadow.get("evidence", {}).get("spread_stop_v1", {}), quote.get("quote_at"))
             db.execute("""INSERT INTO phase3_pairs VALUES(?,?,?,?,?,?,?,?,?)
                         ON CONFLICT(candidate_id) DO UPDATE SET
                         seen_at=excluded.seen_at,baseline_open=excluded.baseline_open,
