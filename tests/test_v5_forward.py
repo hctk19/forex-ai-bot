@@ -67,7 +67,7 @@ def quote(now):
 def test_forward_retest_and_profile_are_isolated(db, monkeypatch):
     snap = SimpleNamespace(symbol="EUR/USD",series={Timeframe.M5:SimpleNamespace(provider="ig")})
     history = {Timeframe.M5:[bar(i) for i in range(-63,1)],
-               Timeframe.H1:[bar(i, close=100+i*.001) for i in range(64)]}
+               Timeframe.H1:[bar(i, low=99.9, close=100+i*.001) for i in range(64)]}
     monkeypatch.setattr(f, "_validated", lambda *_:(history,None))
     monkeypatch.setattr(f.control, "observed_quote", lambda *a:{})
     def proposal(snapshot, now, *, context_parameters):
