@@ -58,7 +58,7 @@ def _v51_lines(trial):
         f"V5.1 gölge · birikimli | {counts.get('enrolled', 0)} giriş, "
         f"{counts.get('spread_ok', 0)} spread uygun, {counts.get('eligible', 0)} ikisi de uygun",
         f"0,01 lot risk bilinmiyor {trial['risk'].get('UNKNOWN', 0)} | "
-        f"tüm girişlerde belirsiz {counts.get('unresolved', 0)}",
+        f"bunlardan USD tahmini {counts.get('public_usd_estimates', 0)} | tüm girişlerde belirsiz {counts.get('unresolved', 0)}",
         f"Kontrol {trial['control']['n']} kapanış ort. {_r(trial['control']['mean_r'])} | "
         f"spread {trial['spread']['n']} ort. {_r(trial['spread']['mean_r'])}",
         f"Risk ve spread uygun {selected['n']} kapanış ort. {_r(selected['mean_r'])} | "
@@ -110,11 +110,11 @@ def _daily_text(report):
 
 
 def _forward_lines(db, bounds):
-    from .v5_forward import WATCH, PROFILE
+    from .v5_forward import WATCH, PROFILE, SETUP
     if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='v5_forward'").fetchone():
         return []
     lines = []
-    for lane, title in ((WATCH, "V5.2 geri test"), (PROFILE, "V5.3 enstrüman")):
+    for lane, title in ((WATCH, "V5.2 geri test"), (PROFILE, "V5.3 pencere"), (SETUP, "V5.3 giriş")):
         opened = unknown = ambiguous = 0
         results = []
         for start, end, state, net, raw in db.execute("""
@@ -128,6 +128,8 @@ def _forward_lines(db, bounds):
                     results.append(net)
                 else:
                     ambiguous += 1
+        if lane == SETUP and not (opened or results or ambiguous):
+            continue
         total = _r(sum(results)) if results else "—"
         lines.append(f"{title} | {opened} açılış, {unknown} risk bilinmiyor | "
                      f"{len(results)} kesin, {total} | {ambiguous} belirsiz")
