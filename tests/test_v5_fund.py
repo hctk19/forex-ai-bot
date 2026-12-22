@@ -100,3 +100,19 @@ def test_db_and_periods(tmp_path,monkeypatch):
     assert "Hafta" in " ".join(fund_lines(periods))
     monkeypatch.setenv("PAPER_V5_FUND_ENABLED","false")
     assert not fund_periods(tmp_path/"main.sqlite3",T.date())
+
+
+@pytest.mark.parametrize("days,n,expected",[(0,3,"DAY_CAP"),(1,8,"WEEK_CAP"),(8,16,"DRAWDOWN")])
+def test_reservations(days,n,expected):
+    end=T-timedelta(days=days,minutes=1)
+    rows=[dict(id=i,start=end-D,end=end,symbol="A",side="BUY",regime="X",r=-1,
+               model="KEEP",qualified="INELIGIBLE") for i in range(n)]
+    verdict=fund.decision(rows,"A","BUY","X",T,{},True)
+    assert verdict["model"]==expected and verdict["qualified"]=="KEEP"
+
+
+def test_factor_and_stop_gap():
+    assert fund.overlap("NAS100","BUY","SPX500","BUY",{},T)=="FACTOR"
+    path=p.initial(T,trade,1.)
+    p.advance(path,trade,T,"a","a",[Candle(timestamp=T,open=98.,low=97.,high=99.,close=98.)],T+D)
+    assert path["arms"]["lock"]["net_r"]==-2
