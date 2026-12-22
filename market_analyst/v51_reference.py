@@ -1,6 +1,9 @@
 """Supplemental 0.01-lot scenarios. Public references can NEVER mark a fill eligible."""
 from datetime import datetime
 import math
+import json
+import os
+from . import v51_risk
 
 # IG MetaTrader product sheets 691454, 692056 and 691286.
 # Oil is in USD per barrel, metals in USD per ounce. No inference from margin.
@@ -43,8 +46,11 @@ def rate(db, ccy, stamp):
 
 
 def supplement(db, trade, risk, stamp):
-    if risk["status"] != "UNKNOWN":
+    if risk.get("reason") != "MISSING_USD_TICK_SPEC":
         return risk
+    verified = configured(db, trade, stamp)
+    if verified is not None:
+        return verified
     symbol = trade.symbol
     contract = UNITS.get(symbol)
     if not contract and "/" in symbol:
@@ -69,3 +75,32 @@ def supplement(db, trade, risk, stamp):
     else:
         scenario.update(reason="FRESH_CONVERSION_REQUIRED")
     return dict(risk, scenario=scenario)
+
+
+def configured(db, trade, stamp):
+    """Separate V5-only config. Never feed experimental contract data to the main bot."""
+    try:
+        spec = json.loads(os.getenv("PAPER_V51_MT5_CONTRACTS","{}")).get(trade.symbol)
+        if not spec or spec.get("source") != "IG_MT5_DEMO":
+            return None
+        if not .8 <= trade.entry/spec["reference_mid"] <= 1.2:
+            return None
+        ccy = spec.get("conversion_ccy")
+        if ccy:
+            if not trade.symbol.endswith("/"+ccy):
+                return None
+            if trade.symbol.startswith("USD/"):
+                d = 1 if trade.side == "BUY" else -1
+                fx = (1/(trade.stop-d*trade.estimated_slippage),
+                      1/(trade.target-d*trade.estimated_slippage),"EXIT_LEVEL")
+            else:
+                fx = rate(db,ccy,stamp)
+            if not fx:
+                return None
+            local = spec["contract_size"]*spec["tick_size"]
+            spec.update(usd_loss_per_tick_one_lot=local*fx[0],usd_profit_per_tick_one_lot=local*fx[1])
+        result = v51_risk.assess(trade.symbol,trade.side,trade.entry,trade.stop,trade.target,
+                                 trade.estimated_slippage,trade.equity,override=spec)
+        return dict(result,source=spec["source"],fx=fx[2] if ccy else "USD")
+    except (TypeError,ValueError,AttributeError,KeyError,ArithmeticError):
+        return None
