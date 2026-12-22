@@ -109,6 +109,31 @@ def _daily_text(report):
     return "\n".join(lines)
 
 
+def _forward_lines(db, bounds):
+    from .v5_forward import WATCH, PROFILE
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='v5_forward'").fetchone():
+        return []
+    lines = []
+    for lane, title in ((WATCH, "V5.2 geri test"), (PROFILE, "V5.3 enstrüman")):
+        opened = unknown = ambiguous = 0
+        results = []
+        for start, end, state, net, raw in db.execute("""
+                SELECT opened,closed,status,net_r,payload FROM v5_forward WHERE lane=?
+                AND ((opened>=? AND opened<?) OR (closed>=? AND closed<?))""", (lane,*bounds,*bounds)):
+            if bounds[0] <= start < bounds[1]:
+                opened += 1
+                unknown += json.loads(raw)["risk"]["status"] == "UNKNOWN"
+            if end and bounds[0] <= end < bounds[1]:
+                if state == "CLOSED" and net is not None:
+                    results.append(net)
+                else:
+                    ambiguous += 1
+        total = _r(sum(results)) if results else "—"
+        lines.append(f"{title} | {opened} açılış, {unknown} risk bilinmiyor | "
+                     f"{len(results)} kesin, {total} | {ambiguous} belirsiz")
+    return lines + ["V5 deneyleri ayrı izlenir, aynı girişler örtüşebilir. Örneklem sınırlı."]
+
+
 def _shadow_text(path, start, end):
     from .phase3_entry import VERSION
     shadow = Path(path).with_name(VERSION + ".sqlite3").resolve()
@@ -124,6 +149,11 @@ def _shadow_text(path, start, end):
             ORDER BY t.opened_at,t.id""", (*bounds, *bounds)).fetchall()
         candidates = db.execute("""SELECT COUNT(*) FROM phase3_pairs
                  WHERE seen_at>=? AND seen_at<?""", bounds).fetchone()[0]
+        try:
+            forward_lines = _forward_lines(db, bounds)
+        except (sqlite3.Error, KeyError, ValueError, TypeError):
+            LOG.exception("PAPER_V5_WINDOW_REPORT_ERROR")
+            forward_lines = ["V5 deney sonuçları okunamadı."]
     events = []
     opens = closes = ambiguous = 0
     for tid, symbol, side, opened, closed, status, result, entry, stop, target, baseline in rows:
@@ -139,6 +169,7 @@ def _shadow_text(path, start, end):
             events.append((closed, f"#{tid} {symbol} {side} "
                            + (f"kapandı | {_r(result)}" if definite else "belirsiz kapanış")))
     lines.append(f"{candidates} kayıtlı aday | {opens} açılış | {closes} kesin kapanış | {ambiguous} belirsiz")
+    lines.extend(forward_lines)
     for stamp, event in sorted(events):
         local = datetime.fromisoformat(stamp).astimezone(ISTANBUL)
         lines.append(f"{local:%H:%M} {event}")
