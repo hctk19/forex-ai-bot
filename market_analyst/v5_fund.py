@@ -39,7 +39,7 @@ def returns(feed, at):
 def overlap(symbol, side, other, direction, feeds, at):
     if symbol==other:
         return "SYMBOL"
-    for group in ({"BRENT","WTI"},{"NAS100","US500","US30"}):
+    for group in ({"BRENT","WTI"},{"NAS100","SPX500","US30"}):
         if {symbol,other}<=group and side==direction:
             return "FACTOR"
     x,y = (returns(feeds.get(s,(None,[]))[1],at) for s in (symbol,other))
@@ -156,7 +156,7 @@ def finish(db, feeds, now, watermark):
 
 def metrics(rows):
     data=v51_stats.summarize([(r["id"],r["start"],r["end"],r["r"]) for r in rows])
-    return {k:data[k] for k in ("n","wins","mean_r","total_r","profit_factor","insufficient_sample")}
+    return {k:data[k] for k in ("n","wins","mean_r","total_r","profit_factor","max_drawdown_r","win_rate_pct","insufficient_sample")}
 
 
 def summary(db,start,end):
@@ -171,6 +171,9 @@ def summary(db,start,end):
         report[book]=metrics([r for r in closed if r[book]=="KEEP"])
         report[book]["decisions"]=Counter(r[book] for r in opened)
         report[book]["skipped"]=metrics([r for r in closed if r[book]!="KEEP"])
+        cohort=v51_stats.summarize([(r["id"],r["start"],r["end"],r["r"]) for r in rows
+                    if r[book]=="KEEP" and r["r"] is not None and r["end"]<end])
+        report[book]["validation"]=[cohort[k]["n"] for k in ("first","forward","independent")]
     for name in paths.POLICIES:
         deltas=[]
         for r in rows:
