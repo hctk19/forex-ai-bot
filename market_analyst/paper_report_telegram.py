@@ -79,6 +79,10 @@ def fund_lines(report):
         for name,label in (("control","V5.3"),("model","Portföy R"),("qualified","Risk onaylı"),("warned","Uyarılı")):
             m=row[name]
             lines.append(f"{label} n={m['n']} " + (_r(m["total_r"]) if m["n"] else "—"))
+        m=row["model"]
+        profit=f"{m['profit_factor']:.2f}" if m["profit_factor"] is not None else "—"
+        lines.append(f"Portföy PF {profit} | düşüş {m['max_drawdown_r']:.2f}R | "
+                     f"birikimli 20/20/100 " + "/".join(map(str,m["validation"])))
         parts=[f"{k} n={a['n']} {_r(a['delta_r'])}" for k,a in row["paired"].items() if a["n"]]
         if parts:
             lines.append("Eşleşmiş toplam fark " + " · ".join(parts))
