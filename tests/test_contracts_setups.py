@@ -100,3 +100,12 @@ def test_private_export_uses_fresh_conversion_and_price_guard(monkeypatch):
     assert ref.configured(None,t,NOW.isoformat()) is None
     for bad in (dict(connected="0"),dict(accountCcy="EUR"),dict(step=0)):
         assert not convert([dict(row,**bad)],["USD/JPY"])[0]
+
+
+def test_report_labels_scenarios_separately():
+    from market_analyst.paper_report_telegram import _risk_label
+    assert "bilinmiyor" in _risk_label("{}")
+    scenario = '{"risk":{"scenario":{"stop_usd":4,"target_usd":10}}}'
+    assert "onaysız" in _risk_label(scenario)
+    assert "−$4.00" in _risk_label(scenario)
+    assert "demo modeli" in _risk_label('{"risk":{"stop_usd":2,"target_usd":6}}')
