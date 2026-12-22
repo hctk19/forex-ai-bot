@@ -61,7 +61,7 @@ def test_no_target_and_inactive_session(monkeypatch):
 
 def estimate(db,symbol,entry,stop,tp):
     t=SimpleNamespace(symbol=symbol,side="BUY",entry=entry,stop=stop,target=tp,estimated_slippage=0)
-    r=ref.supplement(db,t,{"status":"UNKNOWN"},NOW.isoformat())
+    r=ref.supplement(db,t,{"status":"UNKNOWN","reason":"MISSING_USD_TICK_SPEC"},NOW.isoformat())
     assert r["status"]=="UNKNOWN"
     return r["scenario"]
 
@@ -81,3 +81,22 @@ def test_fx_rates_and_public_data_never_pass():
         else:
             assert "stop_usd" not in x
     db.close()
+
+
+def test_private_export_uses_fresh_conversion_and_price_guard(monkeypatch):
+    from tools.import_paper_spec import convert
+    import json
+    row=dict(connected="1",accountCcy="USD",profitCcy="JPY",symbol="USDJPY",
+             tick=".001",loss=".62",profit=".62",minimum=".01",step=".01",
+             size="100000",bid=161,ask=161.01,mode="0")
+    specs, errors=convert([row],["USD/JPY"])
+    assert specs and not errors
+    monkeypatch.setenv("PAPER_V51_MT5_CONTRACTS",json.dumps(specs))
+    t=SimpleNamespace(symbol="USD/JPY",side="BUY",entry=161,stop=160,target=163,
+                      estimated_slippage=0,equity=1000)
+    result=ref.configured(None,t,NOW.isoformat())
+    assert result["status"]=="REJECT" and result["stop_usd"]==pytest.approx(6.25)
+    t.entry=16100
+    assert ref.configured(None,t,NOW.isoformat()) is None
+    for bad in (dict(connected="0"),dict(accountCcy="EUR"),dict(step=0)):
+        assert not convert([dict(row,**bad)],["USD/JPY"])[0]
