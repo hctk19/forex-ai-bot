@@ -107,3 +107,27 @@ def test_ambiguous_entry_bar_never_scores(db):
     f.observe(db,"EUR/USD","ig",[bar(0,99)],T+D)
     data = f.report(db)[f.PROFILE]
     assert data["all"]["n"] == 0 and data["counts"]["AMBIGUOUS"] == 1
+
+
+def test_telegram_window_separates_overlapping_experiments(db):
+    from market_analyst.paper_report_telegram import _forward_lines
+    for lane in (f.WATCH, f.PROFILE):
+        draft = dict(state="TRIGGERED", side="BUY", evidence={}, stop=99.5,
+                     target=105, ready_at=T, atr=.5)
+        f.simulate(db,lane,"id",draft,"EUR/USD","UP","ig",quote(T),T)
+    f.observe(db,"EUR/USD","ig",[bar(0,99)],T+D)
+    lines = _forward_lines(db,(T.isoformat(),(T+D).isoformat()))
+    assert len(lines) == 3
+    assert all("1 açılış, 1 risk bilinmiyor" in s and "0 kesin" in s for s in lines[:2])
+    lines = _forward_lines(db,((T+D).isoformat(),(T+2*D).isoformat()))
+    assert all("0 açılış" in s and "1 kesin, -1.00R" in s for s in lines[:2])
+
+
+def test_flags_disable_entry_and_unhealthy_data_does_not_plan(db, monkeypatch):
+    monkeypatch.setenv("PAPER_V52_ENABLED","false")
+    monkeypatch.setenv("PAPER_V53_ENABLED","false")
+    f.evaluate(db,"id",None,None,T,0,{},None)
+    monkeypatch.setenv("PAPER_V53_ENABLED","true")
+    monkeypatch.setattr(f,"_validated",lambda *_:(None,"STRATEGY_STALE_5m"))
+    f.evaluate(db,"id",SimpleNamespace(symbol="EUR/USD"),None,T,0,{},None)
+    assert db.execute("SELECT COUNT(*) FROM v5_forward").fetchone()[0] == 0
