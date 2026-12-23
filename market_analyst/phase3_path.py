@@ -127,5 +127,6 @@ def run(db, action, *args):
             db.execute("RELEASE path_audit")
         if action is report:
             LOG.info("PAPER_PHASE3_PATH_SUMMARY | %s", json.dumps(result, allow_nan=False))
+        return result
     except Exception:
         LOG.exception("PAPER_PHASE3_PATH_ERROR | action=%s", action.__name__)
