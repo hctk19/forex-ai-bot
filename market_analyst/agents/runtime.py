@@ -181,6 +181,21 @@ class PaperJournal:
                            (trade_id, datetime.now(UTC).isoformat(), 'TAKIP_YENIDEN_BASLADI',
                             'Eski sure siniri kaldirildi; ilk seviyeler ve son mum korunuyor'))
 
+            self._emit_price_report(db)
+
+    def _emit_price_report(self, db):
+        log = logging.getLogger(__name__)
+        if self.team_lab and os.getenv('PAPER_CLOSED_PRICE_AUDIT','1')=='1':
+            try:
+                report=list(self.closed_price_report(db))
+                key=tuple((r['id'],r['net_r']) for r in report)
+                if key != getattr(self,'_price_report_key',None):
+                    for r in report:
+                        log.info('PAPER_CLOSED_PRICE | %s',json.dumps(r,allow_nan=False))
+                    self._price_report_key=key
+            except Exception:
+                log.exception('PAPER_CLOSED_PRICE_ERROR')
+
     def open(self, candidate, review, now, *, queue_notification=False):
         from ..quiet_hours import quiet_seconds
         if candidate.strategy_evidence.get('paper_rules_revision') and quiet_seconds(now):
@@ -466,16 +481,7 @@ class PaperJournal:
         from ..exit_trials import report as exit_report
         with closing(sqlite3.connect(self.path)) as db:
             db.row_factory=sqlite3.Row
-            if self.team_lab and os.getenv('PAPER_CLOSED_PRICE_AUDIT','1')=='1':
-                try:
-                    report=list(self.closed_price_report(db))
-                    key=tuple((r['id'],r['net_r']) for r in report)
-                    if key != getattr(self,'_price_report_key',None):
-                        for r in report:
-                            log.info('PAPER_CLOSED_PRICE | %s',json.dumps(r,allow_nan=False))
-                        self._price_report_key=key
-                except Exception:
-                    log.exception('PAPER_CLOSED_PRICE_ERROR')
+            self._emit_price_report(db)
             stats=statistics(db)
             trials=exit_report(db)
             quotes=db.execute('SELECT payload FROM v3_quote_evidence ORDER BY id DESC LIMIT 500').fetchall()
