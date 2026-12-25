@@ -436,6 +436,29 @@ class PaperJournal:
                        (evidence['symbol'],now.isoformat(),json.dumps(evidence,allow_nan=False)))
             db.execute('DELETE FROM v3_quote_evidence WHERE at<?',((now-timedelta(days=5)).isoformat(),))
 
+    @staticmethod
+    def closed_price_report(db):
+        """Reconstruct volume-weighted PAPER exit, never a broker receipt."""
+        import math
+        fields = "id,symbol,side,opened_at,closed_at,entry,original_stop,tp1,tp2,partial,friction,net_r"
+        rows = db.execute(f"""SELECT {fields} FROM v3_paper_trades
+            WHERE status='CLOSED' AND net_r IS NOT NULL AND closed_at IS NOT NULL
+            ORDER BY closed_at DESC,id DESC LIMIT 30""")
+        for raw in rows:
+            r = dict(zip(fields.split(','),raw))
+            if r['side'] not in ('BUY','SELL') or not all(
+                    isinstance(r[k],(float,int)) and math.isfinite(r[k])
+                    for k in ('entry','original_stop','friction','net_r','tp1')):
+                continue
+            direction = 1 if r['side']=='BUY' else -1
+            risk = abs(r['entry']-r['original_stop']) + r['friction']
+            if risk <= 0:
+                continue
+            net = risk*r['net_r']
+            avg = r['entry'] + direction*(net+r['friction'])
+            last = 2*avg-r['tp1'] if r['partial'] else avg
+            yield dict(r,model_net_points=net,model_average_exit=avg,model_last_exit=last)
+
     def log_diagnostics(self):
         """Emit bounded decision evidence, never credentials or fabricated old candles."""
         log=logging.getLogger(__name__)
@@ -443,6 +466,16 @@ class PaperJournal:
         from ..exit_trials import report as exit_report
         with closing(sqlite3.connect(self.path)) as db:
             db.row_factory=sqlite3.Row
+            if self.team_lab and os.getenv('PAPER_CLOSED_PRICE_AUDIT','1')=='1':
+                try:
+                    report=list(self.closed_price_report(db))
+                    key=tuple((r['id'],r['net_r']) for r in report)
+                    if key != getattr(self,'_price_report_key',None):
+                        for r in report:
+                            log.info('PAPER_CLOSED_PRICE | %s',json.dumps(r,allow_nan=False))
+                        self._price_report_key=key
+                except Exception:
+                    log.exception('PAPER_CLOSED_PRICE_ERROR')
             stats=statistics(db)
             trials=exit_report(db)
             quotes=db.execute('SELECT payload FROM v3_quote_evidence ORDER BY id DESC LIMIT 500').fetchall()
