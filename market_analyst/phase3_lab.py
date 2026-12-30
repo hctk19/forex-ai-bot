@@ -25,6 +25,7 @@ class Phase3Lab:
         self.journal = PaperJournal(self.path, team_lab=False)
         self.scan = Counter()
         self.fund_feeds = {}
+        self.quant_feeds = {}
         self.conversion_snapshots = {}
         with closing(sqlite3.connect(self.path, timeout=5)) as db, db:
             db.execute("""CREATE TABLE IF NOT EXISTS phase3_pairs (
@@ -51,6 +52,12 @@ class Phase3Lab:
         if health.get("continuity_closed_stamps"):
             self.fund_feeds[symbol] = (series.provider, bars[-96:])
             self._observe(symbol, series.provider, bars, now)
+        if health.get("valid"):
+            try:
+                self.quant_feeds[symbol] = (series.provider, bars[-96:], observed_quote(provider, snapshot, now),
+                                            baseline.get("news_topics", []))
+            except Exception:
+                LOG.exception("V66_QUOTE | %s",symbol)
         old_evidence = baseline.get("strategy_evidence") or {}
         base = dict(side=baseline.get("side"), decision=baseline.get("decision"),
                     opened=baseline.get("paper_opened"), blockers=baseline.get("blockers", []),
@@ -187,6 +194,18 @@ class Phase3Lab:
             LOG.info("V6_CONTRACT_COVERAGE | %s",json.dumps(v51_reference.coverage(),allow_nan=False))
             phase3_path.run(db, forward.report)
             phase3_path.run(db, v5_fund.finish, self.fund_feeds, now, self.watermark)
+            try:
+                from . import v6_forward
+                db.execute("SAVEPOINT quant66")
+                try:
+                    LOG.info("V66_SHADOW | %s",v6_forward.run(db,self.quant_feeds,now))
+                except Exception:
+                    db.execute("ROLLBACK TO quant66")
+                    raise
+                finally:
+                    db.execute("RELEASE quant66")
+            except Exception:
+                LOG.exception("V66_SHADOW_FAILED")
             pairs = db.execute("SELECT COUNT(*) FROM phase3_pairs").fetchone()[0]
         return dict(version=VERSION, scan=dict(self.scan), retained_pairs=pairs,
                     families=families, promotion=False)
