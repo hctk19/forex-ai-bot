@@ -15,6 +15,12 @@ from .v6_quant import clean,panel,simulate,EXITS
 LOG = logging.getLogger(__name__)
 
 
+def _prices(bars,spread):
+    return clean(pd.DataFrame([(b.open,b.high,b.low,b.close,spread) for b in bars],
+                 columns=["open","high","low","close","spread"],
+                 index=[b.timestamp for b in bars]))
+
+
 def run(db, feeds, now):
     db.execute("""CREATE TABLE IF NOT EXISTS v66 (
         symbol TEXT, bar INTEGER, seen INTEGER, provider TEXT, rule TEXT, regime TEXT,
@@ -24,22 +30,39 @@ def run(db, feeds, now):
     db.execute("CREATE INDEX IF NOT EXISTS v66_time ON v66(seen)")
     data,counts = {},Counter()
     stamp = int(now.timestamp())
+    def veto(reason):
+        counts["data_veto"]+=1
+        counts[reason]+=1
+
     for symbol,(provider,bars,q,news) in feeds.items():
         try:
-            spread = float(q["ask"])-float(q["bid"])
+            if not q or not all(k in q for k in ("bid","ask","quote_at")):
+                veto("missing_quote")
+                continue
+            bid,ask=float(q["bid"]),float(q["ask"])
+            spread = ask-bid
+            if not (0<bid<ask and math.isfinite(ask)):
+                veto("invalid_spread")
+                continue
             at = datetime.fromisoformat(q["quote_at"])
-            if not 0<spread or not 0<q["bid"] or not 0<=(now-at).total_seconds()<=120:
-                raise ValueError
-            if not 300<=stamp-bars[-1].timestamp.timestamp()<600 or len(bars)<64:
-                raise ValueError
-            d = clean(pd.DataFrame([(b.open,b.high,b.low,b.close,spread) for b in bars],
-                         columns=["open","high","low","close","spread"],
-                         index=[b.timestamp for b in bars]))
-            if abs((q["ask"]+q["bid"])/2/d.close.iloc[-1]-1)>.03:
-                raise ValueError
-            data[symbol] = d
-        except (ValueError,KeyError,TypeError,IndexError):
-            counts["data_veto"]+=1
+            age = (now-at).total_seconds()
+            if not 0<=age<=120:
+                veto("future_quote" if age<0 else "stale_quote")
+                continue
+            if len(bars)<64:
+                veto("short_history")
+                continue
+            age = stamp-bars[-1].timestamp.timestamp()
+            if not 300<=age<600:
+                veto("unclosed_bar" if age<300 else "stale_bar")
+                continue
+            frame = _prices(bars,spread)
+            if abs((ask+bid)/2/frame.close.iloc[-1]-1)>.03:
+                veto("price_scale")
+                continue
+            data[symbol] = frame
+        except (ValueError,KeyError,TypeError,IndexError,AttributeError,OverflowError):
+            veto("invalid_input")
     for sym,bar,seen,src,rule,side,atr,spread in db.execute(
             "SELECT symbol,bar,seen,provider,rule,side,atr,spread FROM v66 WHERE state='OPEN' AND seen<=?",
             (stamp-7200,)).fetchall():
@@ -48,14 +71,27 @@ def run(db, feeds, now):
             continue
         result = {}
         state = "GAP"
-        if sym in data and str(feeds[sym][0])==src:
-            d = data[sym].reindex(pd.date_range(pd.Timestamp(start,unit="s",tz="UTC"),periods=24,freq="5min"))
-            if d.notna().all().all():
-                d["spread"] = spread
-                result = {p:simulate(d.to_numpy(),side,atr,p,spread*.1) for p in EXITS}
-                state = "AMBIGUOUS" if None in result.values() else "MODEL_ONLY"
-        elif stamp<start+10800:
-            continue
+        # An existing observation uses its frozen spread, never today's quote.
+        reason = "path_missing_feed"
+        if sym in feeds and str(feeds[sym][0])==src:
+            reason = "path_incomplete"
+            try:
+                index = pd.date_range(pd.Timestamp(start,unit="s",tz="UTC"),periods=24,freq="5min")
+                bars = [b for b in feeds[sym][1] if start<=b.timestamp.timestamp()<start+7200]
+                if len(bars)==24:
+                    path = _prices(bars,spread)
+                    if path.index.equals(index) or (path.index==index).all():
+                        result = {p:simulate(path.to_numpy(),side,atr,p,spread*.1) for p in EXITS}
+                        state = "AMBIGUOUS" if None in result.values() else "MODEL_ONLY"
+            except (ValueError,KeyError,TypeError,IndexError,AttributeError,OverflowError):
+                reason = "path_invalid"
+        elif sym in feeds:
+            reason = "path_source_changed"
+        if state=="GAP":
+            counts[reason]+=1
+            if stamp<start+10800:
+                counts["pending_path"]+=1
+                continue
         db.execute("UPDATE v66 SET state=?,outcome=? WHERE symbol=? AND bar=? AND rule=?",
                    (state,json.dumps(result,allow_nan=False),sym,bar,rule))
         counts[state]+=1
