@@ -92,7 +92,8 @@ def test_index_h4_stitch_can_use_adjacent_boundary_when_weekend_has_no_overlap()
     assert stitched[-1].close == pytest.approx(1005.0)
 
 
-def test_price_tick_builder_keeps_real_m5_flow_alive_when_chart_is_stale(tmp_path, monkeypatch):
+@pytest.mark.parametrize('delay,expected', [('0',2),('1',0)])
+def test_price_tick_builder_keeps_only_realtime_m5_flow_when_chart_is_stale(tmp_path, monkeypatch, delay, expected):
     from types import SimpleNamespace
     from market_analyst.commodity_store import CommodityCandleStore
     from market_analyst.ig_streaming import IGStreamingManager
@@ -108,7 +109,7 @@ def test_price_tick_builder_keeps_real_m5_flow_alive_when_chart_is_stale(tmp_pat
         manager.handle_price_update("EPIC.GOLD", {
             "TIMESTAMP": str(int(at.timestamp() * 1000)),
             "BIDPRICE1": str(bid), "ASKPRICE1": str(offer),
-            "DLG_FLAG": "EDIT", "DELAY": "1",
+            "DLG_FLAG": "EDIT", "DELAY": delay,
         }, received_at=at)
 
     update(start + timedelta(minutes=1))
@@ -116,11 +117,12 @@ def test_price_tick_builder_keeps_real_m5_flow_alive_when_chart_is_stale(tmp_pat
     update(start + timedelta(minutes=11), 2502.0, 2502.2)
 
     candles = store.completed_candles("XAU/USD", Timeframe.M5, 10)
-    assert len(candles) == 2
-    assert candles[0].timestamp == start
-    assert candles[1].timestamp == start + timedelta(minutes=5)
-    # EDIT/delayed data can rebuild candle history, but must never become a
-    # new-entry live reference.
+    assert len(candles) == expected
+    if expected:
+        assert candles[0].timestamp == start
+        assert candles[1].timestamp == start + timedelta(minutes=5)
+    # V6.2: delayed or unknown PRICE is not canonical history. EDIT remains
+    # prohibited for new entries even with realtime data.
     assert manager.reference("XAU/USD", now=start + timedelta(minutes=11)) is None
 
 
