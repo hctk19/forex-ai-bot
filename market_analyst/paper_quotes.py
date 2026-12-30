@@ -134,7 +134,9 @@ class PaperQuoteCache:
         No London/UTC assumption or receipt-time substitution. One extra GET.
         Other markets' dates are inferred from this anchor and disclosed.
         """
-        for detail in details:
+        # Ranking uses wall clocks only to choose which market to query.
+        # A v4 timestamp is still mandatory; no receipt-time fallback.
+        for detail in anchor_candidates(details,by_epic,datetime.now(UTC)):
             if not isinstance(detail,dict):
                 continue
             epic=(detail.get("instrument") or {}).get("epic")
@@ -155,7 +157,9 @@ class PaperQuoteCache:
                 if type(utc) not in (int,float) or not isfinite(utc):
                     return None
                 stamp=datetime.fromtimestamp(utc/1000 if utc>10_000_000_000 else utc,UTC)
-                if not 0 <= (datetime.now(UTC)-stamp).total_seconds() <= 30:
+                age=(datetime.now(UTC)-stamp).total_seconds()
+                if not 0 <= age <= 30:
+                    LOG.info("V68_ANCHOR_REJECT | symbol=%s | age=%.3f",symbol,age)
                     return None
                 seconds=clock_seconds(snap["updateTime"])
                 utc_seconds=stamp.hour*3600+stamp.minute*60+stamp.second
@@ -172,6 +176,26 @@ class PaperQuoteCache:
                 LOG.warning("V3_BATCH_ANCHOR_FAILED | error_type=%s",type(exc).__name__)
                 return None
         return None
+
+def anchor_candidates(details,by_epic,now):
+    """Prioritize recent tradable FX clocks without changing eligibility."""
+    current=now.hour*3600+now.minute*60+now.second
+    majors=("EUR/USD","USD/JPY","GBP/USD","USD/CHF","AUD/USD","USD/CAD")
+    ranked=[]
+    for i,item in enumerate(details):
+        if not isinstance(item,dict):
+            continue
+        snap=item.get("snapshot") or {}
+        symbol=by_epic.get((item.get("instrument") or {}).get("epic"))
+        seconds=clock_seconds(snap.get("updateTime"))
+        if (not symbol or "/" not in symbol or symbol.startswith(("XAU/","XAG/"))
+                or snap.get("marketStatus")!="TRADEABLE" or seconds is None):
+            continue
+        age=min((current-seconds-offset)%86400 for offset in (0,-3600))
+        priority=majors.index(symbol) if symbol in majors else len(majors)
+        ranked.append(((snap.get("delayTime")!=0,age,priority,i),item))
+    return [item for _,item in sorted(ranked,key=lambda pair:pair[0])]
+
 
 def clock_seconds(value):
     if not isinstance(value,str):
