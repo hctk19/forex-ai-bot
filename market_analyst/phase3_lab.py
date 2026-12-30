@@ -26,6 +26,8 @@ class Phase3Lab:
         self.scan = Counter()
         self.fund_feeds = {}
         self.quant_feeds = {}
+        self.quant_snapshots = {}
+        self.quant_provider = None
         self.conversion_snapshots = {}
         with closing(sqlite3.connect(self.path, timeout=5)) as db, db:
             db.execute("""CREATE TABLE IF NOT EXISTS phase3_pairs (
@@ -53,11 +55,9 @@ class Phase3Lab:
             self.fund_feeds[symbol] = (series.provider, bars[-96:])
             self._observe(symbol, series.provider, bars, now)
         if health.get("valid"):
-            try:
-                self.quant_feeds[symbol] = (series.provider, bars[-96:], observed_quote(provider, snapshot, now),
-                                            baseline.get("news_topics", []))
-            except Exception:
-                LOG.exception("V66_QUOTE | %s",symbol)
+            self.quant_snapshots[symbol] = snapshot
+            self.quant_provider = provider
+            self.quant_feeds[symbol] = (series.provider, bars[-96:], {}, baseline.get("news_topics", []))
         old_evidence = baseline.get("strategy_evidence") or {}
         base = dict(side=baseline.get("side"), decision=baseline.get("decision"),
                     opened=baseline.get("paper_opened"), blockers=baseline.get("blockers", []),
@@ -173,6 +173,17 @@ class Phase3Lab:
         self.journal.observe(symbol, bars, now, bar_seconds=300, reconcile_quiet=True, candle_source=provider)
 
     def report(self, now):
+        # Do network work outside all SQLite transactions. Use only the
+        # existing sampler, including its allowance cooldown and single batch.
+        decision_at = now
+        try:
+            from .v68_quotes import sample
+            if self.quant_feeds:
+                decision_at, diagnostics = sample(self.quant_provider, self.quant_snapshots,
+                                                  self.quant_feeds, observed_quote)
+                LOG.info("V68_QUOTES | %s", diagnostics)
+        except Exception:
+            LOG.exception("V68_SAMPLE_FAILED")
         with closing(sqlite3.connect(self.path, timeout=5)) as db, db:
             db.execute("DELETE FROM phase3_pairs WHERE trade_id IS NULL AND seen_at<?",
                        ((now - timedelta(days=7)).isoformat(),))
@@ -198,7 +209,9 @@ class Phase3Lab:
                 from . import v6_forward
                 db.execute("SAVEPOINT quant66")
                 try:
-                    LOG.info("V66_SHADOW | %s",v6_forward.run(db,self.quant_feeds,now))
+                    for symbol,(_,_,quote,_) in self.quant_feeds.items():
+                        v51_reference.remember(db,symbol,quote)
+                    LOG.info("V66_SHADOW | %s",v6_forward.run(db,self.quant_feeds,decision_at))
                 except Exception:
                     db.execute("ROLLBACK TO quant66")
                     raise

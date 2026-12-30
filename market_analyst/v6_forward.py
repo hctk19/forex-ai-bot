@@ -36,6 +36,9 @@ def run(db, feeds, now):
 
     for symbol,(provider,bars,q,news) in feeds.items():
         try:
+            if q and q.get("entry_veto"):
+                veto("market_veto")
+                continue
             if not q or not all(k in q for k in ("bid","ask","quote_at")):
                 veto("missing_quote")
                 continue
@@ -95,6 +98,7 @@ def run(db, feeds, now):
         db.execute("UPDATE v66 SET state=?,outcome=? WHERE symbol=? AND bar=? AND rule=?",
                    (state,json.dumps(result,allow_nan=False),sym,bar,rule))
         counts[state]+=1
+    from .v68_models import cost_band
     for sym,f in panel(data).items():
         src,bars,q,news = feeds[sym]
         row = f.iloc[-1]
@@ -102,6 +106,8 @@ def run(db, feeds, now):
             counts["continuity_veto"]+=1
             continue
         spread = float(data[sym].spread.iloc[-1])
+        band = cost_band(spread,float(row.atr))
+        counts["spread_"+band]+=1
         for rule in f.columns[4:]:
             side = int(row[rule])
             if not side:
@@ -112,7 +118,7 @@ def run(db, feeds, now):
                 entry=entry,stop=entry-side*1.5*row.atr,target=entry+side*3*row.atr,
                 estimated_slippage=spread*.1,equity=float(os.getenv("V3_DEMO_EQUITY","1000"))),
                 q["quote_at"])
-            evidence = dict(ret=row.ret,quote_at=q["quote_at"],entry_reference=entry,
+            evidence = dict(spread_atr=spread/float(row.atr),cost_band=band,ret=row.ret,quote_at=q["quote_at"],entry_reference=entry,
                             news=news,contract=risk,spread_model="CONSTANT",approved=False)
             added = db.execute("INSERT OR IGNORE INTO v66 VALUES(?,?,?,?,?,?,?,?,?,?,?,'OPEN',NULL)",
                 (sym,int(f.index[-1].timestamp()),stamp,str(src),rule,row.regime,side,float(row.atr),
