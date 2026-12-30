@@ -23,20 +23,23 @@ def replay(data, slip, commission):
             for i in np.flatnonzero(f.valid & f[rule].ne(0)):
                 if i<=last or i+H>=len(f):
                     continue
-                last = i+H
-                if times[last]-times[i]!=pd.Timedelta(minutes=5*H):
-                    rejected["gap"]+=1
-                    continue
+                # Reserve capacity before looking at future outcomes, even across gaps.
+                at = times[i]+pd.Timedelta(minutes=5)
+                end = at+pd.Timedelta(minutes=5*H)
+                last = times.searchsorted(end)-1
                 side,atr = int(f[rule].iat[i]),float(f.atr.iat[i])
                 path = arr[i+1:last+1]
-                results = {p:simulate(path,side,atr,p,slip*atr,1,commission*atr) for p in EXITS}
-                stressed = {p:simulate(path,side,atr,p,slip*atr,2,commission*atr) for p in EXITS}
-                if None in results.values() or None in stressed.values():
-                    rejected["ambiguous"]+=1
-                    continue
+                if len(path)!=H:
+                    rejected["gap"]+=1
+                    results = stressed = dict.fromkeys(EXITS,np.nan)
+                else:
+                    results = {p:simulate(path,side,atr,p,slip*atr,1,commission*atr) for p in EXITS}
+                    stressed = {p:simulate(path,side,atr,p,slip*atr,2,commission*atr) for p in EXITS}
+                    if None in results.values() or None in stressed.values():
+                        rejected["ambiguous"]+=1
+                        results = stressed = dict.fromkeys(EXITS,np.nan)
                 for p in EXITS:
-                    rows.append((times[i+1],times[last]+pd.Timedelta(minutes=5),symbol,
-                                 group(symbol),rule,f.regime.iat[i],side,p,results[p],stressed[p]))
+                    rows.append((at,end,symbol,group(symbol),rule,f.regime.iat[i],side,p,results[p],stressed[p]))
     return pd.DataFrame(rows,columns="at end symbol family rule regime side policy r stress".split()),dict(rejected)
 
 
@@ -91,6 +94,8 @@ def validate(rows,data):
         test = rows[(rows["at"]>=cut)&(rows.end<=until)]
         scores = rank(train)
         picked,veto = select(test,scores,returns)
+        veto["unresolved_after_selection"] = int(picked.r.isna().sum())
+        picked = picked.dropna(subset=["r","stress"])
         folds.append(dict(start=str(cut),end=str(until),models=len(scores),veto=veto,
                           sample=stats(picked.r),stress=stats(picked.stress)))
     final = folds.pop()
@@ -104,6 +109,7 @@ def validate(rows,data):
                   bootstrap=final["monte_carlo"].get("mean_p05",0)>0,
                   outliers=q["without_best_two"]>0,walk=all(f["stress"]["total"]>0 for f in folds),
                   history=all((d.index[-1]-d.index[0]).days>=1095 for d in data.values()),
+                  complete_paths=all(not f["veto"]["unresolved_after_selection"] for f in folds+[final]),
                   independent_broker_fills=False)
     return dict(walk=folds,holdout=final,checks=checks,state="RESEARCH_ONLY",promotion=False)
 
@@ -132,7 +138,7 @@ def main():
     report = validate(rows,data)
     report.update(manifest=manifest,excluded=bad,slip=args.slip,commission=args.commission)
     rows.to_csv("v6_paths.csv",index=False)
-    rows.groupby(KEY).agg(n=("r","size"),mean=("r","mean"),stress=("stress","mean")).to_csv("v6_pairs.csv")
+    rows.groupby(KEY).agg(n=("r","count"),attempts=("r","size"),mean=("r","mean"),stress=("stress","mean")).to_csv("v6_pairs.csv")
     print(json.dumps(report,allow_nan=False,indent=2))
 
 

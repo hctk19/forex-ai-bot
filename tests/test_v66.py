@@ -37,6 +37,13 @@ class TestV66(unittest.TestCase):
         self.assertEqual(simulate(p,1,1,"breakeven"),0)
         self.assertEqual(simulate(p,1,1,"fixed"),-1)
 
+    def test_missing_path_remains_in_universe(self):
+        d = sample()
+        i = next(i for i,x in enumerate(features(d).momentum) if i>96 and x)
+        rows,bad = replay({"US30":d.drop(d.index[i+3])},.01,.01)
+        self.assertGreater(bad.get("gap",0),0)
+        self.assertTrue(rows.r.isna().any())
+
     def test_mc(self):
         self.assertEqual(stats([1,-2,4])["drawdown"],2)
         self.assertEqual(bootstrap([-1]*30,100)["loss_probability"],1)
