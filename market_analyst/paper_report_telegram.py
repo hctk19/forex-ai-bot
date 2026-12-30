@@ -242,6 +242,17 @@ def _claim_and_deliver(db, key, now, build, notify):
     LOG.info("PAPER_REPORT_TELEGRAM | key=%s | sent=%s", key, delivered)
 
 
+def _with_quant(text,path,start,end):
+    try:
+        from .v6_forward import summary
+        extra = summary(Path(path).resolve(),start,end)
+        if len((text+extra).encode("utf-16-le"))<=8000:
+            return text+extra
+    except Exception:
+        LOG.exception("V66_REPORT_FAILED")
+    return text
+
+
 def publish(path, now, notify):
     """One summary per finished window and one archived daily report per date."""
     if not enabled() or quiet_seconds(now):
@@ -256,5 +267,7 @@ def publish(path, now, notify):
             row = db.execute("""SELECT payload FROM phase5_daily_reports
                               WHERE kind='FINAL' AND day=?""", (day,)).fetchone()
             if row:
-                _claim_and_deliver(db, "DAILY:"+day, now, lambda: _daily_text(json.loads(row[0])), notify)
-        _claim_and_deliver(db, "SHADOW:"+start.isoformat(), now, lambda: _shadow_text(path, start, end), notify)
+                _claim_and_deliver(db, "DAILY:"+day, now, lambda: _with_quant(
+                    _daily_text(json.loads(row[0])),path,datetime.fromisoformat(day).replace(tzinfo=ISTANBUL),
+                    datetime.fromisoformat(day).replace(tzinfo=ISTANBUL)+timedelta(days=1)), notify)
+        _claim_and_deliver(db, "SHADOW:"+start.isoformat(), now, lambda: _with_quant(_shadow_text(path, start, end),path,start,end), notify)
