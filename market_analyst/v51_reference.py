@@ -14,6 +14,9 @@ UNITS = {"XAU/USD":(100,"USD"), "XAG/USD":(5000,"USD"),
          "AUS200":(25,"AUD"), "UK100":(10,"GBP"), "HK50":(50,"HKD")}
 
 
+INDEX_CCY = {"GER40":"EUR","FRA40":"EUR","EU50":"EUR","UK100":"GBP","AUS200":"AUD","HK50":"HKD"}
+
+
 def capture(db, provider, snapshot, now):
     from .phase3_entry import observed_quote
     remember(db, snapshot.symbol, observed_quote(provider, snapshot, now))
@@ -156,7 +159,10 @@ def configured(db, trade, stamp):
             return None
         ccy = spec.get("conversion_ccy")
         if ccy:
-            if not trade.symbol.endswith("/"+ccy):
+            if trade.symbol in INDEX_CCY:
+                if INDEX_CCY[trade.symbol] != ccy or spec.get("calc_mode") != "4":
+                    return None
+            elif not trade.symbol.endswith("/"+ccy):
                 return None
             if trade.symbol.startswith("USD/"):
                 d = 1 if trade.side == "BUY" else -1

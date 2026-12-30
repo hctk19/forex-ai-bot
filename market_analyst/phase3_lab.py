@@ -73,7 +73,7 @@ class Phase3Lab:
             # batch/stream quotes, without any additional provider request.
             if v51.enabled():
                 currency = (symbol.split("/")[-1] if "/" in symbol and symbol not in v51_reference.UNITS
-                            else v51_reference.UNITS.get(symbol,(None,None))[1])
+                            else v51_reference.INDEX_CCY.get(symbol) or v51_reference.UNITS.get(symbol,(None,None))[1])
                 if currency and currency != "USD":
                     for cross in (currency+"/USD","USD/"+currency):
                         conversion = self.conversion_snapshots.get(cross)
