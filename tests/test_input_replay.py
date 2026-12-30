@@ -21,12 +21,11 @@ def test_bounded_market_only_capture_can_reconstruct_real_inputs(caplog):
         assert all(len(r['rows'])<=50 for r in frames)
 
 
-def test_fx_is_not_captured_and_new_day_can_capture_again(caplog):
+def test_fx_is_captured_and_new_day_can_capture_again(caplog):
     input_replay._recorded.clear()
     with caplog.at_level('INFO',logger=input_replay.LOG.name):
         input_replay.record(snapshot('EUR/USD',broken=None),NOW)
-        assert not caplog.records
-        input_replay.record(snapshot('XAG/USD',broken=None),NOW)
+        assert caplog.records
         count=len(caplog.records)
-        input_replay.record(snapshot('XAG/USD',broken=None),NOW+timedelta(days=1))
+        input_replay.record(snapshot('EUR/USD',broken=None),NOW+timedelta(days=1))
     assert len(caplog.records)==count*2

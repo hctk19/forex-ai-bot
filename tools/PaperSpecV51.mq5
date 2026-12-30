@@ -9,6 +9,7 @@ void OnStart(){
     string s=names[i]; bool active=(bool)SymbolInfoInteger(s,SYMBOL_SELECT);
     if(!active && !SymbolSelect(s,true))continue;
     for(int j=0;j<10 && !SymbolIsSynchronized(s);j++)Sleep(100);
+    if(!SymbolIsSynchronized(s)){ if(!active)SymbolSelect(s,false); continue; }
     FileWrite(h,s,AccountInfoString(ACCOUNT_CURRENCY),SymbolInfoString(s,SYMBOL_CURRENCY_PROFIT),
       SymbolInfoDouble(s,SYMBOL_TRADE_TICK_SIZE),SymbolInfoDouble(s,SYMBOL_TRADE_TICK_VALUE_LOSS),
       SymbolInfoDouble(s,SYMBOL_TRADE_TICK_VALUE_PROFIT),SymbolInfoDouble(s,SYMBOL_VOLUME_MIN),

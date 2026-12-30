@@ -25,6 +25,7 @@ class Phase3Lab:
         self.journal = PaperJournal(self.path, team_lab=False)
         self.scan = Counter()
         self.fund_feeds = {}
+        self.conversion_snapshots = {}
         with closing(sqlite3.connect(self.path, timeout=5)) as db, db:
             db.execute("""CREATE TABLE IF NOT EXISTS phase3_pairs (
                 candidate_id TEXT PRIMARY KEY, symbol TEXT NOT NULL, family TEXT,
@@ -61,6 +62,16 @@ class Phase3Lab:
             if symbol in {"USD/JPY","USD/CHF","USD/CAD","USD/NOK","USD/SEK",
                           "AUD/USD","GBP/USD","EUR/USD","NZD/USD"} and health.get("valid") and v51.enabled():
                 phase3_path.run(db, v51_reference.capture, provider, snapshot, now)
+            # Refresh conversion evidence for this symbol from already captured
+            # batch/stream quotes, without any additional provider request.
+            if v51.enabled():
+                currency = (symbol.split("/")[-1] if "/" in symbol and symbol not in v51_reference.UNITS
+                            else v51_reference.UNITS.get(symbol,(None,None))[1])
+                if currency and currency != "USD":
+                    for cross in (currency+"/USD","USD/"+currency):
+                        conversion = self.conversion_snapshots.get(cross)
+                        if conversion is not None and cross != symbol:
+                            phase3_path.run(db,v51_reference.capture,provider,conversion,now)
             prior = db.execute("""SELECT baseline_open,shadow_state FROM phase3_pairs
                                   WHERE candidate_id=?""", (candidate_id,)).fetchone()
             prior_open = prior[0] if prior else None
@@ -152,7 +163,7 @@ class Phase3Lab:
                            (now.isoformat(), trade_id))
                 db.execute("INSERT INTO v3_paper_events(trade_id,at,event,detail) VALUES(?,?,?,?)",
                            (trade_id, now.isoformat(), "AMBIGUOUS", reason))
-        self.journal.observe(symbol, bars, now, bar_seconds=300, reconcile_quiet=True)
+        self.journal.observe(symbol, bars, now, bar_seconds=300, reconcile_quiet=True, candle_source=provider)
 
     def report(self, now):
         with closing(sqlite3.connect(self.path, timeout=5)) as db, db:
@@ -171,6 +182,9 @@ class Phase3Lab:
                                         extra_ambiguous=ambiguous or 0)
             phase3_path.run(db, phase3_path.report)
             v51.snapshot(db, now, emit=True)
+            from .v6_audit import audit_shadow
+            LOG.info("V6_SHADOW_AUDIT | %s",json.dumps(audit_shadow(db),allow_nan=False))
+            LOG.info("V6_CONTRACT_COVERAGE | %s",json.dumps(v51_reference.coverage(),allow_nan=False))
             phase3_path.run(db, forward.report)
             phase3_path.run(db, v5_fund.finish, self.fund_feeds, now, self.watermark)
             pairs = db.execute("SELECT COUNT(*) FROM phase3_pairs").fetchone()[0]

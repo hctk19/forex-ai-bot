@@ -12,6 +12,8 @@ import sqlite3
 import tempfile
 
 
+_V6_AUDIT_KEYS = {}  # one complete audit per changed ledger per process
+
 def timestamp(value):
     try:
         result = datetime.fromisoformat(str(value).replace('Z', '+00:00'))
@@ -181,12 +183,23 @@ class PaperJournal:
                            (trade_id, datetime.now(UTC).isoformat(), 'TAKIP_YENIDEN_BASLADI',
                             'Eski sure siniri kaldirildi; ilk seviyeler ve son mum korunuyor'))
 
+            from ..v6_audit import initialize
+            initialize(db)
             self._emit_price_report(db)
 
     def _emit_price_report(self, db):
         log = logging.getLogger(__name__)
         if self.team_lab and os.getenv('PAPER_CLOSED_PRICE_AUDIT','1')=='1':
             try:
+                from ..v6_audit import audit_main
+                audit=audit_main(db)
+                signature=tuple((r['id'],r['status'],r['net_r'],r['classification']) for r in audit)
+                if signature != _V6_AUDIT_KEYS.get(self.path):
+                    from collections import Counter
+                    log.info('V6_MAIN_AUDIT | %s',json.dumps(dict(rows=len(audit),classification=dict(Counter(r['classification'] for r in audit)),broker_verified=False),allow_nan=False))
+                    for item in audit:
+                        log.info('V6_MAIN_AUDIT_ROW | %s',json.dumps(item,allow_nan=False))
+                    _V6_AUDIT_KEYS[self.path]=signature
                 report=list(self.closed_price_report(db))
                 key=tuple((r['id'],r['net_r']) for r in report)
                 if key != getattr(self,'_price_report_key',None):
@@ -366,6 +379,7 @@ class PaperJournal:
                     status, result = active_status, None
                     was_partial = partial
                     exit_reason = None
+                    fill = None
                     if hit_stop and hit_target:
                         status = 'AMBIGUOUS'
                         exit_reason = 'SAME_BAR_TP_SL'
@@ -386,6 +400,7 @@ class PaperJournal:
                                 partial, stop = True, row['entry']
                         else:
                             exit_reason = 'TP2' if partial else 'TP1'
+                            fill = target
                             result = (direction * (target - row['entry']) - friction) / risk
                             result = .5 * (direction * (row['tp1'] - row['entry']) - friction) / risk + .5 * result if partial else result
                             status = 'CLOSED'
@@ -410,6 +425,10 @@ class PaperJournal:
                     position_coach.update(db, row, status, closed_bar_at, result, mfe, mae,
                                           measured, close_r, partial)
                     if partial != was_partial or status != active_status:
+                        from ..v6_audit import record_fill
+                        record_fill(db,row['id'],source_bar,candle_source,bar,reason=exit_reason or 'TP1_PARTIAL',
+                                    fill=fill if fill is not None else row['tp1'] if partial != was_partial else None,
+                                    partial_before=was_partial,status=status)
                         detail = f'stop={stop}; R={result}; exit={exit_reason or "TP1_PARTIAL"}'
                         event = 'TP1_YARIM_KAPANIS_STOP_GIRISE' if partial != was_partial else status
                         db.execute('INSERT INTO v3_paper_events(trade_id,at,event,detail) VALUES (?,?,?,?)',

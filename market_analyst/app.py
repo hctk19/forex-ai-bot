@@ -904,6 +904,8 @@ def _paper_only_finalization(pending, counts, quality_counts, *, provider=None,
             if phase3_enabled():
                 from .phase3_lab import Phase3Lab
                 phase3_lab = Phase3Lab(journal.path)
+                phase3_lab.conversion_snapshots = {item["snapshot"].symbol:item["snapshot"]
+                    for item in pending if item.get("snapshot") is not None}
         except Exception:
             LOG.exception("PAPER_PHASE3_INITIALIZATION_FAILED")
     if (os.getenv("V3_INSTRUMENT_STRATEGIES_ENABLED","false").lower()=="true"

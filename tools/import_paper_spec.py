@@ -1,8 +1,8 @@
 """Offline importer of PaperSpecV51.csv. No terminal login or network calls."""
+import argparse
 import csv
 import json
 import math
-import sys
 from pathlib import Path
 
 ALIASES = {"BRENT":"UKOIL", "WTI":"USOIL", "UK100":"FTSE100", "EU50":"EUSTX50"}
@@ -54,6 +54,10 @@ def convert(rows, symbols):
 
 if __name__ == "__main__":
     from market_analyst.instrument_profiles import INSTRUMENT_PROFILES
-    with Path(sys.argv[1]).open(encoding="utf-8-sig",newline="") as fh:
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("csv_path")
+    parser.add_argument("--contracts-only", action="store_true", help="Emit only PAPER_V51_MT5_CONTRACTS JSON")
+    args=parser.parse_args()
+    with Path(args.csv_path).open(encoding="utf-8-sig",newline="") as fh:
         valid, invalid = convert(csv.DictReader(fh,delimiter=";"), INSTRUMENT_PROFILES)
-    print(json.dumps(dict(contracts=valid, review=invalid),allow_nan=False))
+    print(json.dumps(valid if args.contracts_only else dict(contracts=valid, review=invalid),allow_nan=False))

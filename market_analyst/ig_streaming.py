@@ -157,6 +157,10 @@ class IGM5CandleBuilder:
             self._promote(symbol, received_at)
         return completed
 
+    def discard(self, symbol: str) -> None:
+        with self._lock:
+            self._open.pop(symbol,None)
+
     def open_candle(self, symbol: str) -> Candle | None:
         """Expose state for diagnostics only; analyzers never call this method."""
         with self._lock:
@@ -370,7 +374,11 @@ class IGStreamingManager:
             status_changed = (
                 state.dealing_flag != dealing_flag
                 or state.delayed_price != delayed_price
+                or state.delay_status != delay_status
             )
+            if state.delay_status != delay_status:
+                state.last_bid = state.last_offer = state.last_mid = None
+                self.builder.discard(symbol)
             state.price_connected = True
             state.dealing_flag = dealing_flag
             state.delayed_price = delayed_price
@@ -411,6 +419,9 @@ class IGStreamingManager:
             return
         with self._lock:
             state = self._health[symbol]
+            if state.last_price_at is not None and timestamp < state.last_price_at:
+                self.builder.out_of_order_ticks += 1
+                return
             state.last_price_at = timestamp
             state.last_bid = bid
             state.last_offer = offer
@@ -425,6 +436,9 @@ class IGStreamingManager:
         # bid/offer updates were observed, and normal execution/session gates
         # still decide whether a new trade is allowed.  A later CHART candle
         # for the same timestamp overwrites this less-complete IG_STREAM row.
+        if delay_status != "REALTIME":
+            self.builder.discard(symbol)
+            return
         completed = self.builder.on_tick(
             symbol, bid, offer, timestamp, received_at=received_at, persist=False,
         )
